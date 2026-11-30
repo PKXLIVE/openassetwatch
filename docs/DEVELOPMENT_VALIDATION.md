@@ -35,6 +35,7 @@ database under a fixed test prefix, refusing to drop anything else.
 | `OPENASSETWATCH_TEMPORAL_POSTGRES_TEST` | `test_temporal_postgres`, `test_temporal_deviation_postgres` |
 | `OPENASSETWATCH_VERIFICATION_POSTGRES_TEST` | `test_verification_postgres` |
 | `OPENASSETWATCH_OUTCOME_METRICS_POSTGRES_TEST` | `test_outcome_metrics_postgres` |
+| `OPENASSETWATCH_SCOPE_POSTGRES_TEST` | `test_external_scope_postgres` |
 | `OPENASSETWATCH_KEV_POSTGRES_TEST` | `test_kev_postgres` |
 | `OPENASSETWATCH_MIRROR_POSTGRES_TEST` | `test_advisory_mirror_postgres` |
 

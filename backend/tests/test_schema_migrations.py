@@ -73,7 +73,12 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual(migrations[8].name, "external_scope_registry")
+        self.assertEqual(
+            migrations[8].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0009_external_scope_registry.sql").read_bytes()).hexdigest(),
+        )
         self.assertEqual(migrations[7].name, "finding_verification")
         self.assertEqual(
             migrations[7].checksum,
@@ -196,6 +201,27 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertIn("BEFORE UPDATE OR DELETE ON asset_importance_events", importance.sql)
         self.assertIn("BEFORE TRUNCATE ON asset_importance_events", importance.sql)
         self.assertIn("BEFORE DELETE ON asset_importance_assignments", importance.sql)
+
+    def test_external_scope_migration_is_additive_site_bound_and_append_only(self) -> None:
+        migrations = discover_migrations()
+        scope = migrations[8]
+        self.assertEqual(scope.identifier, "0009_external_scope_registry")
+        self.assertNotRegex(scope.sql, r"(?i)\bALTER\s+TABLE\b")
+        self.assertNotRegex(scope.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN)\b")
+        self.assertNotRegex(scope.sql, r"(?i)\bINSERT\s+INTO\b")
+        self.assertNotRegex(scope.sql, r"(?i)\bDELETE\s+FROM\b")
+        self.assertNotRegex(scope.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
+        previous = schema_contract(migrations[:8])
+        contract = schema_contract(migrations)
+        for table, columns in previous.columns.items():
+            self.assertEqual(contract.columns[table], columns, table)
+        self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
+        self.assertEqual(set(contract.columns) - set(previous.columns), {"external_scopes", "external_scope_events"})
+        self.assertIn("REFERENCES sites(site_id) ON DELETE CASCADE", scope.sql)
+        self.assertIn("UNIQUE (site_id, scope_type, scope_value)", scope.sql)
+        self.assertIn("BEFORE UPDATE OR DELETE ON external_scope_events", scope.sql)
+        self.assertIn("BEFORE TRUNCATE ON external_scope_events", scope.sql)
+        self.assertIn("BEFORE DELETE ON external_scopes", scope.sql)
 
     def test_finding_verification_migration_is_additive_site_bound_and_append_only(self) -> None:
         migrations = discover_migrations()

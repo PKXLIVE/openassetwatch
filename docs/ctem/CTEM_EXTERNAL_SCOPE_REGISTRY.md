@@ -1,0 +1,156 @@
+# CTEM Verified External Scope Registry
+
+**Status:** IMPLEMENTED (first `CTEM-GAP-03` slice: registry, audit history,
+and guard). No external source, provider adapter, exposure derivation, or
+decision change exists yet.
+
+The registry records which external scope an operator has verified for a site,
+so that future read-only external enrichment can be limited to scope the
+operator owns or is authorized to assess. It implements ADR-0002 AD-02 (see
+[ADR-0002](../architecture/decisions/0002-additive-external-intelligence-enrichment.md)
+and the [enrichment roadmap](../architecture/external-intelligence-enrichment-roadmap.md)).
+
+## What a scope record is
+
+One record is one canonical, typed value at one site:
+
+| `scope_type` | Canonical value | Refused |
+| --- | --- | --- |
+| `root-domain`, `fqdn` | Lowercase ASCII (internationalized names in their `xn--` form), no trailing dot | Wildcards, schemes, ports, single labels, numeric top-level labels |
+| `public-ip` | Compressed address | Private, loopback, link-local, shared, documentation, multicast, and IPv4-mapped IPv6 addresses |
+| `cidr` | Network with host bits zero | Host bits set, non-public networks, IPv4 broader than `/8`, IPv6 broader than `/16` |
+| `asn` | `AS<number>` | Reserved, private-use, documentation, and `AS_TRANS` numbers |
+
+The same value at two sites is two independent records. A record at one site
+never authorizes use at another.
+
+**Matching is exact.** Approving a root domain does not authorize its
+hostnames, approving an ASN does not authorize its addresses or networks, and
+approving a network does not authorize a narrower or wider network. Each must
+be registered and verified itself.
+
+Each record also holds:
+
+- **allowed capabilities**, from the read-only lookups in ADR-0002 AD-04:
+  `certificate-transparency-lookup`, `passive-dns-lookup`,
+  `provider-observation-lookup`, `certificate-lookup`, `registration-lookup`,
+  `relationship-lookup`. There is no active scanning, credential checking, or
+  arbitrary request capability;
+- **blocked providers**, as lowercase provider identifiers;
+- **retention policy**: `retention_days` (1 to 3650) for normalized
+  observations and `raw_payload_retention` (`discard` by default, or
+  `retain`). These are recorded for future adapters; nothing is collected yet.
+
+## Lifecycle
+
+| Event | From | To | Requires |
+| --- | --- | --- | --- |
+| `proposed` | none, or `rejected` | `proposed` | Requester label and reason. Re-proposal needs `expected_revision`. |
+| `verified` | `proposed` | `verified` | Approver label, a verification method, an evidence reference, evidence coverage including the exact value, and an expiry |
+| `renewed` | `verified` (including expired) | `verified` | The same as `verified` |
+| `rejected` | `proposed` or `verified` | `rejected` | Reason. Revokes a verified record. |
+
+A verified record is reported as `expired` at and after `expires_at`. Expiry
+must be after approval and at most 366 days later, so every approval is
+renewed at least yearly. Records are never deleted except by the cascade that
+removes their site.
+
+### Verification
+
+Accepted methods:
+
+- `owner-attestation`: a documented attestation by the owner;
+- `customer-attestation`: a documented attestation by the customer the scope
+  is assessed for;
+- `administrator-ownership-record-review`: an authorized administrator
+  reviewed an ownership record;
+- `administrator-authorization-record-review`: an authorized administrator
+  reviewed a contractual authorization record.
+
+A certificate, DNS, registration, or routing association is not a method:
+public association alone does not prove ownership.
+
+`evidence_reference` is an opaque reference to the attestation or record (for
+example a document number); it is never fetched. `evidence_covers` lists the
+scope values that evidence states it covers. It must include the record's
+exact canonical value; evidence for `example.com` does not cover
+`portal.example.com`.
+
+### Who acted
+
+Requester and approver are **unverified labels** under the shared
+administrative token, like every other operator action today. Independent
+approval is reported as `recommended-not-enforced`: a second person is
+recommended, but the platform cannot enforce one until per-user identity
+exists.
+
+## Guard
+
+`SqlExternalScopeStore.authorize(site_id, scope_type=, scope_value=,
+capability=, provider=, at=)` is the one check a future provider operation must
+pass. It checks the site, canonical value, capability, provider, and
+evaluation time together against the one record for that exact site and value,
+and denies unless every check passes:
+
+| `reason_code` | Allowed | Meaning |
+| --- | --- | --- |
+| `SCOPE_AUTHORIZED` | yes | Verified, in force, capability allowed, provider not blocked |
+| `SCOPE_INVALID` | no | The value is not a valid canonical scope of that type |
+| `CAPABILITY_UNKNOWN` | no | Not a registry capability |
+| `PROVIDER_INVALID` | no | Not a valid provider identifier |
+| `SCOPE_NOT_REGISTERED` | no | No record for this exact value at this site |
+| `SCOPE_RECORD_INCONSISTENT` | no | The record disagrees with its latest history event |
+| `SCOPE_REJECTED` | no | Rejected or revoked |
+| `SCOPE_NOT_VERIFIED` | no | Proposed only |
+| `SCOPE_NOT_YET_APPROVED` | no | The evaluation time is before approval |
+| `SCOPE_EXPIRED` | no | The evaluation time is at or after `expires_at` |
+| `CAPABILITY_NOT_ALLOWED` | no | The capability is not on the record |
+| `PROVIDER_BLOCKED` | no | The provider is blocked on the record |
+
+Nothing calls the guard yet; no provider adapter exists.
+
+## API
+
+Every route requires the configured administrative token. Without one, reads
+and writes return `503`; a wrong token returns `401`. Unknown request fields
+are rejected.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /api/v1/admin/external-scopes?site_id=&status=&limit=&offset=` | List records; `status` is the effective status (`proposed`, `verified`, `expired`, `rejected`) |
+| `POST /api/v1/admin/sites/{site_id}/external-scopes` | Propose, or re-propose a rejected value |
+| `POST /api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/verify` | Verify or renew |
+| `POST /api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/reject` | Reject or revoke |
+| `GET /api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/history` | Append-only history |
+
+Mutations return the record and the event they appended. Every change except a
+first proposal needs `expected_revision`; a stale revision returns `409`, as
+does a concurrent first proposal of the same value. A record that disagrees
+with its history is reported with `integrity_state: inconsistent`, and changes
+to it are refused. Errors: `400` invalid value, method, coverage, or expiry;
+`404` unknown site, or a record not at that site; `409` revision or state
+conflict.
+
+## Storage
+
+Migration `0009_external_scope_registry` adds `external_scopes` and the
+append-only `external_scope_events`. Database constraints repeat the rules
+above: typed values, one record per site and value, a verified record must
+carry an approver, method, evidence covering its value, and an expiry after
+approval, and event transitions must be valid. Triggers reject `UPDATE`,
+`DELETE`, and `TRUNCATE` on events and a direct `DELETE` of a record.
+
+## Validation
+
+- unit and API tests: `test_external_scope` and `test_external_scope_api`;
+- gated database tests: `test_external_scope_postgres`, enabled by
+  `OPENASSETWATCH_SCOPE_POSTGRES_TEST=1` (see
+  [DEVELOPMENT_VALIDATION.md](../DEVELOPMENT_VALIDATION.md)).
+
+## Not in this slice
+
+- external calls, provider adapters, and Certificate Transparency collection;
+- external observation records and relationship projection;
+- exposure-state derivation and any decision-rule change;
+- tenant modeling (scope is per site);
+- related-scope matching (subdomains, addresses within a network or ASN).
