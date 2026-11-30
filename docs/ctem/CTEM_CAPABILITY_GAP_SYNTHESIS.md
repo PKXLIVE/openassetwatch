@@ -42,7 +42,7 @@ Classifications: **ALREADY PRESENT**, **PARTIALLY PRESENT**, **USEFUL GAP**,
 | CTEM stage | Capability | Classification | OpenAssetWatch position |
 | --- | --- | --- | --- |
 | Scoping | Site as the operational scope boundary | ALREADY PRESENT | `site_id` on all evidence, findings, and risk |
-| Scoping | Verified external scope (owned domains, addresses) | USEFUL GAP | Designed (ADR-0002 AD-02); see [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
+| Scoping | Verified external scope (owned domains, addresses) | USEFUL GAP | Scope registry implemented ([CTEM_EXTERNAL_SCOPE_REGISTRY.md](CTEM_EXTERNAL_SCOPE_REGISTRY.md)); see [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
 | Scoping | Rule-based asset groups and saved selections | USEFUL GAP | [`CTEM-GAP-11`](#ctem-gap-11-rule-based-asset-groups) |
 | Scoping | Scoped review cycle with exclusions and success criteria | USEFUL GAP (low priority) | [`CTEM-GAP-14`](#ctem-gap-14-scoped-review-cycle) |
 | Scoping | Asset importance and business-service context | PARTIALLY PRESENT | Asset-level audited importance implemented; business services deferred ([`CTEM-GAP-02`](#ctem-gap-02-asset-importance-and-business-service-context)) |
@@ -169,7 +169,9 @@ RESEARCH**, **EXTERNAL RESEARCH** (generalized; sources are not recorded), and
   evidence. Recurring external enrichment runs only against registered,
   verified scope.
 - **Existing equivalent:** the vocabulary is designed; all findings are
-  currently `unknown`.
+  currently `unknown`. The verified scope registry and its guard are
+  implemented ([CTEM_EXTERNAL_SCOPE_REGISTRY.md](CTEM_EXTERNAL_SCOPE_REGISTRY.md));
+  nothing uses them yet.
 - **Build or integrate:** build the derivation and the scope registry.
   Certificate Transparency evidence comes first (ADR-0002 AD-07).
 - **Evidence:** passive service observations, configuration evidence, and

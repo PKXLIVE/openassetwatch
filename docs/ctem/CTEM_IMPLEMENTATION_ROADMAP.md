@@ -12,7 +12,7 @@
 | Scoping | Site as the scope boundary | IMPLEMENTED |
 | Scoping | **Audited asset importance (`CTEM-GAP-02`)** | **IMPLEMENTED (asset level)** |
 | Scoping | Business-service context and inherited importance (`CTEM-GAP-02` follow-up) | FUTURE |
-| Scoping | Verified external scope (`CTEM-GAP-03`) | PROPOSED (accepted design) |
+| Scoping | **Verified external scope (`CTEM-GAP-03`)** | **PARTIAL (scope registry, audit history, and guard; no external source or adapter yet)** |
 | Scoping | Rule-based asset groups (`CTEM-GAP-11`) | FUTURE |
 | Scoping | Scoped review cycles (`CTEM-GAP-14`) | FUTURE |
 | Discovery | Endpoint, passive, and collector inventory; classification | IMPLEMENTED |
@@ -87,7 +87,7 @@ Implementing `CTEM-GAP-01` surfaced these facts, which change the order:
 | done | `CTEM-GAP-02` asset importance (asset-level audited assignment) | First Act Now rule | Decision layer |
 | done | `CTEM-GAP-06` verification guidance and records | Answers "did remediation reduce exposure?" from later evidence | Decision layer, work tracking |
 | done | `CTEM-GAP-09` outcome metrics | Time in each band, time to verified resolution, and done-but-unverified work, from existing history | `CTEM-GAP-06` (done) |
-| 3 | `CTEM-GAP-03` exposure state and verified scope | Enables the remaining Act Now rule (known exploitation that is reachable) and lets the critical-asset rule see ruled-out exposure | Scope registry, approved external sources |
+| 3 | `CTEM-GAP-03` exposure state and verified scope | Enables the remaining Act Now rule (known exploitation that is reachable) and lets the critical-asset rule see ruled-out exposure | Scope registry (done), an exposure evidence source, approved external sources |
 | 4 | `CTEM-GAP-05` shared-treatment grouping | Groups findings one fix closes; independent of bands | Fixed-version data on findings |
 | 5 | `CTEM-GAP-10` tamper-evident governance history | Five append-only tables now benefit | None |
 | 6 | `CTEM-GAP-12` target dates from action bands | Act Now now exists, but the scale is still incomplete until exposure exists | `CTEM-GAP-02` (done), preferably `CTEM-GAP-03` |
@@ -113,8 +113,10 @@ Smaller items that extend `CTEM-GAP-01` without a new gap:
 ## Recommended next implementation
 
 **`CTEM-GAP-03`: exposure state and verified scope**, next in the order
-above. It needs a scope registry and an approved external source before
-implementation; when that is not yet decided, `CTEM-GAP-05` (shared-treatment
+above. Its scope registry is implemented; see
+[CTEM_EXTERNAL_SCOPE_REGISTRY.md](CTEM_EXTERNAL_SCOPE_REGISTRY.md). Exposure
+derivation still needs an approved evidence source, and external enrichment an
+approved external source; when those are not yet decided, `CTEM-GAP-05` (shared-treatment
 grouping) and `CTEM-GAP-10` (tamper-evident governance history) can proceed
 without new sources.
 

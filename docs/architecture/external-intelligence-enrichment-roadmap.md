@@ -692,7 +692,9 @@ Licensing Registry.
 
 ## Documentation-Only Status
 
-This roadmap adds design direction only. It does not claim that the scope
-registry, external observation schema, CT monitor, provider adapters, redaction
+This roadmap adds design direction only. The scope registry is now
+implemented as a local, site-scoped record with a guard (see
+[CTEM_EXTERNAL_SCOPE_REGISTRY.md](../ctem/CTEM_EXTERNAL_SCOPE_REGISTRY.md)). It
+does not claim that the external observation schema, CT monitor, provider adapters, redaction
 utility, relationship projection, dashboards, or finding rules are currently
 implemented.
