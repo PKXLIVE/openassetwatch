@@ -502,6 +502,40 @@ class WithdrawnReportRateTests(unittest.TestCase):
         self.assertEqual(result[0]["total"], baseline[0]["total"])
         self.assertEqual(_states(reports, history, window=early)["report-withdrawn"], 0)
 
+    def test_verified_contribution_is_frozen_at_the_withdrawal(self) -> None:
+        # Verified, then withdrawn at 6h; a later still-present result for the
+        # same revision must not change the numerator or the denominator.
+        reports = [_report("fwi_v", 2, 1, left_done=6)]
+        history = _history("fwi_v", 2, ("verified", 3), ("report-withdrawn", 7), ("still-present", 8))
+        result, cells = _rate(reports, history)
+        self.assertEqual(cells, (1, 1))
+        self.assertEqual(result["total"]["value"], 1.0)
+
+    def test_still_present_contribution_is_frozen_at_the_withdrawal(self) -> None:
+        # Still present, then withdrawn at 6h; a later verified result for the
+        # same revision must not move the report into the numerator.
+        reports = [_report("fwi_s", 2, 1, left_done=6)]
+        history = _history("fwi_s", 2, ("still-present", 3), ("report-withdrawn", 7), ("verified", 8))
+        self.assertEqual(_rate(reports, history)[1], (0, 1))
+
+    def test_result_after_a_withdrawal_without_a_prior_result_counts_in_neither(self) -> None:
+        reports = [_report("fwi_n", 2, 1, left_done=6)]
+        history = _history("fwi_n", 2, ("awaiting-evidence", 1), ("verified", 8))
+        result, cells = _rate(reports, history)
+        self.assertEqual(cells, (0, 0))
+        self.assertEqual(result["status"], "not-measured")
+
+    def test_active_reports_and_earlier_windows_are_unchanged_by_the_freeze(self) -> None:
+        # Before the withdrawal the report is active: its latest state counts.
+        reports = [_report("fwi_v", 2, 1, left_done=6)]
+        history = _history("fwi_v", 2, ("verified", 3), ("still-present", 4), ("report-withdrawn", 7))
+        self.assertEqual(_rate(reports, history, window=(T, h(5)))[1], (0, 1))
+        self.assertEqual(_rate(reports, history, window=(T, h(3.5)))[1], (1, 1))
+        # After it, the last result before the withdrawal (still-present) stays.
+        self.assertEqual(_rate(reports, history)[1], (0, 1))
+        states = _states(reports, history)
+        self.assertEqual((states["report-withdrawn"], states["still-present"]), (1, 0))
+
     def test_superseded_reports_are_still_counted_once_each(self) -> None:
         # Report 2 verified then withdrawn by reopening; report 4 of the same
         # work item is still present. Duplicate rows for a report count once.

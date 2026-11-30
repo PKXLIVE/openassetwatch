@@ -237,7 +237,8 @@ METRIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
         "remediation.verification-rate", 1, "Verification rate",
         "Share of remediation reports made inside the window whose outcome at the window end is verified. The "
         "outcome is the latest recorded state, except that a withdrawn report keeps its last verification result "
-        "recorded before the window end. Advisory changes and resolutions before the report stay in the denominator "
+        "recorded before the work event that took it out of done (and before the window end); later results for "
+        "that report never change it. Advisory changes and resolutions before the report stay in the denominator "
         "as not verified.",
         "Shows whether reported remediation produces verified outcomes.",
         "ratio", "remediation report", "Reports made inside the window with a recorded outcome.",
@@ -245,16 +246,16 @@ METRIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
         ("site_id",), (), "Verification history is written by finding evaluation runs.",
         "Null with NO_POPULATION when the denominator is 0. Reports with no recorded outcome are left out of the "
         "denominator and reported in coverage.",
-        ("A report withdrawn after a verification result keeps that result: verified counts in the numerator and "
+        ("A report withdrawn after a verification result keeps the last result recorded before its withdrawal: verified counts in the numerator and "
          "denominator, any other result (such as still-present) only in the denominator. A report withdrawn before "
          "any result (awaiting evidence at most) counts in neither. The withdrawal stays visible in "
          "remediation.outcomes-by-state.",
          "Advisory changes are never counted as verified.") + _COMMON_LIMITS,
         history_sources=("work-events", "verification-history"),
         numerator="Reports whose outcome at the window end is verified, including withdrawn reports whose last "
-                  "verification result before the window end was verified.",
+                  "verification result before their withdrawal was verified.",
         denominator="Reports with a recorded outcome other than report-withdrawn, plus withdrawn reports with a "
-                    "verification result recorded before the window end.",
+                    "verification result recorded before their withdrawal.",
         reads_verification=True,
     ),
     MetricDefinition(
@@ -531,8 +532,9 @@ class ReportOutcome:
     state: str  # latest recorded state before the as-of time, or "not-recorded"
     first_verified_at: datetime | None
     # The state the verification rate uses: `state`, except that a withdrawn
-    # report keeps its last verification result before the as-of time, and
-    # None when it was withdrawn before any result.
+    # report keeps its last verification result recorded before the work
+    # event that withdrew it (and before the as-of time), and None when it
+    # was withdrawn before any result.
     rate_state: str | None = None
 
 
@@ -542,7 +544,7 @@ def report_outcomes(
     """One outcome per remediation report, from history recorded before `as_of`."""
 
     latest: dict[tuple[str, int], tuple[int, str]] = {}
-    last_result: dict[tuple[str, int], tuple[int, str]] = {}
+    results: dict[tuple[str, int], list[tuple[int, datetime, str]]] = {}
     verified: dict[tuple[str, int], datetime] = {}
     for row in history:
         at = _aware(row["evaluated_at"], "evaluated_at")
@@ -552,10 +554,8 @@ def report_outcomes(
         sequence = int(row["sequence"])
         if key not in latest or sequence > latest[key][0]:
             latest[key] = (sequence, str(row["verification_state"]))
-        if row["verification_state"] not in NON_RESULT_STATES and (
-            key not in last_result or sequence > last_result[key][0]
-        ):
-            last_result[key] = (sequence, str(row["verification_state"]))
+        if row["verification_state"] not in NON_RESULT_STATES:
+            results.setdefault(key, []).append((sequence, at, str(row["verification_state"])))
         if row["verification_state"] == "verified" and (key not in verified or at < verified[key]):
             verified[key] = at
     outcomes = []
@@ -569,9 +569,16 @@ def report_outcomes(
         # Work that left done withdraws the report, as recorded by the work
         # event, even when no evaluation ran in between to record it.
         left = row.get("left_done_at")
-        if left is not None and _aware(left, "left_done_at") < as_of:
+        left_at = None if left is None else _aware(left, "left_done_at")
+        if left_at is not None and left_at < as_of:
             state = "report-withdrawn"
-        rate_state = (last_result[key][1] if key in last_result else None) if state == "report-withdrawn" else state
+        rate_state: str | None = state
+        if state == "report-withdrawn":
+            # Frozen at the work event that took this revision out of done: a
+            # result recorded at or after it never changes the contribution.
+            cutoff = left_at if left_at is not None and left_at < as_of else as_of
+            before = [item for item in results.get(key, ()) if item[1] < cutoff]
+            rate_state = max(before)[2] if before else None
         outcomes.append(
             ReportOutcome(
                 work_item_id=key[0], finding_id=str(row["finding_id"]), revision=key[1],

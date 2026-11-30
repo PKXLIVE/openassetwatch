@@ -199,6 +199,48 @@ class OutcomeMetricsPostgresTests(unittest.TestCase):
         self.assertEqual(self.window("remediation.verification-rate", end=3)["total"]["value"], 1.0)
         self.assertEqual(self.window("remediation.verification-rate", end=5)["total"], before)
 
+    def _late_result(self, state: str, when: float) -> None:
+        """Append a result for the withdrawn revision after its withdrawal.
+
+        Production evaluation records only `report-withdrawn` once work leaves
+        done; this row stands for any later result for the same revision.
+        """
+        self.h._exec(
+            """
+            INSERT INTO finding_verification_history (
+                work_item_id, finding_id, site_id, report_revision, sequence, ruleset_version, previous_state,
+                verification_state, reason_codes, after_evidence_references, finding_status,
+                finding_evidence_observed_at, collection_status, input_digest, evaluated_at, evaluation_run_id
+            )
+            SELECT work_item_id, finding_id, site_id, report_revision, sequence + 1, ruleset_version,
+                   verification_state, :state, reason_codes, after_evidence_references, finding_status,
+                   finding_evidence_observed_at, collection_status, input_digest, :t, evaluation_run_id
+            FROM finding_verification_history
+            WHERE site_id = 'site-a' ORDER BY report_revision DESC, sequence DESC LIMIT 1
+            """,
+            state=state, t=at(when),
+        )
+
+    def test_verified_withdrawn_report_is_frozen_against_later_results(self) -> None:
+        finding_id = self._verified_report()  # verified at 2.5h
+        self._reopen_work(finding_id, 3)  # withdrawn at 3h
+        self._late_result("still-present", 6)
+        rate = self.window("remediation.verification-rate")["total"]
+        self.assertEqual((rate["numerator"], rate["denominator"]), (1, 1))
+
+    def test_still_present_withdrawn_report_is_frozen_against_later_results(self) -> None:
+        finding_id = self._verified_report()
+        self.h._inventory(at(4), version="1.2.0")
+        self.h._match(at(4), "affected", "installed-version-in-affected-range", installed="1.2.0")
+        self.h._evaluate(at(4.5))  # still present
+        self._reopen_work(finding_id, 5)  # withdrawn at 5h
+        self._late_result("verified", 7)
+        rate = self.window("remediation.verification-rate")["total"]
+        self.assertEqual((rate["numerator"], rate["denominator"]), (0, 1))
+        states = {cell["dimensions"]["verification_state"]: cell["value"]
+                  for cell in self.window("remediation.outcomes-by-state", end=6)["breakdown"]}
+        self.assertEqual(states["report-withdrawn"], 1)
+
     def test_episode_that_began_before_the_window_keeps_its_recorded_start(self) -> None:
         self._verified_report()  # one episode: 0.5h -> 2.5h
         band = self._band()

@@ -58,7 +58,9 @@ outcomes and time to verification, at its first verified time.
 
 Reopening or cancelling work withdraws its report, but it does not erase a
 verification result already recorded. For the verification rate, a withdrawn
-report keeps its last verification result recorded before the window end:
+report's contribution is frozen at the recorded work event that took that
+revision out of done. It keeps its last verification result recorded before
+that event (and before the window end):
 
 | Last result before the withdrawal | Numerator | Denominator |
 | --- | --- | --- |
@@ -71,8 +73,11 @@ observed yet. The withdrawal itself is still recorded: such a report appears
 as `report-withdrawn` in `remediation.outcomes-by-state` and in the
 verification history. A rate over a past window never changes when later work
 events or evaluations are recorded, because only events before the window end
-are read. For example, one report verified and one still present give 1/2, and
-the rate stays 1/2 after both work items are reopened.
+are read. A result recorded for the same revision after its withdrawal never
+changes the numerator or the denominator. For example, one report verified and
+one still present give 1/2, and the rate stays 1/2 after both work items are
+reopened. Until the withdrawal, an active report counts by its latest recorded
+state, as before.
 
 ## Measurement states
 
@@ -136,7 +141,7 @@ for work metrics).
 | `remediation.reports` | remediation-reports | window | Work marked done in the window | — |
 | `remediation.verified` | remediation-reports | window | Reports whose first recorded verified outcome is in the window | — |
 | `remediation.outcomes-by-state` | remediation-reports | window | Reports made in the window by latest recorded state at the window end, or `not-recorded` | `verification_state` / `verification_state` |
-| `remediation.verification-rate` | ratio | window | Numerator: reports made in the window that are verified at the window end, including withdrawn reports whose last result before the window end was verified. Denominator: those reports with a recorded state other than `report-withdrawn`, plus withdrawn reports with a result before the window end. Not-recorded reports are left out and reported in coverage. | — |
+| `remediation.verification-rate` | ratio | window | Numerator: reports made in the window that are verified at the window end, including withdrawn reports whose last result before their withdrawal was verified. Denominator: those reports with a recorded state other than `report-withdrawn`, plus withdrawn reports with a result before their withdrawal. Not-recorded reports are left out and reported in coverage. | — |
 | `remediation.time-to-verified-from-detection` | hours | window | First detection to first verified outcome, for reports first verified in the window | — |
 | `remediation.time-to-verified-from-report` | hours | window | Report to first verified outcome, for reports first verified in the window | — |
 | `remediation.done-unverified` | work-items | current | Work items marked done whose latest report is not verified, by recorded state | `verification_state` / `verification_state` |
@@ -209,8 +214,8 @@ The response is a strict contract (`MetricResultResponse`):
   "value_kind": "ratio",
   "counting_grain": "remediation report",
   "population": "Reports made inside the window with a recorded outcome.",
-  "numerator_definition": "Reports whose outcome at the window end is verified, including withdrawn reports whose last verification result before the window end was verified.",
-  "denominator_definition": "Reports with a recorded outcome other than report-withdrawn, plus withdrawn reports with a verification result recorded before the window end.",
+  "numerator_definition": "Reports whose outcome at the window end is verified, including withdrawn reports whose last verification result before their withdrawal was verified.",
+  "denominator_definition": "Reports with a recorded outcome other than report-withdrawn, plus withdrawn reports with a verification result recorded before their withdrawal.",
   "time_semantics": "window",
   "time_range": {"start": "2026-10-26T00:00:00Z", "end": "2026-11-25T00:00:00Z"},
   "filters": {"site_id": "site-a", "action_band": null, "verification_state": null},
