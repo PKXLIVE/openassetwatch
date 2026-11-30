@@ -107,16 +107,26 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         # The store reads the database clock while it holds the service's lock.
         self.assertIsNone(kwargs["as_of"])
 
-    def test_a_past_cutoff_is_passed_through_and_a_future_or_naive_one_is_refused(self) -> None:
+    def test_an_aware_cutoff_goes_to_the_store_and_a_naive_one_is_refused(self) -> None:
         self.store.service_exposure.return_value = exposure_result()
-        admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=NOW,
-                               admin_token=TOKEN)
-        self.assertEqual(self.store.service_exposure.call_args.kwargs["as_of"], NOW)
-        for as_of in (datetime.now(timezone.utc) + timedelta(hours=1), NOW.replace(tzinfo=None)):
-            with self.subTest(as_of=as_of), self.assertRaises(HTTPException) as raised:
-                admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of,
-                                       admin_token=TOKEN)
-            self.assertEqual(raised.exception.status_code, 400)
+        # The handler does not compare a cutoff with the application clock;
+        # the store compares it with database time.
+        for as_of in (NOW, datetime.now(timezone.utc) + timedelta(hours=1)):
+            admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of,
+                                   admin_token=TOKEN)
+            self.assertEqual(self.store.service_exposure.call_args.kwargs["as_of"], as_of)
+        self.store.service_exposure.side_effect = ExposureValueError("as_of cannot be in the future")
+        with self.assertRaises(HTTPException) as raised:
+            admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443,
+                                   as_of=datetime.now(timezone.utc) + timedelta(hours=1), admin_token=TOKEN)
+        self.assertEqual((raised.exception.status_code, raised.exception.detail),
+                         (400, "as_of cannot be in the future"))
+        self.store.reset_mock(side_effect=True)
+        with self.assertRaises(HTTPException) as raised:
+            admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443,
+                                   as_of=NOW.replace(tzinfo=None), admin_token=TOKEN)
+        self.assertEqual(raised.exception.status_code, 400)
+        self.store.service_exposure.assert_not_called()
 
     def test_an_asset_outside_the_site_is_not_found(self) -> None:
         self.store.service_exposure.return_value = None

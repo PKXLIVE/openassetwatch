@@ -575,6 +575,47 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
                     self.assertEqual(in_read, change_time < cutoff, pause)
                     self.assertEqual(in_read, pause == "holding-service-lock")
 
+    def test_the_route_replays_its_default_cutoff_and_refuses_one_beyond_database_time(self) -> None:
+        """PostgreSQL alone decides whether a cutoff is in the future, whatever the application clock says."""
+
+        from fastapi import HTTPException
+
+        from app.main import admin_service_exposure
+
+        self._migrate()
+        observed = self._db_now() - timedelta(hours=1)
+        self.live.record(
+            "site-a", asset_id="asset-1", protocol="tcp", port=443, boundary="internet", assertion="reachable",
+            evidence_kind="configuration-review", evidence_reference="CFG-1", observed_at=observed,
+            valid_until=observed + timedelta(days=30), reason="reviewed", actor="sam",
+            supersedes_evidence_id=None, expected_revision=None)
+
+        def application_clock(offset: timedelta) -> type[datetime]:
+            class Clock(datetime):
+                @classmethod
+                def now(cls, tz: Any = None) -> datetime:  # type: ignore[override]
+                    return datetime.now(tz) + offset
+
+            return Clock
+
+        def route(as_of: datetime | None) -> dict[str, Any]:
+            return admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of,
+                                          admin_token="test-admin-token")
+
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": "test-admin-token"}):
+            # The application clock runs an hour behind PostgreSQL.
+            with patch("app.main.datetime", application_clock(-timedelta(hours=1))):
+                default = route(None)
+                self.assertEqual(default["exposure_state"], "internet-reachable")
+                replayed = route(default["as_of"])
+            self.assertEqual(self._replayable(replayed), self._replayable(default))
+            # The application clock runs a day ahead; database time still refuses a later cutoff.
+            with patch("app.main.datetime", application_clock(timedelta(days=1))), \
+                    self.assertRaises(HTTPException) as raised:
+                route(self._db_now() + timedelta(minutes=5))
+            self.assertEqual(raised.exception.status_code, 400)
+            self.assertEqual(raised.exception.detail, "as_of cannot be in the future")
+
     def test_the_database_clock_sets_recording_times_the_default_cutoff_and_the_latest_cutoff(self) -> None:
         self._migrate()
         before = self._db_now()

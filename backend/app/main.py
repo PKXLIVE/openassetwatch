@@ -3475,13 +3475,12 @@ def admin_service_exposure(
     """Explainable exposure of one service on one asset, derived from reviewed evidence. Read-only."""
 
     _require_exposure_evidence_token(admin_token)
-    # Without a cutoff the store uses the database clock, read under the
-    # service's lock; with one, the store also refuses a cutoff later than it.
-    if as_of is not None:
-        if as_of.tzinfo is None or as_of.utcoffset() is None:
-            raise HTTPException(status_code=400, detail="as_of must include a timezone")
-        if as_of > datetime.now(timezone.utc):
-            raise HTTPException(status_code=400, detail="as_of cannot be in the future")
+    # PostgreSQL alone decides whether a cutoff is in the future: the store
+    # reads its clock under the service's lock, uses it when no cutoff is
+    # given, and refuses a later one. The application clock is not consulted,
+    # so a default cutoff can always be replayed exactly.
+    if as_of is not None and (as_of.tzinfo is None or as_of.utcoffset() is None):
+        raise HTTPException(status_code=400, detail="as_of must include a timezone")
     result = _exposure_evidence_call(
         lambda: _exposure_evidence_store().service_exposure(
             site_id, asset_id=asset_id, protocol=protocol, port=port, as_of=as_of
