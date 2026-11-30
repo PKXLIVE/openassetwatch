@@ -16,7 +16,7 @@ One record is one canonical, typed value at one site:
 
 | `scope_type` | Canonical value | Refused |
 | --- | --- | --- |
-| `root-domain`, `fqdn` | Lowercase ASCII; internationalized labels in their IDNA2008 A-label (`xn--`) form; no trailing dot | Wildcards, schemes, ports, single labels, numeric top-level labels, invalid or non-canonical A-labels, and characters IDNA2008 disallows (for example full-width forms, joiners, non-ASCII capitals) |
+| `root-domain`, `fqdn` | Lowercase ASCII; internationalized labels in their IDNA2008 A-label (`xn--`) form; no trailing dot | Wildcards, schemes, ports, single labels, numeric top-level labels, invalid or non-canonical A-labels, characters IDNA2008 disallows (for example full-width forms and non-ASCII capitals), and joiners outside their permitted context |
 | `public-ip` | Compressed address | Private, loopback, link-local, shared, documentation, multicast, other special-purpose, and IPv4-mapped IPv6 addresses |
 | `cidr` | Network with host bits zero | Host bits set, IPv4 broader than `/8`, IPv6 broader than `/16`, and any network that **contains** non-public space |
 | `asn` | `AS<number>` | Reserved, private-use, documentation, and `AS_TRANS` numbers |
@@ -24,6 +24,16 @@ One record is one canonical, typed value at one site:
 **Distinct names stay distinct.** Only ASCII letters are case-folded. No
 compatibility mapping is applied, so names such as `faß.example` and
 `fass.example`, or `ς.example` and `σ.example`, are different records.
+
+**Joiners follow IDNA2008 contextual rules.** The zero width joiner
+(U+200D) and zero width non-joiner (U+200C) are CONTEXTJ code points
+(RFC 5892, Appendix A.1 and A.2). They are accepted only where that context is
+met, for example directly after a virama in an Indic script, where they
+change how a name is written and read. There they are kept in the A-label, so
+a name with a joiner, the same name with a non-joiner, and the name without
+either are three different records. Anywhere else, for example between Latin
+letters, the label is refused; a joiner is never silently removed to make a
+name match another.
 
 **Networks must be wholly public.** A network is refused if it overlaps any
 special-purpose block that is not globally reachable (IANA IPv4 and IPv6

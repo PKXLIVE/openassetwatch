@@ -248,6 +248,46 @@ class ExternalScopePostgresTests(unittest.TestCase):
         self._exec("UPDATE external_scopes SET requester_label = 'alex', approver_label = 'mallory'")
         self.assertEqual(self._code(), "SCOPE_RECORD_INCONSISTENT")
 
+    def _insert_event(self, scope_id: str, *, revision: int, event_type: str, previous_status: str,
+                      approver: str | None, actor: str) -> None:
+        """Append a history row directly, copying the verified snapshot (revision 2)."""
+
+        self._exec(
+            """
+            INSERT INTO external_scope_events (
+                scope_id, site_id, revision, event_type, previous_status, status, scope_type, scope_value,
+                allowed_capabilities, blocked_providers, retention_days, raw_payload_retention,
+                verification_method, evidence_reference, evidence_covers, approved_at, expires_at, reason,
+                principal, requester_label, approver_label, actor_label, actor_verification, occurred_at
+            )
+            SELECT scope_id, site_id, :revision, :event_type, :previous_status, 'verified', scope_type, scope_value,
+                   allowed_capabilities, blocked_providers, retention_days, raw_payload_retention,
+                   verification_method, evidence_reference, evidence_covers, approved_at, expires_at, reason,
+                   principal, requester_label, :approver, :actor, actor_verification, occurred_at
+            FROM external_scope_events WHERE scope_id = :scope_id AND revision = 2
+            """,
+            scope_id=scope_id, revision=revision, event_type=event_type, previous_status=previous_status,
+            approver=approver, actor=actor,
+        )
+
+    def test_database_requires_the_approver_as_actor_for_verified_and_renewed_events(self) -> None:
+        self._migrate()
+        scope_id = self._verified()["scope_id"]
+        revision = 3
+        for event_type, previous_status in (("verified", "proposed"), ("renewed", "verified")):
+            for approver, actor in ((None, "sam"), ("sam", "alex")):
+                with self.subTest(event_type=event_type, approver=approver), self.assertRaises(IntegrityError):
+                    self._insert_event(scope_id, revision=revision, event_type=event_type,
+                                       previous_status=previous_status, approver=approver, actor=actor)
+            # A valid event of the same type is still accepted.
+            self._insert_event(scope_id, revision=revision, event_type=event_type, previous_status=previous_status,
+                               approver="sam", actor="sam")
+            revision += 1
+        rows = self._rows("SELECT event_type, approver_label, actor_label FROM external_scope_events"
+                          " WHERE revision >= 3 ORDER BY revision")
+        self.assertEqual(rows, [{"event_type": "verified", "approver_label": "sam", "actor_label": "sam"},
+                                {"event_type": "renewed", "approver_label": "sam", "actor_label": "sam"}])
+
     def test_expiry_denies_at_the_exact_cutoff_and_renewal_restores(self) -> None:
         self._migrate()
         verified = self._verified()

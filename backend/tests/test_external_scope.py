@@ -106,6 +106,22 @@ class ScopeValueTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ScopeValueError):
                 normalize_scope("fqdn", value)
 
+    def test_joiners_follow_idna2008_contextual_rules(self) -> None:
+        # A zero width joiner or non-joiner is valid only in an IDNA2008
+        # CONTEXTJ context, here directly after a virama (Devanagari KA and
+        # VIRAMA, then SSA). There it is kept, so the three names stay distinct.
+        virama = "\u0915\u094d"
+        joined = normalize_scope("fqdn", virama + "\u200d\u0937.example")
+        non_joined = normalize_scope("fqdn", virama + "\u200c\u0937.example")
+        plain = normalize_scope("fqdn", virama + "\u0937.example")
+        for value in (joined, non_joined, plain):
+            self.assertRegex(value, r"^xn--[a-z0-9-]+\.example$")
+        self.assertEqual(len({joined, non_joined, plain}), 3)
+        # Outside that context a joiner is refused, never silently removed.
+        for value in ("ex\u200dample.com", "ex\u200cample.com", "\u200dexample.com", "\u0915\u200d\u0937.example"):
+            with self.subTest(value=ascii(value)), self.assertRaises(ScopeValueError):
+                normalize_scope("fqdn", value)
+
     def test_invalid_domains_are_rejected(self) -> None:
         for value in ("*.example.com", "example", "-bad.example.com", "bad-.example.com", "a..example.com",
                       "exa mple.com", "1.2.3.4", "example.123", "a" * 64 + ".com", "", "http://example.com"):
