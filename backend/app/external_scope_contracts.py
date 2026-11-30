@@ -133,7 +133,10 @@ class ExternalScopeEventResponse(StrictScopeContract):
     expires_at: datetime | None = None
     reason: str
     principal: Literal["api-admin-token"]
-    actor_label: str
+    requester_label: str
+    approver_label: str | None = None
+    actor_label: str = Field(..., description="Who wrote this event: the requester of a proposal, the approver "
+                             "of a verification or renewal, or whoever rejected.")
     actor_verification: Literal["unverified"]
     occurred_at: datetime
 

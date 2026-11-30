@@ -68,7 +68,7 @@ def event_for(row: dict) -> dict:
         "scope_id", "site_id", "revision", "status", "scope_type", "scope_value", "allowed_capabilities",
         "blocked_providers", "retention_days", "raw_payload_retention", "verification_method",
         "evidence_reference", "evidence_covers", "approved_at", "expires_at", "reason", "principal",
-        "actor_verification",
+        "actor_verification", "requester_label", "approver_label",
     )
     event = {field: row[field] for field in fields}
     event["actor_label"] = row["approver_label"] if row["status"] == "verified" else row["requester_label"]
@@ -88,6 +88,23 @@ class ScopeValueTests(unittest.TestCase):
         self.assertEqual(normalize_scope("root-domain", "EXAMPLE.org"), "example.org")
         # Internationalized names are stored in their ASCII form.
         self.assertEqual(normalize_scope("fqdn", "bücher.example"), "xn--bcher-kva.example")
+
+    def test_internationalized_names_keep_distinct_identities(self) -> None:
+        # Older mappings fold these into other names (sharp s to "ss", final
+        # sigma to sigma). Each is a distinct registrable name and stays one.
+        pairs = (("faß.example", "fass.example"), ("ς.example", "σ.example"), ("straße.example", "strasse.example"))
+        for left, right in pairs:
+            with self.subTest(left=left):
+                self.assertNotEqual(normalize_scope("fqdn", left), normalize_scope("fqdn", right))
+        self.assertEqual(normalize_scope("fqdn", "faß.example"), "xn--fa-hia.example")
+        self.assertEqual(normalize_scope("fqdn", "fass.example"), "fass.example")
+        # ASCII letters are case-folded; an A-label is accepted as written.
+        self.assertEqual(normalize_scope("fqdn", "Bücher.EXAMPLE"), "xn--bcher-kva.example")
+        self.assertEqual(normalize_scope("fqdn", "XN--BCHER-KVA.example"), "xn--bcher-kva.example")
+        # Characters that a lenient mapping would turn into other names are refused.
+        for value in ("ｅｘａｍｐｌｅ.com", "BÜCHER.example", "xn--a.example", "ex\u200dample.com"):
+            with self.subTest(value=value), self.assertRaises(ScopeValueError):
+                normalize_scope("fqdn", value)
 
     def test_invalid_domains_are_rejected(self) -> None:
         for value in ("*.example.com", "example", "-bad.example.com", "bad-.example.com", "a..example.com",
@@ -110,6 +127,17 @@ class ScopeValueTests(unittest.TestCase):
         for value in ("1.2.3.4/24", "10.0.0.0/8", "0.0.0.0/0", "1.0.0.0/7", "2001::/15", "1.2.3.4", "1.2.3.0/33"):
             with self.subTest(value=value), self.assertRaises(ScopeValueError):
                 normalize_scope("cidr", value)
+
+    def test_cidr_containing_any_nonpublic_space_is_rejected(self) -> None:
+        # Each of these is classified as global at the network level, yet
+        # contains private, shared, documentation, or other special space.
+        for value in ("192.0.0.0/8", "172.0.0.0/8", "100.0.0.0/8", "198.0.0.0/8", "203.0.0.0/8",
+                      "2001::/16", "2001:db8::/31", "2002::/16", "3ffe::/16"):
+            with self.subTest(value=value), self.assertRaises(ScopeValueError):
+                normalize_scope("cidr", value)
+        for value in ("8.0.0.0/8", "1.2.3.0/24", "100.128.0.0/9", "172.32.0.0/11", "2a00::/16", "2001:4860::/32"):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_scope("cidr", value), value)
 
     def test_asn_is_canonical_and_public(self) -> None:
         self.assertEqual(normalize_scope("asn", "as13335"), "AS13335")
@@ -215,6 +243,22 @@ class GuardTests(unittest.TestCase):
             with self.subTest(latest=latest is None):
                 decision = guard(row, event=latest)
                 self.assertEqual((decision["allowed"], decision["reason_code"]), (False, "SCOPE_RECORD_INCONSISTENT"))
+
+    def test_requester_or_approver_drift_after_approval_is_inconsistent(self) -> None:
+        row = verified_row()
+        event = event_for(row)
+        for field, value in (("requester_label", "mallory"), ("approver_label", "mallory")):
+            with self.subTest(field=field):
+                drifted = dict(row, **{field: value})
+                self.assertFalse(record_agrees(drifted, event))
+                decision = guard(drifted, event=event)
+                self.assertEqual((decision["allowed"], decision["reason_code"]), (False, "SCOPE_RECORD_INCONSISTENT"))
+        # The actor of a verification is its approver; of a proposal, its requester.
+        self.assertFalse(record_agrees(row, dict(event, actor_label="alex")))
+        proposed = verified_row(status="proposed", approver_label=None, verification_method=None,
+                                evidence_reference=None, evidence_covers=None, approved_at=None, expires_at=None)
+        self.assertTrue(record_agrees(proposed, event_for(proposed)))
+        self.assertFalse(record_agrees(proposed, dict(event_for(proposed), actor_label="sam")))
 
     def test_guard_requires_an_aware_evaluation_time(self) -> None:
         with self.assertRaises(ScopeValueError):

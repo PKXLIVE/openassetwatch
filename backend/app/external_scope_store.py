@@ -111,6 +111,8 @@ def project_event(row: dict[str, Any]) -> dict[str, Any]:
         "expires_at": row["expires_at"],
         "reason": row["reason"],
         "principal": row["principal"],
+        "requester_label": row["requester_label"],
+        "approver_label": row["approver_label"],
         "actor_label": row["actor_label"],
         "actor_verification": row["actor_verification"],
         "occurred_at": row["occurred_at"],
@@ -120,8 +122,8 @@ def project_event(row: dict[str, Any]) -> dict[str, Any]:
 _EVENT_COLUMNS = (
     "event_id, scope_id, site_id, revision, event_type, previous_status, status, scope_type, scope_value,"
     " allowed_capabilities, blocked_providers, retention_days, raw_payload_retention, verification_method,"
-    " evidence_reference, evidence_covers, approved_at, expires_at, reason, principal, actor_label,"
-    " actor_verification, occurred_at"
+    " evidence_reference, evidence_covers, approved_at, expires_at, reason, principal, requester_label,"
+    " approver_label, actor_label, actor_verification, occurred_at"
 )
 
 
@@ -175,23 +177,26 @@ class SqlExternalScopeStore:
     def list_scopes(
         self,
         *,
-        site_id: str | None = None,
+        site_id: str,
         status: str | None = None,
         limit: int = 50,
         offset: int = 0,
         now: datetime,
     ) -> dict[str, Any]:
-        """Scope records, optionally for one site and one effective status."""
+        """Scope records of one site, optionally for one effective status.
 
+        A site is always required: one site's records are never listed with
+        another's.
+        """
+
+        if not isinstance(site_id, str) or not site_id:
+            raise ValueError("site_id is required")
         self.ensure_schema()
         if status is not None and status not in EFFECTIVE_STATUSES:
             raise ValueError("invalid status")
         bounded_limit, bounded_offset = _bounded_page(limit, offset)
-        clauses: list[str] = []
-        params: dict[str, Any] = {"now": now}
-        if site_id is not None:
-            clauses.append("s.site_id = :site_id")
-            params["site_id"] = site_id
+        clauses: list[str] = ["s.site_id = :site_id"]
+        params: dict[str, Any] = {"now": now, "site_id": site_id}
         if status == "expired":
             clauses.append("s.status = 'verified' AND s.expires_at <= :now")
         elif status == "verified":
@@ -291,12 +296,13 @@ class SqlExternalScopeStore:
                     scope_id, site_id, revision, event_type, previous_status, status, scope_type, scope_value,
                     allowed_capabilities, blocked_providers, retention_days, raw_payload_retention,
                     verification_method, evidence_reference, evidence_covers, approved_at, expires_at, reason,
-                    principal, actor_label, actor_verification, occurred_at
+                    principal, requester_label, approver_label, actor_label, actor_verification, occurred_at
                 ) VALUES (
                     :scope_id, :site_id, :revision, :event_type, :previous_status, :status, :scope_type,
                     :scope_value, CAST(:allowed_capabilities AS JSONB), CAST(:blocked_providers AS JSONB),
                     :retention_days, :raw_payload_retention, :verification_method, :evidence_reference,
-                    CAST(:evidence_covers AS JSONB), :approved_at, :expires_at, :reason, :principal, :actor,
+                    CAST(:evidence_covers AS JSONB), :approved_at, :expires_at, :reason, :principal,
+                    :requester_label, :approver_label, :actor,
                     'unverified', :at
                 )
                 RETURNING """ + _EVENT_COLUMNS

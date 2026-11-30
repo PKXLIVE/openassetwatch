@@ -3298,13 +3298,13 @@ def _external_scope_call(operation, failure_detail: str):
 
 @app.get("/api/v1/admin/external-scopes", response_model=ExternalScopeListResponse)
 def admin_external_scope_list(
-    site_id: str | None = Query(default=None, min_length=1, max_length=128),
+    site_id: str = Query(..., min_length=1, max_length=128),
     status: str | None = Query(default=None, min_length=1, max_length=16),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
     admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
 ):
-    """Registered external scope. `status` filters by effective status, including `expired`."""
+    """Registered external scope of one site. `status` filters by effective status, including `expired`."""
 
     _require_external_scope_token(admin_token)
     return _external_scope_call(

@@ -68,7 +68,7 @@ class ExternalScopeApiTests(unittest.TestCase):
 
     def calls(self):
         return (
-            lambda token: admin_external_scope_list(admin_token=token),
+            lambda token: admin_external_scope_list(site_id="site-a", admin_token=token),
             lambda token: admin_external_scope_history("site-a", SCOPE_ID, admin_token=token),
             lambda token: admin_propose_external_scope(propose_request(), "site-a", admin_token=token),
             lambda token: admin_verify_external_scope(verify_request(), "site-a", SCOPE_ID, admin_token=token),
@@ -163,6 +163,13 @@ class ExternalScopeApiTests(unittest.TestCase):
         admin_external_scope_list(site_id="site-a", status="expired", limit=50, offset=0, admin_token=TOKEN)
         kwargs = self.store.list_scopes.call_args.kwargs
         self.assertEqual((kwargs["site_id"], kwargs["status"]), ("site-a", "expired"))
+
+    def test_list_requires_a_site(self) -> None:
+        operation = app.openapi()["paths"]["/api/v1/admin/external-scopes"]["get"]
+        site = next(item for item in operation["parameters"] if item["name"] == "site_id")
+        # The HTTP contract requires it; an omitted site never reaches the store.
+        self.assertTrue(site["required"])
+        self.assertEqual((site["schema"].get("minLength"), site["in"]), (1, "query"))
 
     def test_contracts_are_strict(self) -> None:
         invalid = (

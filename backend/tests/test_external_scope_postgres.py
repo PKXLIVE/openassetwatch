@@ -206,6 +206,48 @@ class ExternalScopePostgresTests(unittest.TestCase):
         self.assertEqual([item["scope_id"] for item in listed["items"]], [site_b["scope_id"]])
         self.assertTrue(self._guard("site-a")["allowed"])
 
+    def test_list_requires_a_site_and_shows_only_that_sites_records(self) -> None:
+        self._migrate()
+        site_a = self._verified("site-a")
+        site_b, _ = self._propose("site-b")
+        for site_id in (None, ""):
+            with self.subTest(site_id=site_id), self.assertRaises(ValueError):
+                self.store.list_scopes(site_id=site_id, now=T)
+        with self.assertRaises(TypeError):
+            self.store.list_scopes(now=T)  # pylint: disable=missing-kwoa
+        for site_id, expected in (("site-a", site_a), ("site-b", site_b)):
+            with self.subTest(site_id=site_id):
+                listed = self.store.list_scopes(site_id=site_id, now=T)
+                self.assertEqual([(item["site_id"], item["scope_id"]) for item in listed["items"]],
+                                 [(site_id, expected["scope_id"])])
+                self.assertEqual(listed["total"], 1)
+        self.assertEqual(self.store.list_scopes(site_id="site-missing", now=T)["total"], 0)
+
+    def test_history_keeps_requester_approver_and_actor_and_drift_is_denied(self) -> None:
+        self._migrate()
+        verified = self._verified()
+        rejected, _ = self.store.reject("site-a", verified["scope_id"], actor="riley", reason="contract ended",
+                                        expected_revision=2, at=T + timedelta(days=2))
+        events = self.store.list_history("site-a", verified["scope_id"])["items"]
+        self.assertEqual([(item["event_type"], item["requester_label"], item["approver_label"], item["actor_label"])
+                          for item in events],
+                         [("proposed", "alex", None, "alex"), ("verified", "alex", "sam", "sam"),
+                          ("rejected", "alex", "sam", "riley")])
+        self.assertEqual((rejected["requester_label"], rejected["approver_label"]), ("alex", "sam"))
+
+    def test_requester_changed_after_approval_is_inconsistent_and_denied(self) -> None:
+        self._migrate()
+        verified = self._verified()
+        self.assertTrue(self._guard()["allowed"])
+        self._exec("UPDATE external_scopes SET requester_label = 'mallory'")
+        self.assertEqual(self._code(), "SCOPE_RECORD_INCONSISTENT")
+        self.assertEqual(self.store.list_scopes(site_id="site-a", now=T)["items"][0]["integrity_state"], "inconsistent")
+        with self.assertRaises(ExternalScopeError) as raised:
+            self.store.reject("site-a", verified["scope_id"], actor="sam", reason="r", expected_revision=2, at=T)
+        self.assertEqual(raised.exception.kind, "conflict")
+        self._exec("UPDATE external_scopes SET requester_label = 'alex', approver_label = 'mallory'")
+        self.assertEqual(self._code(), "SCOPE_RECORD_INCONSISTENT")
+
     def test_expiry_denies_at_the_exact_cutoff_and_renewal_restores(self) -> None:
         self._migrate()
         verified = self._verified()
@@ -214,10 +256,10 @@ class ExternalScopePostgresTests(unittest.TestCase):
         self.assertEqual(self._code(at=expires), "SCOPE_EXPIRED")
         self.assertEqual(self._code(at=expires + timedelta(days=1)), "SCOPE_EXPIRED")
         self.assertEqual(self._code(at=verified["approved_at"] - timedelta(microseconds=1)), "SCOPE_NOT_YET_APPROVED")
-        self.assertEqual([item["effective_status"] for item in self.store.list_scopes(status="expired",
+        self.assertEqual([item["effective_status"] for item in self.store.list_scopes(site_id="site-a", status="expired",
                                                                                      now=expires)["items"]],
                          ["expired"])
-        self.assertEqual(self.store.list_scopes(status="verified", now=expires)["total"], 0)
+        self.assertEqual(self.store.list_scopes(site_id="site-a", status="verified", now=expires)["total"], 0)
         renewed, event = self._verify(verified, at=expires + timedelta(days=1))
         self.assertEqual((event["event_type"], event["previous_status"], renewed["revision"]), ("renewed", "verified", 3))
         self.assertTrue(self._guard(at=expires + timedelta(days=2))["allowed"])
@@ -295,7 +337,7 @@ class ExternalScopePostgresTests(unittest.TestCase):
         self._exec("UPDATE external_scopes SET expires_at = expires_at + interval '300 days'")
         self.assertEqual(self._code(at=verified["expires_at"] + timedelta(days=1)), "SCOPE_RECORD_INCONSISTENT")
         self.assertEqual(self._code(), "SCOPE_RECORD_INCONSISTENT")
-        self.assertEqual(self.store.list_scopes(now=T)["items"][0]["integrity_state"], "inconsistent")
+        self.assertEqual(self.store.list_scopes(site_id="site-a", now=T)["items"][0]["integrity_state"], "inconsistent")
         with self.assertRaises(ExternalScopeError) as raised:
             self.store.reject("site-a", verified["scope_id"], actor="sam", reason="r", expected_revision=2, at=T)
         self.assertEqual(raised.exception.kind, "conflict")

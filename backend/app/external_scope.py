@@ -27,8 +27,11 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import string
 from datetime import datetime, timedelta
 from typing import Any, Iterable, Mapping
+
+import idna
 
 SCOPE_PRINCIPAL = "api-admin-token"
 
@@ -60,6 +63,22 @@ MAX_EVIDENCE_COVERS = 50
 MIN_IPV4_PREFIX = 8
 MIN_IPV6_PREFIX = 16
 
+# Special-purpose space that is not globally reachable (IANA IPv4 and IPv6
+# special-purpose registries), plus multicast and reserved space. A scope may
+# not overlap any of it, even where a network-level classification calls the
+# whole range global. Blocks with a few globally reachable exceptions (for
+# example 192.0.0.0/24 and 2001::/23) are excluded whole, conservatively.
+_NONPUBLIC_IPV4 = tuple(ipaddress.ip_network(value) for value in (
+    "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
+    "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+    "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+))
+_IPV6_GLOBAL_UNICAST = ipaddress.ip_network("2000::/3")
+_NONPUBLIC_IPV6 = tuple(ipaddress.ip_network(value) for value in (
+    "2001::/23", "2001:db8::/32", "2002::/16", "3ffe::/16", "3fff::/20",
+))
+_ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
 _LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 _PROVIDER = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _ASN = re.compile(r"^(?:AS)?([0-9]{1,10})$", re.IGNORECASE)
@@ -75,22 +94,47 @@ class ScopeValueError(ValueError):
     """A caller-safe validation failure."""
 
 
+def _label(label: str) -> str:
+    """One label in its A-label form, under IDNA2008 without lenient mapping.
+
+    Only ASCII letters are case-folded. Characters that a compatibility
+    mapping would change into others (sharp s, final sigma, full-width forms,
+    joiners, non-ASCII capitals) are kept distinct or refused, so two
+    different registrable names never collapse into one record.
+    """
+
+    label = label.translate(_ASCII_LOWER)
+    try:
+        if not label.isascii():
+            return idna.alabel(label).decode("ascii")
+        if label.startswith("xn--") and idna.alabel(idna.ulabel(label)).decode("ascii") != label:
+            raise ScopeValueError("an A-label must be in its canonical form")
+    except (idna.IDNAError, UnicodeError) as exc:
+        raise ScopeValueError("invalid internationalized domain name") from exc
+    return label
+
+
 def _domain(value: str) -> str:
     text = value.strip()
     if not text or any(character in text for character in "*/:@ \t\r\n"):
         raise ScopeValueError("domain names must be plain names without wildcards, schemes, or ports")
     if text.endswith("."):
         text = text[:-1]
-    try:
-        text = text.encode("idna").decode("ascii").lower()
-    except UnicodeError as exc:
-        raise ScopeValueError("invalid domain name") from exc
+    text = ".".join(_label(label) for label in text.split("."))
     labels = text.split(".")
     if len(text) > 253 or len(labels) < 2 or not all(_LABEL.match(label) for label in labels):
         raise ScopeValueError("invalid domain name")
     if labels[-1].isdigit():
         raise ScopeValueError("a domain name cannot end in a numeric label")
     return text
+
+
+def _contains_nonpublic(network: ipaddress.IPv4Network | ipaddress.IPv6Network) -> bool:
+    if network.version == 6:
+        if not network.subnet_of(_IPV6_GLOBAL_UNICAST):
+            return True
+        return any(network.overlaps(item) for item in _NONPUBLIC_IPV6)
+    return any(network.overlaps(item) for item in _NONPUBLIC_IPV4)
 
 
 def _public_address(value: str) -> str:
@@ -100,7 +144,7 @@ def _public_address(value: str) -> str:
         raise ScopeValueError("invalid IP address") from exc
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         raise ScopeValueError("use the IPv4 form of an IPv4-mapped address")
-    if not address.is_global or address.is_multicast:
+    if not address.is_global or address.is_multicast or _contains_nonpublic(ipaddress.ip_network(address)):
         raise ScopeValueError("only public, globally routable addresses can be registered")
     return str(address)
 
@@ -118,6 +162,8 @@ def _public_network(value: str) -> str:
         raise ScopeValueError(f"networks broader than /{minimum} cannot be registered")
     if not network.is_global or network.is_multicast:
         raise ScopeValueError("only public, globally routable networks can be registered")
+    if _contains_nonpublic(network):
+        raise ScopeValueError("the network contains private, shared, documentation, or other non-public space")
     return str(network)
 
 
@@ -214,6 +260,7 @@ RECORD_FIELDS: tuple[str, ...] = (
     "scope_id", "site_id", "revision", "status", "scope_type", "scope_value", "allowed_capabilities",
     "blocked_providers", "retention_days", "raw_payload_retention", "verification_method", "evidence_reference",
     "evidence_covers", "approved_at", "expires_at", "reason", "principal", "actor_verification",
+    "requester_label", "approver_label",
 )
 
 
@@ -226,10 +273,13 @@ def record_agrees(row: Mapping[str, Any], latest_event: Mapping[str, Any] | None
         return False
     if latest_event.get("occurred_at") != row.get("updated_at"):
         return False
-    expected_actor = row.get("approver_label") if row["status"] == "verified" else (
-        row.get("requester_label") if row["status"] == "proposed" else latest_event.get("actor_label")
-    )
-    return latest_event.get("actor_label") == expected_actor
+    # The actor who wrote the revision: the approver of a verification or
+    # renewal, the requester of a proposal. A rejection's actor is its own.
+    if row["status"] == "verified":
+        return latest_event.get("actor_label") == row.get("approver_label")
+    if row["status"] == "proposed":
+        return latest_event.get("actor_label") == row.get("requester_label")
+    return bool(latest_event.get("actor_label"))
 
 
 def _decision(allowed: bool, code: str, row: Mapping[str, Any] | None) -> dict[str, Any]:

@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS external_scopes (
 );
 
 -- Append-only history: every proposal, verification, renewal, and rejection,
--- with a full snapshot of what the record became and who stated it.
+-- with a full snapshot of what the record became. Requester, approver, and
+-- the event's own actor are kept separately.
 CREATE TABLE IF NOT EXISTS external_scope_events (
     event_id BIGSERIAL PRIMARY KEY,
     scope_id TEXT NOT NULL,
@@ -99,6 +100,8 @@ CREATE TABLE IF NOT EXISTS external_scope_events (
     expires_at TIMESTAMPTZ,
     reason VARCHAR(500) NOT NULL,
     principal VARCHAR(64) NOT NULL,
+    requester_label VARCHAR(120) NOT NULL,
+    approver_label VARCHAR(120),
     actor_label VARCHAR(120) NOT NULL,
     actor_verification VARCHAR(16) NOT NULL DEFAULT 'unverified',
     occurred_at TIMESTAMPTZ NOT NULL,
@@ -114,6 +117,9 @@ CREATE TABLE IF NOT EXISTS external_scope_events (
     CHECK (event_type <> 'verified' OR status = 'verified' AND previous_status = 'proposed'),
     CHECK (event_type <> 'renewed' OR status = 'verified' AND previous_status = 'verified'),
     CHECK (event_type <> 'rejected' OR status = 'rejected' AND (previous_status IN ('proposed', 'verified'))),
+    CHECK (event_type <> 'proposed' OR approver_label IS NULL AND actor_label = requester_label),
+    CHECK (event_type <> 'verified' OR approver_label = actor_label),
+    CHECK (event_type <> 'renewed' OR approver_label = actor_label),
     CHECK (principal = 'api-admin-token'),
     CHECK (actor_verification = 'unverified')
 );

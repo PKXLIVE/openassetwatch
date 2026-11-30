@@ -16,10 +16,22 @@ One record is one canonical, typed value at one site:
 
 | `scope_type` | Canonical value | Refused |
 | --- | --- | --- |
-| `root-domain`, `fqdn` | Lowercase ASCII (internationalized names in their `xn--` form), no trailing dot | Wildcards, schemes, ports, single labels, numeric top-level labels |
-| `public-ip` | Compressed address | Private, loopback, link-local, shared, documentation, multicast, and IPv4-mapped IPv6 addresses |
-| `cidr` | Network with host bits zero | Host bits set, non-public networks, IPv4 broader than `/8`, IPv6 broader than `/16` |
+| `root-domain`, `fqdn` | Lowercase ASCII; internationalized labels in their IDNA2008 A-label (`xn--`) form; no trailing dot | Wildcards, schemes, ports, single labels, numeric top-level labels, invalid or non-canonical A-labels, and characters IDNA2008 disallows (for example full-width forms, joiners, non-ASCII capitals) |
+| `public-ip` | Compressed address | Private, loopback, link-local, shared, documentation, multicast, other special-purpose, and IPv4-mapped IPv6 addresses |
+| `cidr` | Network with host bits zero | Host bits set, IPv4 broader than `/8`, IPv6 broader than `/16`, and any network that **contains** non-public space |
 | `asn` | `AS<number>` | Reserved, private-use, documentation, and `AS_TRANS` numbers |
+
+**Distinct names stay distinct.** Only ASCII letters are case-folded. No
+compatibility mapping is applied, so names such as `faß.example` and
+`fass.example`, or `ς.example` and `σ.example`, are different records.
+
+**Networks must be wholly public.** A network is refused if it overlaps any
+special-purpose block that is not globally reachable (IANA IPv4 and IPv6
+special-purpose registries), multicast, or reserved space, even when the
+network as a whole would be classified as global. For example `192.0.0.0/8`
+contains `192.168.0.0/16` and is refused; `172.32.0.0/11` is accepted. IPv6
+scope must lie inside `2000::/3`. Blocks with only a few globally reachable
+exceptions (`192.0.0.0/24`, `2001::/23`) are excluded whole, conservatively.
 
 The same value at two sites is two independent records. A record at one site
 never authorizes use at another.
@@ -78,6 +90,13 @@ exact canonical value; evidence for `example.com` does not cover
 
 ### Who acted
 
+Every history event records the requester, the approver (once there is one),
+and the event's own actor separately: the requester for a proposal, the
+approver for a verification or renewal, and whoever rejected for a rejection.
+The current record's requester and approver must equal those of its latest
+event; a record whose requester or approver changed after approval is
+`inconsistent`, and the guard denies it.
+
 Requester and approver are **unverified labels** under the shared
 administrative token, like every other operator action today. Independent
 approval is reported as `recommended-not-enforced`: a second person is
@@ -117,7 +136,7 @@ are rejected.
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /api/v1/admin/external-scopes?site_id=&status=&limit=&offset=` | List records; `status` is the effective status (`proposed`, `verified`, `expired`, `rejected`) |
+| `GET /api/v1/admin/external-scopes?site_id=&status=&limit=&offset=` | List one site's records. `site_id` is required. `status` is the effective status (`proposed`, `verified`, `expired`, `rejected`) |
 | `POST /api/v1/admin/sites/{site_id}/external-scopes` | Propose, or re-propose a rejected value |
 | `POST /api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/verify` | Verify or renew |
 | `POST /api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/reject` | Reject or revoke |
