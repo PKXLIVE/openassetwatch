@@ -13,6 +13,7 @@ mobilization. AI may explain results; it never decides them.
 | [CTEM_ASSET_IMPORTANCE.md](CTEM_ASSET_IMPORTANCE.md) | Implemented audited asset importance: values, provenance, history, withdrawal, and its decision input |
 | [CTEM_REMEDIATION_VERIFICATION.md](CTEM_REMEDIATION_VERIFICATION.md) | Implemented evidence-based remediation verification: guidance, before-and-after evidence, states, history, and API |
 | [CTEM_EXTERNAL_SCOPE_REGISTRY.md](CTEM_EXTERNAL_SCOPE_REGISTRY.md) | Implemented verified external scope registry: canonical values, evidence-backed approval, expiry, guard, and API |
+| [CTEM_SERVICE_EXPOSURE_EVIDENCE.md](CTEM_SERVICE_EXPOSURE_EVIDENCE.md) | Implemented operator-reviewed configuration evidence and an explainable, read-only per-service exposure state |
 | [CTEM_OUTCOME_METRICS.md](CTEM_OUTCOME_METRICS.md) | Implemented security outcome metrics: versioned catalog, counting units, measurement states, and API contracts |
 | [CTEM_IMPLEMENTATION_ROADMAP.md](CTEM_IMPLEMENTATION_ROADMAP.md) | Current capability status and the recommended order of the next CTEM capabilities |
 | [CTEM_CAPABILITY_GAP_SYNTHESIS.md](CTEM_CAPABILITY_GAP_SYNTHESIS.md) | Research synthesis: CTEM capabilities classified against OpenAssetWatch, with the detail behind each gap |

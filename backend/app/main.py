@@ -9,7 +9,7 @@ from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, Body, Header, HTTPException, FastAPI, Path as ApiPath, Query, Request
@@ -172,6 +172,14 @@ from .external_scope_contracts import (
     ExternalScopeVerifyRequest,
 )
 from .external_scope_store import ExternalScopeError, SqlExternalScopeStore
+from .exposure_evidence_contracts import (
+    EVIDENCE_ID_PATTERN as EXPOSURE_EVIDENCE_ID_PATTERN,
+    ExposureEvidenceMutationResponse,
+    ExposureEvidenceRecordRequest,
+    ExposureEvidenceWithdrawRequest,
+    ServiceExposureResponse,
+)
+from .exposure_evidence_store import ExposureEvidenceError, SqlExposureEvidenceStore
 from .verification import ruleset_public as verification_ruleset_public
 from .verification_contracts import (
     FindingVerificationResponse,
@@ -3420,6 +3428,127 @@ def admin_reject_external_scope(
         "failed to reject external scope",
     )
     return {"scope": scope, "event": event}
+
+
+EXPOSURE_EVIDENCE_CAPABILITY = "service exposure evidence"
+EXPOSURE_EVIDENCE_ERROR_STATUS = {"site_not_found": 404, "asset_not_found": 404, "not_found": 404, "conflict": 409}
+
+
+def _exposure_evidence_store() -> SqlExposureEvidenceStore:
+    return SqlExposureEvidenceStore()
+
+
+def _require_exposure_evidence_token(admin_token: str | None) -> None:
+    # Exposure evidence describes which services are reachable from where, so
+    # it fails closed for reads as well as writes.
+    require_configured_admin_token(admin_token, capability=EXPOSURE_EVIDENCE_CAPABILITY)
+
+
+def _exposure_evidence_call(operation, failure_detail: str):
+    try:
+        return operation()
+    except ExposureEvidenceError as exc:
+        raise HTTPException(status_code=EXPOSURE_EVIDENCE_ERROR_STATUS[exc.kind], detail=exc.detail) from exc
+    except ValueError as exc:  # includes ExposureValueError
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        # Only a duplicate key is a concurrent first record for the same service;
+        # any other constraint failure is an internal error.
+        if getattr(exc.orig, "pgcode", None) == "23505":
+            raise HTTPException(status_code=409, detail="service evidence changed concurrently; retry") from exc
+        raise HTTPException(status_code=500, detail=failure_detail) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail=failure_detail) from exc
+
+
+@app.get("/api/v1/admin/sites/{site_id}/service-exposure", response_model=ServiceExposureResponse)
+def admin_service_exposure(
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    asset_id: str = Query(..., pattern=ASSET_ID_PATH_PATTERN),
+    protocol: Literal["tcp", "udp", "sctp"] = Query(...),
+    port: int = Query(..., ge=1, le=65535),
+    as_of: datetime | None = Query(default=None, description="Cutoff; evidence recorded at or after it is "
+                                   "not known to the result. Defaults to now; cannot be in the future."),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Explainable exposure of one service on one asset, derived from reviewed evidence. Read-only."""
+
+    _require_exposure_evidence_token(admin_token)
+    now = datetime.now(timezone.utc)
+    if as_of is None:
+        as_of = now
+    elif as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise HTTPException(status_code=400, detail="as_of must include a timezone")
+    elif as_of > now:
+        raise HTTPException(status_code=400, detail="as_of cannot be in the future")
+    result = _exposure_evidence_call(
+        lambda: _exposure_evidence_store().service_exposure(
+            site_id, asset_id=asset_id, protocol=protocol, port=port, as_of=as_of
+        ),
+        "failed to derive service exposure",
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="asset not found in this site")
+    return result
+
+
+@app.post("/api/v1/admin/sites/{site_id}/exposure-evidence", response_model=ExposureEvidenceMutationResponse)
+def admin_record_exposure_evidence(
+    payload: ExposureEvidenceRecordRequest,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Record reviewed configuration evidence for one service and boundary, optionally superseding a record."""
+
+    _require_exposure_evidence_token(admin_token)
+    evidence, event = _exposure_evidence_call(
+        lambda: _exposure_evidence_store().record(
+            site_id,
+            asset_id=payload.asset_id,
+            protocol=payload.protocol,
+            port=payload.port,
+            boundary=payload.boundary,
+            assertion=payload.assertion,
+            evidence_kind=payload.evidence_kind,
+            evidence_reference=payload.evidence_reference,
+            observed_at=payload.observed_at,
+            valid_until=payload.valid_until,
+            reason=payload.reason,
+            actor=payload.actor,
+            supersedes_evidence_id=payload.supersedes_evidence_id,
+            expected_revision=payload.expected_revision,
+            at=datetime.now(timezone.utc),
+        ),
+        "failed to record exposure evidence",
+    )
+    return {"evidence": evidence, "event": event}
+
+
+@app.post(
+    "/api/v1/admin/sites/{site_id}/exposure-evidence/{evidence_id}/withdraw",
+    response_model=ExposureEvidenceMutationResponse,
+)
+def admin_withdraw_exposure_evidence(
+    payload: ExposureEvidenceWithdrawRequest,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    evidence_id: str = ApiPath(..., pattern=EXPOSURE_EVIDENCE_ID_PATTERN),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Withdraw a mistaken record from now on. Results for earlier cutoffs still include it."""
+
+    _require_exposure_evidence_token(admin_token)
+    evidence, event = _exposure_evidence_call(
+        lambda: _exposure_evidence_store().withdraw(
+            site_id,
+            evidence_id,
+            actor=payload.actor,
+            reason=payload.reason,
+            expected_revision=payload.expected_revision,
+            at=datetime.now(timezone.utc),
+        ),
+        "failed to withdraw exposure evidence",
+    )
+    return {"evidence": evidence, "event": event}
 
 
 VERIFICATION_CAPABILITY = "remediation verification"
