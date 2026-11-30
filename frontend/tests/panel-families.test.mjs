@@ -59,6 +59,23 @@ test("composition with a positive denominator renders zero numerator as 0 percen
   assert.equal(formatCompositionValue(result.rows[0].value, result.rows[0].share), "0 (0%)");
 });
 
+test("composition with inconsistent totals retains counts and withholds shares", () => {
+  const result = composeValues([
+    { id: "other", label: "Other", value: 80 }, { id: "smaller", label: "Smaller", value: 60 },
+  ], 100, 1);
+  assert.equal(result.inconsistentTotal, true);
+  assert.equal(result.shareAvailable, false);
+  assert.deepEqual(result.rows.map(({ id, value, share }) => [id, value, share]), [["other", 80, null], [null, 60, null]]);
+});
+
+test("ranking discloses excluded invalid values separately from its display limit", () => {
+  const result = rankValues([
+    { id: "zero", label: "Measured zero", value: 0 }, { id: "invalid", label: "Invalid", value: -1 },
+  ]);
+  assert.equal(result.excluded, 1);
+  assert.equal(result.truncated, false);
+});
+
 test("status matrix uses explicit governed states, fills missing checks as unknown, and bounds output", () => {
   const result = boundStatusMatrix([
     { id: "site-a", label: "Site A", entries: [{ id: "collector", label: "Collector", status: "healthy" }] },

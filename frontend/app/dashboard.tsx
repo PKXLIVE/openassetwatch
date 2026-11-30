@@ -8,6 +8,7 @@ import {
   assetCategory, assetCountsBySite, collectorState, dashboardUrl, filterFindings, findingIntervals,
   inSite, newAssetsInRange, ranges, readScope, recentEvidence, timestamp, type Scope,
 } from "../lib/dashboard";
+import { panelDrilldownParam, panelDrilldownUrl, panelFindingResults } from "../lib/panel-families";
 import { AssetChart, categoryLabel, FindingChart, Panel } from "./charts";
 import { useSource, type Result } from "./data";
 import { AppShell, viewLabel } from "./app-shell";
@@ -61,6 +62,7 @@ export function Dashboard() {
   const router = useRouter();
   const params = useSearchParams();
   const requested = readScope(params);
+  const fromPanel = params.get(panelDrilldownParam) === "1";
   const [now, setNow] = useState(0);
   useEffect(() => { setNow(Date.now()); }, []);
 
@@ -121,31 +123,42 @@ export function Dashboard() {
     </dl>;
   }
 
-  function findingRows(rows: Finding[]) {
-    return rows.map((finding) => [finding.finding_id,
-      <><strong>{finding.asset_id ? assetNames.get(JSON.stringify([finding.site_id, finding.asset_id])) || finding.asset_id : siteName(finding.site_id)}</strong><small>{siteName(finding.site_id)}</small></>,
-      <span className={`severity ${finding.severity}`}>{finding.severity}</span>,
-      finding.title,
-      <Link className="text-link" href={link({ view: "findings", finding: finding.finding_id, drawer: true })} prefetch={false}>Details <span aria-hidden="true">→</span></Link>,
-    ]);
+  function findingRows(rows: Finding[], scoped = false) {
+    return rows.map((finding) => {
+      const target = { view: "findings" as const, finding: finding.finding_id };
+      const href = scoped ? panelDrilldownUrl(requested, target) : link({ ...target, drawer: true });
+      return [finding.finding_id,
+        <><strong>{finding.asset_id ? assetNames.get(JSON.stringify([finding.site_id, finding.asset_id])) || finding.asset_id : siteName(finding.site_id)}</strong><small>{siteName(finding.site_id)}</small></>,
+        <span className={`severity ${finding.severity}`}>{finding.severity}</span>,
+        finding.title,
+        href && (scoped
+          ? <a className="text-link" href={href}>Details <span aria-hidden="true">→</span></a>
+          : <Link className="text-link" href={href} prefetch={false}>Details <span aria-hidden="true">→</span></Link>),
+      ];
+    });
   }
 
-  function activityList(limit: number) {
+  function activityList(limit: number, scoped = false) {
     if (!activity) return <p className="message">{unavailable(assets)}</p>;
     if (!activity.length) return <p className="message">No asset observations in this time range.</p>;
-    return <div className="activity-list">{activity.slice(0, limit).map(({ asset, observed }) => <Link className="activity-item" key={asset.asset_key}
-      href={link({ view: "evidence", asset: asset.asset_key, drawer: true })} prefetch={false}>
-      <span className="activity-icon" aria-hidden="true">↻</span>
-      <span><strong>{asset.hostname || asset.asset_id}</strong><small>{asset.observation_source || "Inventory observation"} · {siteName(asset.site_id)}</small></span>
-      <time dateTime={new Date(observed).toISOString()}>{formatDate(observed)}</time>
-    </Link>)}</div>;
+    return <div className="activity-list">{activity.slice(0, limit).map(({ asset, observed }) => {
+      const target = { view: "evidence" as const, asset: asset.asset_key };
+      const href = scoped ? panelDrilldownUrl(requested, target) : link({ ...target, drawer: true });
+      if (!href) return null;
+      return <Link className="activity-item" key={asset.asset_key} href={href} prefetch={false}>
+        <span className="activity-icon" aria-hidden="true">↻</span>
+        <span><strong>{asset.hostname || asset.asset_id}</strong><small>{asset.observation_source || "Inventory observation"} · {siteName(asset.site_id)}</small></span>
+        <time dateTime={new Date(observed).toISOString()}>{formatDate(observed)}</time>
+      </Link>;
+    })}</div>;
   }
 
   function viewDetails() {
     if (scope.view === "findings") {
       if (!priority) return <p className="message">{unavailable(findingError)}</p>;
+      const scopedRows = fromPanel ? panelFindingResults(priority, requested) : undefined;
       if (scope.finding) {
-        const finding = priority.find(({ finding_id }) => finding_id === scope.finding);
+        const finding = (scopedRows ?? priority).find(({ finding_id }) => finding_id === scope.finding);
         if (!finding) return <p className="message">This finding is outside the available results.</p>;
         return <><h3>{finding.title}</h3><p>{finding.description}</p><dl className="details-list">
           <dt>Severity</dt><dd className="capitalize">{finding.severity}</dd><dt>Status</dt><dd className="capitalize">{finding.status}</dd>
@@ -154,27 +167,28 @@ export function Dashboard() {
         </dl><div className="recommendation"><strong>Recommendation</strong><p>{finding.recommendation}</p></div></>;
       }
       const interval = scope.bucket === null ? undefined : intervals?.[scope.bucket];
-      const rows = filterFindings(priority, scope.severity, interval);
+      const rows = scopedRows ?? filterFindings(priority, scope.severity, interval);
       return <>
         {interval && <p className="filter-label">First seen {formatDate(interval.start)} to {formatDate(interval.end)}</p>}
         {scope.severity && <p className="filter-label capitalize">{scope.severity} severity</p>}
         {truncated && <p className="message">Showing up to 200 findings per status. These results are partial.</p>}
-        {rows.length ? <Table columns={["Subject", "Severity", "Finding", "Details"]} rows={findingRows(rows)} /> : <p className="message">No open findings match this selection.</p>}
+        {rows.length ? <Table columns={["Subject", "Severity", "Finding", "Details"]} rows={findingRows(rows, fromPanel)} /> : <p className="message">No open findings match this selection.</p>}
       </>;
     }
     if (scope.view === "assets" || scope.view === "evidence") {
       if (!scopedAssets) return <p className="message">{unavailable(assets)}</p>;
+      const rows = (scope.newAssets ? newAssets ?? [] : scopedAssets).filter((asset) => !scope.category || assetCategory(asset) === scope.category);
       if (scope.asset) {
-        const asset = scopedAssets.find(({ asset_key }) => asset_key === scope.asset);
+        const eligible = !fromPanel ? scopedAssets : scope.view === "assets" ? rows : activity?.map(({ asset }) => asset) ?? [];
+        const asset = eligible.find(({ asset_key }) => asset_key === scope.asset);
         return asset ? <><h3>{asset.hostname || asset.asset_id}</h3>{assetDetails(asset)}</> : <p className="message">This asset is outside the selected scope.</p>;
       }
-      if (scope.view === "evidence") return activityList(Infinity);
-      const rows = (scope.newAssets ? newAssets ?? [] : scopedAssets).filter((asset) => !scope.category || assetCategory(asset) === scope.category);
+      if (scope.view === "evidence") return activityList(Infinity, fromPanel);
       return <>
         {(scope.category || scope.newAssets) && <p className="filter-label capitalize">{scope.category ? categoryLabel(scope.category) : ranges[scope.range][0]}</p>}
         <p className="muted">{rows.length.toLocaleString()} {rows.length === 1 ? "asset" : "assets"}</p>
         {rows.length > 0 && <Table columns={["Asset", "Category", "Site", "Last observed"]} rows={rows.map((asset) => [asset.asset_key,
-          <Link className="text-link" href={link({ view: "assets", asset: asset.asset_key, drawer: true })} prefetch={false}>{asset.hostname || asset.asset_id}</Link>,
+          fromPanel ? assetResultLink(asset) : <Link className="text-link" href={link({ view: "assets", asset: asset.asset_key, drawer: true })} prefetch={false}>{asset.hostname || asset.asset_id}</Link>,
           <span className="capitalize">{categoryLabel(assetCategory(asset))}</span>, siteName(asset.site_id), formatDate(timestamp(asset.observed_at) ?? timestamp(asset.last_seen_at)),
         ])} />}
       </>;
@@ -195,6 +209,12 @@ export function Dashboard() {
     return rows.length ? <Table columns={["Site", "Assets"]} rows={rows.map(({ id, name, count }) => [id,
       <Link className="text-link" href={link({ view: "assets", site: id })} prefetch={false}>{name}</Link>, count.toLocaleString(),
     ])} /> : <p className="message">No sites in this scope.</p>;
+  }
+
+  function assetResultLink(asset: Asset) {
+    const href = panelDrilldownUrl(requested, { view: "assets", asset: asset.asset_key });
+    const name = asset.hostname || asset.asset_id;
+    return href ? <Link className="text-link" href={href} prefetch={false}>{name}</Link> : name;
   }
 
   const showOverview = scope.view === "overview" || scope.drawer;

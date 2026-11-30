@@ -42,10 +42,19 @@ families from the accepted dashboard design: metric summary, time series,
 ranked bar, composition, table, and status matrix. Their typed helpers in
 `lib/panel-families.ts` preserve measured zero versus missing data, retain gaps
 in time series, cap ranked and matrix output, group omitted composition values
-as `Other`, and disclose truncated tables. A zero denominator is labeled
-"Share unavailable" while preserving raw counts. Stale and partial states
-remain visible; status cells use explicit labels, including `unknown` for
-missing checks, so color never carries the meaning by itself.
+as `Other`, and disclose truncated tables. Composition retains raw counts and
+shows “Share unavailable” when the denominator is zero or the counts exceed it.
+Panels show measurement time alongside quality notes when both are supplied.
+The time-series data view includes late, backfilled, incomplete, and missing
+buckets. Status cells include text labels such as “Unknown” for missing checks.
+
+Provide the resolved dashboard `Scope` and typed drilldown targets to enable
+links. Entity and category links use stable IDs. Table rows have explicit IDs
+and can carry row and cell actions. Actionable time buckets use the same link
+on the chart mark and in **View data**. Links retain the source site, range,
+as-of time, and active filters, and can add compatible filters or narrow an
+all-sites view to one site. The findings destination applies the same selected
+scope to the results list and detail view.
 
 These components are a rendering library for the Overview application; they do
 not activate the draft Skill Pack or create a dashboard planner, catalog
@@ -84,6 +93,19 @@ corepack pnpm test
 corepack pnpm build
 corepack pnpm typecheck
 ```
+
+Run the synthetic panel browser check with `node tests/panel-families.browser.mjs`.
+Set `CHROME_PATH` if Chrome is installed outside its standard location. The
+check runs at 1280px and 390px and exercises keyboard-only activation, focus
+restoration on Back, and scope at each step.
+
+For manual review, run `node tests/panel-fixture.mjs` from `frontend` and open
+`http://127.0.0.1:3410`. Press Tab and Enter to open the **Open findings**
+count for site A. Tab to the results region, then to **Open Fixture finding
+Alpha** and press Enter. Go Back twice and check that focus returns to the
+selected row link and then to the count. Confirm the site, 7-day range,
+timestamp, and high-severity filter in the URL. Tab to the first time-series
+mark and compare its destination with **First interval** under **View data**.
 
 Use `corepack pnpm start` to serve the build. For populated charts, the deployment guide
 documents the optional synthetic seed for the local Compose database. Use
