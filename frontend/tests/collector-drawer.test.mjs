@@ -150,7 +150,42 @@ test("a single later-only check-in cannot populate either historical reporting o
   for (const filter of ["reporting", "stale"]) {
     const { drawer } = render(filter, true, onlyLater);
     assert.equal(row(drawer, "Only later"), undefined);
-    assert.match(drawer, /No enrolled collectors in this scope/);
+    assert.match(drawer, /No collectors match this status at the selected cutoff\./);
+    assert.doesNotMatch(drawer, /No enrolled collectors in this scope/);
+  }
+});
+
+test("an empty site says no collectors are enrolled for both panel and live destinations", () => {
+  const otherSite = [{ ...collector("Other site only", cutoff), site_id: "site-b" }];
+  for (const panel of [true, false]) {
+    for (const filter of [null, "reporting", "stale", "unknown"]) {
+      for (const available of [[], otherSite]) {
+        const { drawer } = render(filter, panel, available);
+        assert.match(drawer, /No enrolled collectors in this scope\./);
+        assert.doesNotMatch(drawer, /No collectors match this status/);
+      }
+    }
+  }
+});
+
+test("historical no-match copy distinguishes enrolled collectors from an empty site", () => {
+  for (const [filter, seen] of [
+    ["reporting", "2026-11-30T12:05:00.000Z"],
+    ["stale", "2026-11-30T11:50:00.000Z"],
+    ["unknown", "2026-11-30T11:50:00.000Z"],
+  ]) {
+    const { drawer } = render(filter, true, [collector("Enrolled collector", seen)]);
+    assert.match(drawer, /No collectors match this status at the selected cutoff\./);
+    assert.doesNotMatch(drawer, /No enrolled collectors in this scope/);
+  }
+});
+
+test("live no-match copy uses the live clock rather than suggesting a historical cutoff", () => {
+  const available = [collector("Live stale collector", "2026-11-30T11:50:00.000Z")];
+  for (const filter of ["reporting", "unknown"]) {
+    const { drawer } = render(filter, false, available);
+    assert.match(drawer, /No collectors match this status\./);
+    assert.doesNotMatch(drawer, /No enrolled collectors|selected cutoff/);
   }
 });
 

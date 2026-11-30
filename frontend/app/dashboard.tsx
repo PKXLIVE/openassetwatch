@@ -37,14 +37,19 @@ function DetailDrawer({ title, subtitle, children, close }: { title: string; sub
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     const dialog = ref.current;
+    // Let showModal focus its first control after remembering the launch point.
+    const trigger = document.activeElement;
     if (dialog && !dialog.open) dialog.showModal();
-    return () => dialog?.close();
+    return () => {
+      dialog?.close();
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
+    };
   }, []);
 
   return <dialog ref={ref} className="drawer" aria-labelledby="drawer-title" onCancel={(event) => { event.preventDefault(); close(); }}
     onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
     <div className="drawer-content">
-      <div className="drawer-top"><span>Overview details</span><button type="button" className="quiet-button" aria-label="Close details" onClick={close} autoFocus>×</button></div>
+      <div className="drawer-top"><span>Overview details</span><button type="button" className="quiet-button" aria-label="Close details" onClick={close}>×</button></div>
       <h2 id="drawer-title">{title}</h2><p className="muted">{subtitle}</p>
       {children}
     </div>
@@ -202,6 +207,8 @@ export function Dashboard() {
           ? "unknown-at-cutoff" : collectorState(collector, cutoff);
         return { collector, state };
       }).filter(({ state }) => !scope.collector || (state === "unknown-at-cutoff" ? "unknown" : state) === scope.collector);
+      const emptyMessage = !scopedCollectors.length ? "No enrolled collectors in this scope."
+        : fromPanel ? "No collectors match this status at the selected cutoff." : "No collectors match this status.";
       return <>
         <p className="muted">{fromPanel
           ? `Status at ${formatDate(cutoff)}. Reporting requires a check-in within the preceding 15 minutes.`
@@ -209,7 +216,7 @@ export function Dashboard() {
         {rows.length ? <Table columns={["Collector", "Site", "Check-in status", "Last seen"]} rows={rows.map(({ collector, state }) => [collector.agent_id,
           <><strong>{collector.display_name || collector.hostname || collector.agent_id}</strong><small>{collector.agent_type}</small></>,
           siteName(collector.site_id), stateLabel[state], formatDate(timestamp(collector.last_seen_at)),
-        ])} /> : <p className="message">No enrolled collectors in this scope.</p>}
+        ])} /> : <p className="message">{emptyMessage}</p>}
       </>;
     }
     if (!sites?.data || !scopedAssets) return <p className="message">{unavailable(!sites?.data ? sites : assets)}</p>;

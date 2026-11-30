@@ -87,6 +87,9 @@ protected data or display a verified profile.
   historical Reporting or Stale filters. The API supplies only the latest
   check-in, so earlier status cannot be reconstructed from a later observation.
   The live Overview and non-panel collector destinations keep their live clock.
+  An empty site reports no enrolled collectors. If enrolled collectors exist
+  but a status filter matches none, the message describes no matching status;
+  panel destinations also identify the selected cutoff.
 - Recent activity shows the latest inventory observation per asset. This view
   and the newly observed KPI share the selected date range with the trend.
 
@@ -105,6 +108,13 @@ Run the synthetic panel browser check with `node tests/panel-families.browser.mj
 Set `CHROME_PATH` if Chrome is installed outside its standard location. The
 check runs at 1280px and 390px and exercises keyboard-only activation, focus
 restoration on Back, and scope at each step.
+
+After building, run `node tests/collector-drawer.browser.mjs` for the production
+collector drawer at the same widths. It uses isolated, read-only synthetic API
+responses and a fixed clock to check cutoff boundaries, empty enrollment versus
+no matching status, keyboard activation, modal focus and Back restoration.
+It captures console errors, browser log errors and uncaught page exceptions.
+This does not validate a real backend or authorized session.
 
 For manual review, run `node tests/panel-fixture.mjs` from `frontend` and open
 `http://127.0.0.1:3410`. Press Tab and Enter to open the **Open findings**
