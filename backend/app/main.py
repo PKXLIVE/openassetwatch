@@ -3468,19 +3468,20 @@ def admin_service_exposure(
     protocol: Literal["tcp", "udp", "sctp"] = Query(...),
     port: int = Query(..., ge=1, le=65535),
     as_of: datetime | None = Query(default=None, description="Cutoff; evidence recorded at or after it is "
-                                   "not known to the result. Defaults to now; cannot be in the future."),
+                                   "not known to the result. Defaults to the database clock; cannot be in "
+                                   "the future."),
     admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
 ):
     """Explainable exposure of one service on one asset, derived from reviewed evidence. Read-only."""
 
     _require_exposure_evidence_token(admin_token)
-    now = datetime.now(timezone.utc)
-    if as_of is None:
-        as_of = now
-    elif as_of.tzinfo is None or as_of.utcoffset() is None:
-        raise HTTPException(status_code=400, detail="as_of must include a timezone")
-    elif as_of > now:
-        raise HTTPException(status_code=400, detail="as_of cannot be in the future")
+    # Without a cutoff the store uses the database clock, read under the
+    # service's lock; with one, the store also refuses a cutoff later than it.
+    if as_of is not None:
+        if as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise HTTPException(status_code=400, detail="as_of must include a timezone")
+        if as_of > datetime.now(timezone.utc):
+            raise HTTPException(status_code=400, detail="as_of cannot be in the future")
     result = _exposure_evidence_call(
         lambda: _exposure_evidence_store().service_exposure(
             site_id, asset_id=asset_id, protocol=protocol, port=port, as_of=as_of
@@ -3517,7 +3518,6 @@ def admin_record_exposure_evidence(
             actor=payload.actor,
             supersedes_evidence_id=payload.supersedes_evidence_id,
             expected_revision=payload.expected_revision,
-            at=datetime.now(timezone.utc),
         ),
         "failed to record exposure evidence",
     )
@@ -3544,7 +3544,6 @@ def admin_withdraw_exposure_evidence(
             actor=payload.actor,
             reason=payload.reason,
             expected_revision=payload.expected_revision,
-            at=datetime.now(timezone.utc),
         ),
         "failed to withdraw exposure evidence",
     )

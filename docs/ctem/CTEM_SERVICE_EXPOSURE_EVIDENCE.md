@@ -27,7 +27,7 @@ One record is one immutable, dated conclusion:
 | `reviewer_label` | Who reviewed it, as an unverified label under the shared administrative token |
 | `observed_at` | When the reviewed configuration was observed. It cannot be later than recording |
 | `valid_until` | The record is expired at and after this time. It must be after recording and at most 180 days (4,320 hours of elapsed time) after `observed_at` |
-| `recorded_at` | Server time when the record was written. Clients cannot set it |
+| `recorded_at` | Database server time, read once the service's change lock is held (see [History and reproducibility](#history-and-reproducibility)). Clients cannot set it |
 | `supersedes_evidence_id` | Optional earlier record of the same service and boundary that this review replaces |
 
 **A public listener, hostname, address, or verified ownership record is not
@@ -38,7 +38,7 @@ establish reachability.
 
 ## Deriving the exposure state
 
-The result is computed for a cutoff `as_of` (default: now; never in the future).
+The result is computed for a cutoff `as_of` (default: the database clock; never later than it).
 A record counts at the cutoff only when:
 
 - it was recorded before the cutoff (records recorded at or after it are not
@@ -111,12 +111,28 @@ time, with its reason; every event's digest matches the record as stored now;
 and the service's events are numbered without gaps. Otherwise every record of
 the service is reported `inconsistent`, the result is `unknown`, and changes to
 that service are refused. The check is made against the store as it is now, so
-a damaged record makes the result `unknown` for every cutoff, including earlier
-ones. The digest detects a record that disagrees with its history; it is not a
+a damaged record makes the result `unknown` for every cutoff, including one
+earlier than the damaged record itself. Such a result still lists only the
+records known at its cutoff. The digest detects a record that disagrees with its history; it is not a
 signature, and does not protect against someone who can rewrite both.
 
-A read takes one database snapshot (`REPEATABLE READ`), so a write committed
-while it runs cannot make a consistent service look inconsistent.
+Each service has a database lock that every change holds exclusively and every
+read holds shared, until its transaction ends:
+
+- a change reads its recording or withdrawal time from the database clock only
+  once it holds the lock;
+- a read refuses a cutoff later than the database clock read under the lock,
+  and an omitted cutoff is that clock reading;
+- a read also holds the asset row, so the asset and its evidence cannot be
+  deleted while it runs.
+
+So a change in flight when a read runs either commits before the read looks at
+the service (the read waits for it) or is recorded after the read's cutoff.
+Either way the same cutoff gives the same answer before and after the change
+commits, and no change can commit between the queries of one read. Reads and
+changes of the same service briefly wait for each other; other services are
+not affected. The guarantee assumes the database server's clock does not move
+backwards.
 
 ## API
 
@@ -131,7 +147,8 @@ are rejected.
 | `POST /api/v1/admin/sites/{site_id}/exposure-evidence/{evidence_id}/withdraw` | Withdraw a mistaken record from now on |
 
 Mutations return the record and the audit event they appended. Errors: `400`
-invalid value, window, or cutoff; `404` unknown site, an asset not in the site,
+invalid value, window, or cutoff (including a cutoff later than the database
+clock); `404` unknown site, an asset not in the site,
 or a record not at that site and service; `409` revision, retirement, or
 integrity conflict, and a concurrent first record of the same service (a
 duplicate key); `500` any other database failure, with a fixed message.
@@ -162,7 +179,9 @@ reject `UPDATE`, `DELETE`, and `TRUNCATE` on records and events and a direct
 
 The tests cover two sites with the same service identifier, two services on
 one asset, internal versus Internet reachability, the exact expiry boundary,
-contradiction, and a later review that leaves an earlier cutoff reproducible.
+contradiction, a later review that leaves an earlier cutoff reproducible, a
+later record without its audit event, and, on two database connections, a
+recording or withdrawal in flight at a cutoff that commits after a read of it.
 
 ## Not in this slice
 

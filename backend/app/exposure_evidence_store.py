@@ -7,13 +7,22 @@ change locks the service's subject row, checks ``expected_revision``, refuses
 a service whose records disagree with their audit history, and appends exactly
 one event in the same transaction. Nothing here performs an external call or
 reads listeners, hostnames, addresses, or scope records.
+
+Reproducible cutoffs. Each service has a transaction-scoped advisory lock: a
+change holds it exclusively and a read holds it shared. A change takes its
+recording time from the database clock only after it holds the lock, and a
+read refuses a cutoff later than the database clock read under the lock. So a
+change that is in flight when a read runs either commits before the read sees
+the service (the read waits for it) or is recorded after the read's cutoff.
+Either way, the same cutoff gives the same answer before and after it commits.
 """
 
 from __future__ import annotations
 
+import json
 import secrets
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Callable, Literal
 
 from sqlalchemy import text
 
@@ -33,6 +42,11 @@ from .exposure_evidence import (
 )
 
 ExposureEvidenceErrorKind = Literal["site_not_found", "asset_not_found", "not_found", "conflict"]
+# First key of the two-key advisory lock for exposure evidence services; the
+# second is a hash of the service. Two-key locks do not share a key space with
+# the single-key locks used elsewhere.
+_SERVICE_LOCK_NAMESPACE = 0x4F415745
+Clock = Callable[[Any], datetime]
 
 _EVIDENCE_FIELDS = (
     "evidence_id", "site_id", "asset_id", "service_key", "boundary", "assertion", "evidence_kind",
@@ -70,8 +84,9 @@ def check_integrity(subject: dict[str, Any] | None, records: list[dict[str, Any]
     reviewer, at its recording time, with its reason. The service agrees when
     its events are numbered 1..revision without gaps and every event carries
     the digest of every field of the record it names, as stored now. Any
-    disagreement marks every record inconsistent. The check is made against
-    the store as it is now, so a damaged record makes every cutoff unknown.
+    disagreement, by any record, marks every record of the service
+    inconsistent. The check is made against the store as it is now, so a
+    damaged record, even one recorded after a cutoff, makes every cutoff unknown.
     """
 
     digests = {record["evidence_id"]: evidence_digest(record) for record in records}
@@ -96,10 +111,24 @@ def check_integrity(subject: dict[str, Any] | None, records: list[dict[str, Any]
             and written[0]["reason"] == record["reason"]
         )
         marked.append({**project_evidence(record), "integrity_state": "consistent" if agrees else "inconsistent"})
-    return service_ok and all(item["integrity_state"] == "consistent" for item in marked), marked
+    consistent = service_ok and all(item["integrity_state"] == "consistent" for item in marked)
+    if not consistent:
+        marked = [{**item, "integrity_state": "inconsistent"} for item in marked]
+    return consistent, marked
+
+
+def database_clock(connection: Any) -> datetime:
+    """The database server's current time, read on the given connection."""
+
+    return connection.execute(text("SELECT clock_timestamp()")).scalar_one()
 
 
 class SqlExposureEvidenceStore:
+    def __init__(self, *, clock: Clock = database_clock) -> None:
+        # Recording times and the latest readable cutoff come from one clock,
+        # read only while the service's lock is held.
+        self._clock = clock
+
     def _engine(self):
         from .database import get_engine
 
@@ -128,6 +157,14 @@ class SqlExposureEvidenceStore:
         ).first() is not None
 
     @staticmethod
+    def _lock_service(connection: Any, site_id: str, asset_id: str, service_key: str, *, shared: bool) -> None:
+        function = "pg_advisory_xact_lock_shared" if shared else "pg_advisory_xact_lock"
+        connection.execute(
+            text(f"SELECT {function}(:namespace, hashtext(:service))"),
+            {"namespace": _SERVICE_LOCK_NAMESPACE, "service": json.dumps([site_id, asset_id, service_key])},
+        )
+
+    @staticmethod
     def _load(connection: Any, site_id: str, asset_id: str, service_key: str, *, lock: bool = False):
         params = {"site_id": site_id, "asset_id": asset_id, "service_key": service_key}
         where = " WHERE site_id = :site_id AND asset_id = :asset_id AND service_key = :service_key"
@@ -143,24 +180,34 @@ class SqlExposureEvidenceStore:
         return (dict(subject) if subject is not None else None), records, events
 
     def service_exposure(
-        self, site_id: str, *, asset_id: str, protocol: str, port: int, as_of: datetime
+        self, site_id: str, *, asset_id: str, protocol: str, port: int, as_of: datetime | None = None
     ) -> dict[str, Any] | None:
-        """The exposure of one service as known before ``as_of``; None when the asset is not in the site."""
+        """The exposure of one service as known before ``as_of``; None when the asset is not in the site.
+
+        ``as_of`` defaults to the database clock and cannot be later than it.
+        """
 
         service_key = normalize_service(protocol, port)
-        as_of = _aware(as_of, "as_of")
+        if as_of is not None:
+            as_of = _aware(as_of, "as_of")
         self.ensure_schema()
-        # One snapshot for every query, so a write committed during the read
-        # cannot make a consistent service look inconsistent.
-        with self._engine().connect() as raw:
-            connection = raw.execution_options(isolation_level="REPEATABLE READ")
-            with connection.begin():
-                if not self._asset_exists(connection, site_id, asset_id):
-                    return None
-                subject, records, events = self._load(connection, site_id, asset_id, service_key)
-        _, marked = check_integrity(subject, records, events)
+        with self._engine().begin() as connection:
+            # The shared lock waits for a change in flight and keeps new ones
+            # out until the read ends, so every query below sees the same
+            # service. The asset row lock keeps the asset, and with it the
+            # service's rows, from being deleted during the read.
+            self._lock_service(connection, site_id, asset_id, service_key, shared=True)
+            if not self._asset_exists(connection, site_id, asset_id, lock=True):
+                return None
+            now = self._clock(connection)
+            if as_of is None:
+                as_of = now
+            elif as_of > now:
+                raise ExposureValueError("as_of cannot be in the future")
+            subject, records, events = self._load(connection, site_id, asset_id, service_key)
+        consistent, marked = check_integrity(subject, records, events)
         withdrawals = [event for event in events if event["event_type"] == "withdrawn"]
-        result = derive_service_exposure(marked, withdrawals, as_of=as_of)
+        result = derive_service_exposure(marked, withdrawals, as_of=as_of, history_consistent=consistent)
         return {
             "site_id": site_id,
             "asset_id": asset_id,
@@ -242,21 +289,27 @@ class SqlExposureEvidenceStore:
         actor: str,
         supersedes_evidence_id: str | None,
         expected_revision: int | None,
-        at: datetime,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Record one reviewed evidence record, optionally superseding an earlier record of the same boundary."""
+        """Record one reviewed evidence record, optionally superseding an earlier record of the same boundary.
+
+        The recording time is the database clock, read once the service's lock is held.
+        """
 
         service_key = normalize_service(protocol, port)
         validate_choice(boundary, BOUNDARIES, "boundary")
         validate_choice(assertion, ASSERTIONS, "assertion")
         validate_choice(evidence_kind, EVIDENCE_KINDS, "evidence kind")
-        validate_evidence_window(observed_at=observed_at, valid_until=valid_until, recorded_at=at)
+        _aware(observed_at, "observed_at")
+        _aware(valid_until, "valid_until")
         self.ensure_schema()
         with self._engine().begin() as connection:
             if not self._site_exists(connection, site_id, lock=True):
                 raise ExposureEvidenceError("site_not_found", "site not found")
             if not self._asset_exists(connection, site_id, asset_id, lock=True):
                 raise ExposureEvidenceError("asset_not_found", "asset not found in this site")
+            self._lock_service(connection, site_id, asset_id, service_key, shared=False)
+            at = self._clock(connection)
+            validate_evidence_window(observed_at=observed_at, valid_until=valid_until, recorded_at=at)
             subject, records, events = self._locked_subject(connection, site_id, asset_id, service_key,
                                                             expected_revision)
             if len(records) >= MAX_RECORDS_PER_SERVICE:
@@ -293,11 +346,13 @@ class SqlExposureEvidenceStore:
             return project_evidence(record), project_event(event)
 
     def withdraw(
-        self, site_id: str, evidence_id: str, *, actor: str, reason: str, expected_revision: int, at: datetime
+        self, site_id: str, evidence_id: str, *, actor: str, reason: str, expected_revision: int
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        """Withdraw a mistaken record from ``at`` onward. Earlier cutoffs still include it."""
+        """Withdraw a mistaken record from now on. Earlier cutoffs still include it.
 
-        _aware(at, "at")
+        The withdrawal time is the database clock, read once the service's lock is held.
+        """
+
         self.ensure_schema()
         with self._engine().begin() as connection:
             if not self._site_exists(connection, site_id, lock=True):
@@ -310,6 +365,8 @@ class SqlExposureEvidenceStore:
             if located is None:
                 raise ExposureEvidenceError("not_found", "evidence not found in this site")
             asset_id, service_key = located["asset_id"], located["service_key"]
+            self._lock_service(connection, site_id, asset_id, service_key, shared=False)
+            at = _aware(self._clock(connection), "at")
             subject, records, events = self._locked_subject(connection, site_id, asset_id, service_key,
                                                             expected_revision)
             if self._retired(events, records, evidence_id):

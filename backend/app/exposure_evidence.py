@@ -161,12 +161,16 @@ def derive_service_exposure(
     withdrawals: list[Mapping[str, Any]],
     *,
     as_of: datetime,
+    history_consistent: bool,
 ) -> dict[str, Any]:
     """The exposure of one service as known before ``as_of``, with its evidence.
 
     ``records`` are every evidence record of one service on one asset;
     ``withdrawals`` are their withdrawal events. Anything recorded at or after
     the cutoff is not known at it and is left out entirely.
+    ``history_consistent`` is the service-wide integrity check of the store as
+    it is now. When it failed, every cutoff is ``unknown``, including one that
+    knows none of the records that failed it.
     """
 
     as_of = _aware(as_of, "as_of")
@@ -218,7 +222,7 @@ def derive_service_exposure(
         boundaries.append({"boundary": name, "status": status,
                            "evidence_ids": [item["evidence_id"] for item in used]})
 
-    state, reasons, limitations = _combine(boundaries, evidence)
+    state, reasons, limitations = _combine(boundaries, evidence, history_consistent)
     return {
         "derivation_version": DERIVATION_VERSION,
         "as_of": as_of,
@@ -231,8 +235,8 @@ def derive_service_exposure(
     }
 
 
-def _combine(boundaries: list[dict[str, Any]], evidence: list[dict[str, Any]]):
-    if any(item.get("integrity_state") != "consistent" for item in evidence):
+def _combine(boundaries: list[dict[str, Any]], evidence: list[dict[str, Any]], history_consistent: bool):
+    if not history_consistent or any(item.get("integrity_state") != "consistent" for item in evidence):
         return "unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"], []
     unresolved: list[str] = []
     for item in boundaries:  # most exposed first

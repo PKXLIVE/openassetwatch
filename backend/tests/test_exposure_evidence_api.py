@@ -60,7 +60,8 @@ def mutation_result():
 def exposure_result():
     record = ev("internet", "reachable", evidence_id=EVIDENCE_ID, observed=NOW - timedelta(days=1))
     return {"site_id": "site-a", "asset_id": "asset-1", "service_key": "tcp/443", "current_revision": 1,
-            **derive_service_exposure([record], [], as_of=NOW), "decision_input": "not-used"}
+            **derive_service_exposure([record], [], as_of=NOW, history_consistent=True),
+            "decision_input": "not-used"}
 
 
 class ExposureEvidenceApiTests(unittest.TestCase):
@@ -96,15 +97,15 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         self.store.assert_not_called()
         self.assertFalse(self.store.method_calls)
 
-    def test_read_defaults_the_cutoff_to_now_and_validates_the_result(self) -> None:
+    def test_read_leaves_the_default_cutoff_to_the_store_and_validates_the_result(self) -> None:
         self.store.service_exposure.return_value = exposure_result()
         result = admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=None,
                                         admin_token=TOKEN)
         ServiceExposureResponse.model_validate(result)
         kwargs = self.store.service_exposure.call_args.kwargs
         self.assertEqual((kwargs["asset_id"], kwargs["protocol"], kwargs["port"]), ("asset-1", "tcp", 443))
-        self.assertIsNotNone(kwargs["as_of"].tzinfo)
-        self.assertLess(abs(datetime.now(timezone.utc) - kwargs["as_of"]), timedelta(minutes=1))
+        # The store reads the database clock while it holds the service's lock.
+        self.assertIsNone(kwargs["as_of"])
 
     def test_a_past_cutoff_is_passed_through_and_a_future_or_naive_one_is_refused(self) -> None:
         self.store.service_exposure.return_value = exposure_result()
@@ -124,7 +125,7 @@ class ExposureEvidenceApiTests(unittest.TestCase):
                                    admin_token=TOKEN)
         self.assertEqual(raised.exception.status_code, 404)
 
-    def test_record_and_withdraw_pass_server_time_and_return_the_audit_event(self) -> None:
+    def test_record_and_withdraw_leave_the_time_to_the_store_and_return_the_audit_event(self) -> None:
         self.store.record.return_value = mutation_result()
         self.store.withdraw.return_value = mutation_result()
         result = admin_record_exposure_evidence(record_request(supersedes_evidence_id=EVIDENCE_ID,
@@ -133,12 +134,14 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         kwargs = self.store.record.call_args.kwargs
         self.assertEqual((kwargs["actor"], kwargs["evidence_kind"], kwargs["supersedes_evidence_id"],
                           kwargs["expected_revision"]), ("sam", "configuration-review", EVIDENCE_ID, 3))
-        self.assertLess(abs(datetime.now(timezone.utc) - kwargs["at"]), timedelta(minutes=1))
+        # The store takes the recording time from the database clock under the service's lock.
+        self.assertNotIn("at", kwargs)
         admin_withdraw_exposure_evidence(
             ExposureEvidenceWithdrawRequest(actor="sam", reason="wrong service", expected_revision=4),
             "site-a", EVIDENCE_ID, admin_token=TOKEN)
         self.assertEqual(self.store.withdraw.call_args.args, ("site-a", EVIDENCE_ID))
         self.assertEqual(self.store.withdraw.call_args.kwargs["expected_revision"], 4)
+        self.assertNotIn("at", self.store.withdraw.call_args.kwargs)
 
     def test_errors_map_to_bounded_statuses(self) -> None:
         cases = (

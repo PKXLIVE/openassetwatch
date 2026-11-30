@@ -19,9 +19,11 @@ from app.exposure_evidence import (
     MAX_VALIDITY,
     ExposureValueError,
     derive_service_exposure,
+    evidence_digest,
     normalize_service,
     validate_evidence_window,
 )
+from app.exposure_evidence_store import check_integrity
 
 T = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 US = timedelta(microseconds=1)
@@ -58,7 +60,7 @@ def withdrawal(record: dict, at: datetime) -> dict:
 
 
 def derive(records, withdrawals=(), *, as_of: datetime = T + timedelta(days=1)) -> dict:
-    return derive_service_exposure(list(records), list(withdrawals), as_of=as_of)
+    return derive_service_exposure(list(records), list(withdrawals), as_of=as_of, history_consistent=True)
 
 
 def boundary(result: dict, name: str) -> dict:
@@ -256,6 +258,26 @@ class DerivationTests(unittest.TestCase):
         result = derive([ev("internet", "reachable"), ev("internal", "reachable", integrity_state="inconsistent")])
         self.assertEqual(result["exposure_state"], "unknown")
         self.assertEqual(result["reason_codes"], ["EXPOSURE_EVIDENCE_INCONSISTENT"])
+
+    def test_a_record_without_its_audit_event_makes_every_record_of_the_service_inconsistent(self) -> None:
+        earlier = ev("internet", "not-reachable")
+        later = ev("internet", "reachable", recorded=T + timedelta(days=2))
+        subject = {"revision": 1}
+        events = [{"revision": 1, "event_type": "recorded", "evidence_id": earlier["evidence_id"],
+                   "record_digest": evidence_digest(earlier), "actor_label": earlier["reviewer_label"],
+                   "occurred_at": earlier["recorded_at"], "reason": earlier["reason"]}]
+        consistent, marked = check_integrity(subject, [earlier, later], events)
+        self.assertFalse(consistent)
+        self.assertEqual([item["integrity_state"] for item in marked], ["inconsistent", "inconsistent"])
+
+    def test_a_failed_history_check_makes_every_cutoff_unknown(self) -> None:
+        records = [ev(name, "not-reachable") for name in BOUNDARIES]
+        self.assertEqual(derive(records)["exposure_state"], "not-reachable")
+        for known in (records, []):
+            with self.subTest(known=len(known)):
+                result = derive_service_exposure(known, [], as_of=T + timedelta(days=1), history_consistent=False)
+                self.assertEqual((result["exposure_state"], result["reason_codes"], result["limitations"]),
+                                 ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"], []))
 
     def test_cutoff_must_be_timezone_aware(self) -> None:
         with self.assertRaises(ExposureValueError):
