@@ -13,7 +13,7 @@ import { AssetChart, categoryLabel, FindingChart, Panel } from "./charts";
 import { useSource, type Result } from "./data";
 import { AppShell, viewLabel } from "./app-shell";
 
-const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in" };
+const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in", "unknown-at-cutoff": "Unknown at cutoff" };
 
 function formatDate(value: number | null) {
   return value === null ? "Unknown" : new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -195,12 +195,20 @@ export function Dashboard() {
     }
     if (scope.view === "collectors") {
       if (!scopedCollectors) return <p className="message">{unavailable(collectors)}</p>;
-      const rows = scopedCollectors.filter((collector) => !scope.collector || collectorState(collector, now) === scope.collector);
+      const cutoff = fromPanel ? scope.asOf : now;
+      const rows = scopedCollectors.map((collector) => {
+        const seen = timestamp(collector.last_seen_at);
+        const state: keyof typeof stateLabel = fromPanel && seen !== null && seen > cutoff
+          ? "unknown-at-cutoff" : collectorState(collector, cutoff);
+        return { collector, state };
+      }).filter(({ state }) => !scope.collector || (state === "unknown-at-cutoff" ? "unknown" : state) === scope.collector);
       return <>
-        <p className="muted">Reporting requires a check-in within 15 minutes.</p>
-        {rows.length ? <Table columns={["Collector", "Site", "Check-in status", "Last seen"]} rows={rows.map((collector) => [collector.agent_id,
+        <p className="muted">{fromPanel
+          ? `Status at ${formatDate(cutoff)}. Reporting requires a check-in within the preceding 15 minutes.`
+          : "Reporting requires a check-in within 15 minutes."}</p>
+        {rows.length ? <Table columns={["Collector", "Site", "Check-in status", "Last seen"]} rows={rows.map(({ collector, state }) => [collector.agent_id,
           <><strong>{collector.display_name || collector.hostname || collector.agent_id}</strong><small>{collector.agent_type}</small></>,
-          siteName(collector.site_id), stateLabel[collectorState(collector, now)], formatDate(timestamp(collector.last_seen_at)),
+          siteName(collector.site_id), stateLabel[state], formatDate(timestamp(collector.last_seen_at)),
         ])} /> : <p className="message">No enrolled collectors in this scope.</p>}
       </>;
     }

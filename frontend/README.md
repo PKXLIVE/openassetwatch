@@ -80,6 +80,13 @@ protected data or display a verified profile.
   The donut segments, legend, and bars all open the same filtered inventory.
 - Reporting collectors have a check-in within the previous 15 minutes. The
   collector detail view distinguishes stale and missing check-ins.
+  Panel-originated collector destinations use the selected as-of cutoff for
+  both filtering and status labels, including the 15-minute reporting boundary.
+  A latest check-in after that cutoff is **Unknown at cutoff**, distinct from
+  **No check-in**. Both appear in the unknown filter; neither appears in the
+  historical Reporting or Stale filters. The API supplies only the latest
+  check-in, so earlier status cannot be reconstructed from a later observation.
+  The live Overview and non-panel collector destinations keep their live clock.
 - Recent activity shows the latest inventory observation per asset. This view
   and the newly observed KPI share the selected date range with the trend.
 
