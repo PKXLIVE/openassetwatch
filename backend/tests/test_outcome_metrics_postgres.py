@@ -168,6 +168,37 @@ class OutcomeMetricsPostgresTests(unittest.TestCase):
         self.assertEqual((states["report-withdrawn"], states["not-recorded"], states["awaiting-evidence"]), (1, 0, 1))
         self.assertEqual(self.window("quality.unmeasurable-outcomes")["total"]["value"], 0)
 
+    def _reopen_work(self, finding_id: str, when: float) -> None:
+        item = self.h.work.get_work_item(finding_id)
+        self.h.work.change_status(finding_id, actor="sam", status="open", expected_revision=item["revision"],
+                                  note="reopened", at=at(when))
+        self.h._evaluate(at(when + 0.5))  # records the withdrawal
+
+    def test_verified_report_keeps_its_result_in_the_rate_after_work_reopens(self) -> None:
+        finding_id = self._verified_report()  # verified at 2.5h
+        self._reopen_work(finding_id, 3)
+        rate = self.window("remediation.verification-rate")
+        self.assertEqual((rate["status"], rate["total"]["numerator"], rate["total"]["denominator"]), ("measured", 1, 1))
+        states = {cell["dimensions"]["verification_state"]: cell["value"]
+                  for cell in self.window("remediation.outcomes-by-state")["breakdown"]}
+        self.assertEqual((states["report-withdrawn"], states["verified"]), (1, 0))
+        self.assertEqual(self.window("remediation.verified")["total"]["value"], 1)
+
+    def test_still_present_report_keeps_its_result_in_the_rate_after_work_reopens(self) -> None:
+        finding_id = self._verified_report()
+        self.h._inventory(at(4), version="1.2.0")  # downgraded: the finding reopens, still present
+        self.h._match(at(4), "affected", "installed-version-in-affected-range", installed="1.2.0")
+        self.h._evaluate(at(4.5))
+        before = self.window("remediation.verification-rate", end=5)["total"]
+        self._reopen_work(finding_id, 5)
+        after = self.window("remediation.verification-rate")
+        self.assertEqual((before["numerator"], before["denominator"]), (0, 1))
+        self.assertEqual((after["status"], after["total"]["numerator"], after["total"]["denominator"],
+                          after["total"]["value"]), ("measured", 0, 1, 0.0))
+        # An earlier window is not changed by the later withdrawal.
+        self.assertEqual(self.window("remediation.verification-rate", end=3)["total"]["value"], 1.0)
+        self.assertEqual(self.window("remediation.verification-rate", end=5)["total"], before)
+
     def test_episode_that_began_before_the_window_keeps_its_recorded_start(self) -> None:
         self._verified_report()  # one episode: 0.5h -> 2.5h
         band = self._band()

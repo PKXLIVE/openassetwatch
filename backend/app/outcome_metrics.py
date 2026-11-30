@@ -40,6 +40,9 @@ NO_DECISION = "no-current-decision"
 NOT_RECORDED = "not-recorded"
 FRESHNESS = ("fresh", "aging", "stale", "unknown")
 OPEN_STATUSES = ("active", "acknowledged")
+# Recorded states that are not a verification result: a withdrawn report that
+# reached only these before its withdrawal counts in no rate.
+NON_RESULT_STATES = frozenset({"awaiting-evidence", "not-reported", "report-withdrawn"})
 UNMEASURABLE_STATES = ("insufficient-evidence", "evidence-stale", "conflicting-evidence", "manual-review-required")
 VERIFICATION_RUN_STATUSES = ("completed", "incomplete", "failed", NOT_RECORDED, "evaluation-failed")
 HISTORY_SOURCES = ("work-events", "decision-history", "verification-history", "verification-runs")
@@ -232,19 +235,26 @@ METRIC_DEFINITIONS: tuple[MetricDefinition, ...] = (
     ),
     MetricDefinition(
         "remediation.verification-rate", 1, "Verification rate",
-        "Share of remediation reports made inside the window whose latest recorded outcome at the window end is "
-        "verified. Advisory changes and resolutions before the report stay in the denominator as not verified.",
+        "Share of remediation reports made inside the window whose outcome at the window end is verified. The "
+        "outcome is the latest recorded state, except that a withdrawn report keeps its last verification result "
+        "recorded before the window end. Advisory changes and resolutions before the report stay in the denominator "
+        "as not verified.",
         "Shows whether reported remediation produces verified outcomes.",
         "ratio", "remediation report", "Reports made inside the window with a recorded outcome.",
         "ratio", "window", ("finding_work_events", "finding_verification_history"), ("verification history",),
         ("site_id",), (), "Verification history is written by finding evaluation runs.",
         "Null with NO_POPULATION when the denominator is 0. Reports with no recorded outcome are left out of the "
         "denominator and reported in coverage.",
-        ("Withdrawn reports are excluded from the denominator.",
+        ("A report withdrawn after a verification result keeps that result: verified counts in the numerator and "
+         "denominator, any other result (such as still-present) only in the denominator. A report withdrawn before "
+         "any result (awaiting evidence at most) counts in neither. The withdrawal stays visible in "
+         "remediation.outcomes-by-state.",
          "Advisory changes are never counted as verified.") + _COMMON_LIMITS,
         history_sources=("work-events", "verification-history"),
-        numerator="Reports whose latest recorded outcome at the window end is verified.",
-        denominator="Reports with a recorded outcome other than report-withdrawn.",
+        numerator="Reports whose outcome at the window end is verified, including withdrawn reports whose last "
+                  "verification result before the window end was verified.",
+        denominator="Reports with a recorded outcome other than report-withdrawn, plus withdrawn reports with a "
+                    "verification result recorded before the window end.",
         reads_verification=True,
     ),
     MetricDefinition(
@@ -520,6 +530,10 @@ class ReportOutcome:
     finding_first_seen_at: datetime | None
     state: str  # latest recorded state before the as-of time, or "not-recorded"
     first_verified_at: datetime | None
+    # The state the verification rate uses: `state`, except that a withdrawn
+    # report keeps its last verification result before the as-of time, and
+    # None when it was withdrawn before any result.
+    rate_state: str | None = None
 
 
 def report_outcomes(
@@ -528,6 +542,7 @@ def report_outcomes(
     """One outcome per remediation report, from history recorded before `as_of`."""
 
     latest: dict[tuple[str, int], tuple[int, str]] = {}
+    last_result: dict[tuple[str, int], tuple[int, str]] = {}
     verified: dict[tuple[str, int], datetime] = {}
     for row in history:
         at = _aware(row["evaluated_at"], "evaluated_at")
@@ -537,6 +552,10 @@ def report_outcomes(
         sequence = int(row["sequence"])
         if key not in latest or sequence > latest[key][0]:
             latest[key] = (sequence, str(row["verification_state"]))
+        if row["verification_state"] not in NON_RESULT_STATES and (
+            key not in last_result or sequence > last_result[key][0]
+        ):
+            last_result[key] = (sequence, str(row["verification_state"]))
         if row["verification_state"] == "verified" and (key not in verified or at < verified[key]):
             verified[key] = at
     outcomes = []
@@ -552,6 +571,7 @@ def report_outcomes(
         left = row.get("left_done_at")
         if left is not None and _aware(left, "left_done_at") < as_of:
             state = "report-withdrawn"
+        rate_state = (last_result[key][1] if key in last_result else None) if state == "report-withdrawn" else state
         outcomes.append(
             ReportOutcome(
                 work_item_id=key[0], finding_id=str(row["finding_id"]), revision=key[1],
@@ -559,6 +579,7 @@ def report_outcomes(
                 finding_first_seen_at=row.get("finding_first_seen_at"),
                 state=state,
                 first_verified_at=verified.get(key),
+                rate_state=rate_state,
             )
         )
     return outcomes
@@ -750,8 +771,10 @@ def _by_state(window, filters, inputs, now) -> Calculation:
 def _rate(window, filters, inputs, now) -> Calculation:
     reported = [item for item in _outcomes(window, inputs) if _in(item.reported_at, window)]
     not_recorded = sum(1 for item in reported if item.state == NOT_RECORDED)
-    eligible = [item for item in reported if item.state not in {NOT_RECORDED, "report-withdrawn"}]
-    numerator = sum(1 for item in eligible if item.state == "verified")
+    # A withdrawn report keeps its last verification result (rate_state), so
+    # reopening work never removes a recorded outcome from the rate.
+    eligible = [item for item in reported if item.rate_state not in {None, NOT_RECORDED}]
+    numerator = sum(1 for item in eligible if item.rate_state == "verified")
     reasons = ["OUTCOME_NOT_RECORDED"] if not_recorded else []
     if not eligible:
         reasons.append("NO_POPULATION")

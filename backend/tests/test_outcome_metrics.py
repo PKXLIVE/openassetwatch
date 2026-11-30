@@ -415,6 +415,106 @@ class RemediationMetricTests(unittest.TestCase):
         self.assertEqual((states["insufficient-evidence"], states["not-recorded"], states.get("verified")), (1, 1, None))
 
 
+def _report(work_item: str, revision: int, reported: float, left_done: float | None = None) -> dict:
+    return {"work_item_id": work_item, "finding_id": "fnd_" + work_item, "revision": revision,
+            "occurred_at": h(reported), "finding_first_seen_at": h(-10),
+            "left_done_at": None if left_done is None else h(left_done)}
+
+
+def _history(work_item: str, revision: int, *states: tuple[str, float]) -> list[dict]:
+    return [{"work_item_id": work_item, "report_revision": revision, "sequence": index,
+             "verification_state": state, "evaluated_at": h(at)}
+            for index, (state, at) in enumerate(states, start=1)]
+
+
+def _rate(reports, history, window=WINDOW):
+    result = run("remediation.verification-rate", inputs(reports=reports, verification_history=history), window=window)
+    return result, (result["total"]["numerator"], result["total"]["denominator"])
+
+
+def _states(reports, history, window=WINDOW):
+    result = run("remediation.outcomes-by-state", inputs(reports=reports, verification_history=history), window=window)
+    return {item["dimensions"]["verification_state"]: item["value"] for item in result["breakdown"]}
+
+
+class WithdrawnReportRateTests(unittest.TestCase):
+    """A withdrawn report keeps its last verification result for the rate.
+
+    `verified` counts in the numerator and denominator, `still-present` only
+    in the denominator, and a report withdrawn before any result in neither.
+    The withdrawal itself stays visible in the state breakdown.
+    """
+
+    def test_verified_then_withdrawn_counts_in_numerator_and_denominator(self) -> None:
+        reports = [_report("fwi_v", 2, 1, left_done=6)]
+        history = _history("fwi_v", 2, ("awaiting-evidence", 1), ("verified", 3), ("report-withdrawn", 7))
+        result, cells = _rate(reports, history)
+        self.assertEqual(cells, (1, 1))
+        self.assertEqual((result["status"], result["total"]["value"]), ("measured", 1.0))
+        self.assertEqual(_states(reports, history)["report-withdrawn"], 1)
+
+    def test_still_present_then_withdrawn_counts_only_in_denominator(self) -> None:
+        reports = [_report("fwi_s", 2, 1, left_done=6)]
+        history = _history("fwi_s", 2, ("awaiting-evidence", 1), ("still-present", 3), ("report-withdrawn", 7))
+        result, cells = _rate(reports, history)
+        self.assertEqual(cells, (0, 1))
+        self.assertEqual((result["status"], result["total"]["value"]), ("measured", 0.0))
+        self.assertEqual(_states(reports, history)["report-withdrawn"], 1)
+
+    def test_withdrawn_before_any_result_counts_in_neither(self) -> None:
+        # Awaiting evidence is not a verification result.
+        for history in ([], _history("fwi_n", 2, ("awaiting-evidence", 1), ("report-withdrawn", 7))):
+            with self.subTest(history=len(history)):
+                reports = [_report("fwi_n", 2, 1, left_done=6)]
+                result, cells = _rate(reports, history)
+                self.assertEqual(cells, (0, 0))
+                self.assertEqual((result["status"], result["total"]["value"]), ("not-measured", None))
+                self.assertNotIn("OUTCOME_NOT_RECORDED", result["status_reasons"])
+                self.assertEqual(_states(reports, history)["report-withdrawn"], 1)
+
+    def test_mixed_rate_stays_one_half_after_reopening(self) -> None:
+        history = (_history("fwi_a", 2, ("verified", 3)) + _history("fwi_b", 2, ("still-present", 4)))
+        before = [_report("fwi_a", 2, 1), _report("fwi_b", 2, 2)]
+        self.assertEqual(_rate(before, history)[1], (1, 2))
+        # Both work items are reopened; the withdrawals are recorded.
+        reopened = [_report("fwi_a", 2, 1, left_done=6), _report("fwi_b", 2, 2, left_done=7)]
+        after_history = history + _history("fwi_a", 2, ("verified", 3), ("report-withdrawn", 8))[1:] + [
+            {"work_item_id": "fwi_b", "report_revision": 2, "sequence": 2,
+             "verification_state": "report-withdrawn", "evaluated_at": h(9)}]
+        result, cells = _rate(reopened, after_history)
+        self.assertEqual(cells, (1, 2))
+        self.assertAlmostEqual(result["total"]["value"], 0.5)
+        states = _states(reopened, after_history)
+        self.assertEqual((states["report-withdrawn"], states["verified"], states["still-present"]), (2, 0, 0))
+
+    def test_later_events_cannot_change_an_earlier_window(self) -> None:
+        early = (T, T + timedelta(hours=5))
+        history = (_history("fwi_a", 2, ("verified", 3), ("report-withdrawn", 30))
+                   + _history("fwi_b", 2, ("still-present", 4), ("verified", 31)))
+        # Withdrawals and results recorded after the window end are invisible to it.
+        reports = [_report("fwi_a", 2, 1, left_done=20), _report("fwi_b", 2, 2)]
+        baseline = _rate([_report("fwi_a", 2, 1), _report("fwi_b", 2, 2)],
+                         _history("fwi_a", 2, ("verified", 3)) + _history("fwi_b", 2, ("still-present", 4)),
+                         window=early)
+        result = _rate(reports, history, window=early)
+        self.assertEqual(result[1], baseline[1])
+        self.assertEqual(result[1], (1, 2))
+        self.assertEqual(result[0]["total"], baseline[0]["total"])
+        self.assertEqual(_states(reports, history, window=early)["report-withdrawn"], 0)
+
+    def test_superseded_reports_are_still_counted_once_each(self) -> None:
+        # Report 2 verified then withdrawn by reopening; report 4 of the same
+        # work item is still present. Duplicate rows for a report count once.
+        first = _report("fwi_r", 2, 1, left_done=4)
+        reports = [first, dict(first), _report("fwi_r", 4, 5)]
+        history = (_history("fwi_r", 2, ("verified", 3), ("report-withdrawn", 4.5))
+                   + _history("fwi_r", 4, ("still-present", 6)))
+        self.assertEqual(_rate(reports, history)[1], (1, 2))
+        states = _states(reports, history)
+        self.assertEqual((states["report-withdrawn"], states["still-present"]), (1, 1))
+        self.assertEqual(run("remediation.reports", inputs(reports=reports, verification_history=history))["total"]["value"], 2)
+
+
 # ------------------------------------------------------------------ measurement quality and states
 
 
