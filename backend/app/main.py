@@ -9,7 +9,7 @@ from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, Body, Header, HTTPException, FastAPI, Path as ApiPath, Query, Request
@@ -17,7 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from . import database as database_module
 from .ai_advisor import (
@@ -162,6 +162,24 @@ from .asset_importance_contracts import (
     AssetImportanceWithdrawRequest,
 )
 from .asset_importance_store import AssetImportanceError, SqlAssetImportanceStore
+from .external_scope_contracts import (
+    SCOPE_ID_PATTERN,
+    ExternalScopeHistoryResponse,
+    ExternalScopeListResponse,
+    ExternalScopeMutationResponse,
+    ExternalScopeProposeRequest,
+    ExternalScopeRejectRequest,
+    ExternalScopeVerifyRequest,
+)
+from .external_scope_store import ExternalScopeError, SqlExternalScopeStore
+from .exposure_evidence_contracts import (
+    EVIDENCE_ID_PATTERN as EXPOSURE_EVIDENCE_ID_PATTERN,
+    ExposureEvidenceMutationResponse,
+    ExposureEvidenceRecordRequest,
+    ExposureEvidenceWithdrawRequest,
+    ServiceExposureResponse,
+)
+from .exposure_evidence_store import ExposureEvidenceError, SqlExposureEvidenceStore
 from .verification import ruleset_public as verification_ruleset_public
 from .verification_contracts import (
     FindingVerificationResponse,
@@ -170,6 +188,9 @@ from .verification_contracts import (
     VerificationRulesetResponse,
 )
 from .verification_store import SqlVerificationStore
+from .outcome_metrics import ACTION_BANDS, catalog_public as outcome_metrics_catalog_public
+from .outcome_metrics_contracts import METRIC_ID_PATTERN, MetricCatalogResponse, MetricResultResponse
+from .outcome_metrics_store import MetricNotFound, SqlOutcomeMetricsStore
 from .findings import RULESET_VERSION, rule_registry_public
 from .hub_contracts import (
     ObservationBatchRequest,
@@ -1652,8 +1673,16 @@ def _asset_importance_store() -> SqlAssetImportanceStore:
     return SqlAssetImportanceStore()
 
 
+def _external_scope_store() -> SqlExternalScopeStore:
+    return SqlExternalScopeStore()
+
+
 def _verification_store() -> SqlVerificationStore:
     return SqlVerificationStore()
+
+
+def _outcome_metrics_store() -> SqlOutcomeMetricsStore:
+    return SqlOutcomeMetricsStore()
 
 
 def _classification_store() -> SqlClassificationStore:
@@ -3251,6 +3280,290 @@ def admin_withdraw_asset_importance(
     }
 
 
+EXTERNAL_SCOPE_CAPABILITY = "external scope registry"
+EXTERNAL_SCOPE_ERROR_STATUS = {"site_not_found": 404, "not_found": 404, "conflict": 409}
+
+
+def _require_external_scope_token(admin_token: str | None) -> None:
+    # Scope records name the operator's domains, addresses, and evidence, so
+    # the registry fails closed for reads as well as writes.
+    require_configured_admin_token(admin_token, capability=EXTERNAL_SCOPE_CAPABILITY)
+
+
+def _external_scope_call(operation, failure_detail: str):
+    try:
+        return operation()
+    except ExternalScopeError as exc:
+        raise HTTPException(status_code=EXTERNAL_SCOPE_ERROR_STATUS[exc.kind], detail=exc.detail) from exc
+    except ValueError as exc:  # includes ScopeValueError
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        # A concurrent proposal of the same scope at the same site.
+        raise HTTPException(status_code=409, detail="scope changed concurrently; retry") from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail=failure_detail) from exc
+
+
+@app.get("/api/v1/admin/external-scopes", response_model=ExternalScopeListResponse)
+def admin_external_scope_list(
+    site_id: str = Query(..., min_length=1, max_length=128),
+    status: str | None = Query(default=None, min_length=1, max_length=16),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Registered external scope of one site. `status` filters by effective status, including `expired`."""
+
+    _require_external_scope_token(admin_token)
+    return _external_scope_call(
+        lambda: _external_scope_store().list_scopes(
+            site_id=site_id, status=status, limit=limit, offset=offset, now=datetime.now(timezone.utc)
+        ),
+        "failed to load external scope",
+    )
+
+
+@app.get(
+    "/api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/history",
+    response_model=ExternalScopeHistoryResponse,
+)
+def admin_external_scope_history(
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    scope_id: str = ApiPath(..., pattern=SCOPE_ID_PATTERN),
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=10_000),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    _require_external_scope_token(admin_token)
+    history = _external_scope_call(
+        lambda: _external_scope_store().list_history(site_id, scope_id, limit=limit, offset=offset),
+        "failed to load external scope history",
+    )
+    if history is None:
+        raise HTTPException(status_code=404, detail="scope not found in this site")
+    return history
+
+
+@app.post("/api/v1/admin/sites/{site_id}/external-scopes", response_model=ExternalScopeMutationResponse)
+def admin_propose_external_scope(
+    payload: ExternalScopeProposeRequest,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Propose a scope, or re-propose a rejected one. A proposal authorizes nothing."""
+
+    _require_external_scope_token(admin_token)
+    scope, event = _external_scope_call(
+        lambda: _external_scope_store().propose(
+            site_id,
+            scope_type=payload.scope_type,
+            scope_value=payload.scope_value,
+            allowed_capabilities=list(payload.allowed_capabilities),
+            blocked_providers=list(payload.blocked_providers),
+            retention_days=payload.retention_days,
+            raw_payload_retention=payload.raw_payload_retention,
+            actor=payload.actor,
+            reason=payload.reason,
+            expected_revision=payload.expected_revision,
+            at=datetime.now(timezone.utc),
+        ),
+        "failed to propose external scope",
+    )
+    return {"scope": scope, "event": event}
+
+
+@app.post(
+    "/api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/verify",
+    response_model=ExternalScopeMutationResponse,
+)
+def admin_verify_external_scope(
+    payload: ExternalScopeVerifyRequest,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    scope_id: str = ApiPath(..., pattern=SCOPE_ID_PATTERN),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Verify a proposed scope, or renew a verified one, on evidence covering the exact scope."""
+
+    _require_external_scope_token(admin_token)
+    scope, event = _external_scope_call(
+        lambda: _external_scope_store().verify(
+            site_id,
+            scope_id,
+            actor=payload.actor,
+            verification_method=payload.verification_method,
+            evidence_reference=payload.evidence_reference,
+            evidence_covers=list(payload.evidence_covers),
+            expires_at=payload.expires_at,
+            reason=payload.reason,
+            expected_revision=payload.expected_revision,
+            at=datetime.now(timezone.utc),
+        ),
+        "failed to verify external scope",
+    )
+    return {"scope": scope, "event": event}
+
+
+@app.post(
+    "/api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/reject",
+    response_model=ExternalScopeMutationResponse,
+)
+def admin_reject_external_scope(
+    payload: ExternalScopeRejectRequest,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    scope_id: str = ApiPath(..., pattern=SCOPE_ID_PATTERN),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Reject a proposal or revoke a verified scope."""
+
+    _require_external_scope_token(admin_token)
+    scope, event = _external_scope_call(
+        lambda: _external_scope_store().reject(
+            site_id,
+            scope_id,
+            actor=payload.actor,
+            reason=payload.reason,
+            expected_revision=payload.expected_revision,
+            at=datetime.now(timezone.utc),
+        ),
+        "failed to reject external scope",
+    )
+    return {"scope": scope, "event": event}
+
+
+EXPOSURE_EVIDENCE_CAPABILITY = "service exposure evidence"
+EXPOSURE_EVIDENCE_ERROR_STATUS = {"site_not_found": 404, "asset_not_found": 404, "not_found": 404, "conflict": 409}
+
+
+def _exposure_evidence_store() -> SqlExposureEvidenceStore:
+    return SqlExposureEvidenceStore()
+
+
+def _require_exposure_evidence_token(admin_token: str | None) -> None:
+    # Exposure evidence describes which services are reachable from where, so
+    # it fails closed for reads as well as writes.
+    require_configured_admin_token(admin_token, capability=EXPOSURE_EVIDENCE_CAPABILITY)
+
+
+def _exposure_evidence_call(operation, failure_detail: str):
+    try:
+        return operation()
+    except ExposureEvidenceError as exc:
+        raise HTTPException(status_code=EXPOSURE_EVIDENCE_ERROR_STATUS[exc.kind], detail=exc.detail) from exc
+    except ValueError as exc:  # includes ExposureValueError
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except IntegrityError as exc:
+        # Only a duplicate key is a concurrent first record for the same service;
+        # any other constraint failure is an internal error.
+        if getattr(exc.orig, "pgcode", None) == "23505":
+            raise HTTPException(status_code=409, detail="service evidence changed concurrently; retry") from exc
+        raise HTTPException(status_code=500, detail=failure_detail) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail=failure_detail) from exc
+
+
+_SERVICE_EXPOSURE_QUERY_PARAMETERS = frozenset({"asset_id", "protocol", "port", "as_of"})
+
+
+@app.get("/api/v1/admin/sites/{site_id}/service-exposure", response_model=ServiceExposureResponse)
+def admin_service_exposure(
+    request: Request,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    asset_id: str = Query(..., pattern=ASSET_ID_PATH_PATTERN),
+    protocol: Literal["tcp", "udp", "sctp"] = Query(...),
+    port: int = Query(..., ge=1, le=65535),
+    as_of: datetime | None = Query(default=None, description="Cutoff; evidence recorded at or after it is "
+                                   "not known to the result. Defaults to the database clock; cannot be in "
+                                   "the future."),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Explainable exposure of one service on one asset, derived from reviewed evidence. Read-only.
+
+    Any other query parameter, or a repeated one, is rejected, so a misspelled
+    or duplicated cutoff never silently selects another one.
+    """
+
+    _require_exposure_evidence_token(admin_token)
+    unknown = sorted(set(request.query_params) - _SERVICE_EXPOSURE_QUERY_PARAMETERS)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unsupported query parameter: {unknown[0][:40]}")
+    names = [name for name, _ in request.query_params.multi_items()]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise HTTPException(status_code=400, detail=f"repeated query parameter: {repeated[0]}")
+    # PostgreSQL alone decides whether a cutoff is in the future: the store
+    # reads its clock under the service's lock, uses it when no cutoff is
+    # given, and refuses a later one. The application clock is not consulted,
+    # so a default cutoff can always be replayed exactly.
+    if as_of is not None and (as_of.tzinfo is None or as_of.utcoffset() is None):
+        raise HTTPException(status_code=400, detail="as_of must include a timezone")
+    result = _exposure_evidence_call(
+        lambda: _exposure_evidence_store().service_exposure(
+            site_id, asset_id=asset_id, protocol=protocol, port=port, as_of=as_of
+        ),
+        "failed to derive service exposure",
+    )
+    if result is None:
+        raise HTTPException(status_code=404, detail="asset not found in this site")
+    return result
+
+
+@app.post("/api/v1/admin/sites/{site_id}/exposure-evidence", response_model=ExposureEvidenceMutationResponse)
+def admin_record_exposure_evidence(
+    payload: ExposureEvidenceRecordRequest,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Record reviewed configuration evidence for one service and boundary, optionally superseding a record."""
+
+    _require_exposure_evidence_token(admin_token)
+    evidence, event = _exposure_evidence_call(
+        lambda: _exposure_evidence_store().record(
+            site_id,
+            asset_id=payload.asset_id,
+            protocol=payload.protocol,
+            port=payload.port,
+            boundary=payload.boundary,
+            assertion=payload.assertion,
+            evidence_kind=payload.evidence_kind,
+            evidence_reference=payload.evidence_reference,
+            observed_at=payload.observed_at,
+            valid_until=payload.valid_until,
+            reason=payload.reason,
+            actor=payload.actor,
+            supersedes_evidence_id=payload.supersedes_evidence_id,
+            expected_revision=payload.expected_revision,
+        ),
+        "failed to record exposure evidence",
+    )
+    return {"evidence": evidence, "event": event}
+
+
+@app.post(
+    "/api/v1/admin/sites/{site_id}/exposure-evidence/{evidence_id}/withdraw",
+    response_model=ExposureEvidenceMutationResponse,
+)
+def admin_withdraw_exposure_evidence(
+    payload: ExposureEvidenceWithdrawRequest,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    evidence_id: str = ApiPath(..., pattern=EXPOSURE_EVIDENCE_ID_PATTERN),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Withdraw a mistaken record from now on. Results for earlier cutoffs still include it."""
+
+    _require_exposure_evidence_token(admin_token)
+    evidence, event = _exposure_evidence_call(
+        lambda: _exposure_evidence_store().withdraw(
+            site_id,
+            evidence_id,
+            actor=payload.actor,
+            reason=payload.reason,
+            expected_revision=payload.expected_revision,
+        ),
+        "failed to withdraw exposure evidence",
+    )
+    return {"evidence": evidence, "event": event}
+
+
 VERIFICATION_CAPABILITY = "remediation verification"
 
 
@@ -3334,6 +3647,65 @@ def api_finding_verification_history(
     if history is None:
         raise HTTPException(status_code=404, detail="finding not found")
     return history
+
+
+OUTCOME_METRICS_CAPABILITY = "outcome metrics"
+_ACTION_BAND_PATTERN = "^(" + "|".join(ACTION_BANDS) + ")$"
+_METRIC_QUERY_PARAMETERS = frozenset({"site_id", "start", "end", "action_band", "verification_state"})
+
+
+def _require_outcome_metrics_token(admin_token: str | None) -> None:
+    # Metrics aggregate work items and their verification, so they fail
+    # closed like work tracking and verification.
+    require_configured_admin_token(admin_token, capability=OUTCOME_METRICS_CAPABILITY)
+
+
+@app.get("/api/v1/metrics/catalog", response_model=MetricCatalogResponse)
+def api_metric_catalog(
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """Versioned outcome metric definitions. Read-only."""
+
+    _require_outcome_metrics_token(admin_token)
+    return outcome_metrics_catalog_public()
+
+
+@app.get("/api/v1/metrics/{metric_id}", response_model=MetricResultResponse)
+def api_metric(
+    request: Request,
+    metric_id: str = ApiPath(..., pattern=METRIC_ID_PATTERN, max_length=80),
+    site_id: str | None = Query(default=None, min_length=1, max_length=128),
+    start: datetime | None = Query(default=None),
+    end: datetime | None = Query(default=None),
+    action_band: str | None = Query(default=None, pattern=_ACTION_BAND_PATTERN),
+    verification_state: str | None = Query(default=None, min_length=1, max_length=32),
+    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+):
+    """One outcome metric with its measurement state and coverage. Read-only.
+
+    Only the catalog's typed filters are accepted; any other query parameter is
+    rejected so that no filter is silently ignored.
+    """
+
+    _require_outcome_metrics_token(admin_token)
+    unknown = sorted(set(request.query_params) - _METRIC_QUERY_PARAMETERS)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unsupported query parameter: {unknown[0][:40]}")
+    try:
+        return _outcome_metrics_store().compute(
+            metric_id,
+            site_id=site_id,
+            start=start,
+            end=end,
+            action_band=action_band,
+            verification_state=verification_state,
+        )
+    except MetricNotFound as exc:
+        raise HTTPException(status_code=404, detail="metric not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail="failed to compute metric") from exc
 
 
 @app.get("/api/v1/risk/summary", response_model=RiskSummaryResponse)

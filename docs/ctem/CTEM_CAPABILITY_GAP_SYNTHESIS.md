@@ -42,7 +42,7 @@ Classifications: **ALREADY PRESENT**, **PARTIALLY PRESENT**, **USEFUL GAP**,
 | CTEM stage | Capability | Classification | OpenAssetWatch position |
 | --- | --- | --- | --- |
 | Scoping | Site as the operational scope boundary | ALREADY PRESENT | `site_id` on all evidence, findings, and risk |
-| Scoping | Verified external scope (owned domains, addresses) | USEFUL GAP | Designed (ADR-0002 AD-02); see [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
+| Scoping | Verified external scope (owned domains, addresses) | USEFUL GAP | Scope registry implemented ([CTEM_EXTERNAL_SCOPE_REGISTRY.md](CTEM_EXTERNAL_SCOPE_REGISTRY.md)); see [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
 | Scoping | Rule-based asset groups and saved selections | USEFUL GAP | [`CTEM-GAP-11`](#ctem-gap-11-rule-based-asset-groups) |
 | Scoping | Scoped review cycle with exclusions and success criteria | USEFUL GAP (low priority) | [`CTEM-GAP-14`](#ctem-gap-14-scoped-review-cycle) |
 | Scoping | Asset importance and business-service context | PARTIALLY PRESENT | Asset-level audited importance implemented; business services deferred ([`CTEM-GAP-02`](#ctem-gap-02-asset-importance-and-business-service-context)) |
@@ -65,7 +65,7 @@ Classifications: **ALREADY PRESENT**, **PARTIALLY PRESENT**, **USEFUL GAP**,
 | Prioritization | Known-exploited status | ALREADY PRESENT | KEV prioritization |
 | Prioritization | Exploit-likelihood context | USEFUL GAP | [`CTEM-GAP-08`](#ctem-gap-08-exploit-likelihood-context) |
 | Prioritization | Action bands with reason codes, explanations, recompute on input change | ALREADY PRESENT (v1) | [`CTEM-GAP-01`](#ctem-gap-01-deterministic-decision-layer), implemented |
-| Prioritization | Evidence-derived exposure state | USEFUL GAP | [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
+| Prioritization | Evidence-derived exposure state | USEFUL GAP | Per-service derivation from reviewed configuration evidence implemented ([CTEM_SERVICE_EXPOSURE_EVIDENCE.md](CTEM_SERVICE_EXPOSURE_EVIDENCE.md)); see [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
 | Prioritization | Scoped compensating-control assessment | USEFUL GAP | [`CTEM-GAP-07`](#ctem-gap-07-scoped-compensating-control-assessment) |
 | Prioritization | Relationship and path hints | USEFUL GAP (deferred) | [`CTEM-GAP-13`](#ctem-gap-13-freshness-gated-relationship-and-path-hints) |
 | Prioritization | Single multiplied risk score; external-posture letter grade | NOT APPROPRIATE | Hides separate dimensions (DR-03) |
@@ -84,7 +84,7 @@ Classifications: **ALREADY PRESENT**, **PARTIALLY PRESENT**, **USEFUL GAP**,
 | Mobilization | Outbound projection to external ticketing systems | FUTURE INTEGRATION CANDIDATE | [`CTEM-INT-02`](#ctem-int-02-outbound-ticket-projection) |
 | Mobilization | Event automation and notifications | FUTURE INTEGRATION CANDIDATE (later) | Requires approval tiers (DR-12) |
 | Mobilization | Multi-team remediation campaign management | NOT APPROPRIATE (now) | Revisit after `CTEM-GAP-05` |
-| Cross-cutting | Outcome metrics with explicit units and "not measured" | USEFUL GAP | [`CTEM-GAP-09`](#ctem-gap-09-outcome-metrics) |
+| Cross-cutting | Outcome metrics with explicit units and "not measured" | ALREADY PRESENT | [`CTEM-GAP-09`](#ctem-gap-09-outcome-metrics), implemented |
 | Cross-cutting | Tamper-evident governance history | USEFUL GAP | [`CTEM-GAP-10`](#ctem-gap-10-tamper-evident-governance-history) |
 | Cross-cutting | Detection and indicator context | FUTURE INTEGRATION CANDIDATE | [`CTEM-INT-04`](#ctem-int-04-read-only-detection-and-indicator-context) |
 | Cross-cutting | Exchange with other exposure-management systems | FUTURE INTEGRATION CANDIDATE | [`CTEM-INT-05`](#ctem-int-05-optional-exchange-with-external-exposure-systems) |
@@ -169,7 +169,12 @@ RESEARCH**, **EXTERNAL RESEARCH** (generalized; sources are not recorded), and
   evidence. Recurring external enrichment runs only against registered,
   verified scope.
 - **Existing equivalent:** the vocabulary is designed; all findings are
-  currently `unknown`.
+  currently `unknown`. The verified scope registry and its guard are
+  implemented ([CTEM_EXTERNAL_SCOPE_REGISTRY.md](CTEM_EXTERNAL_SCOPE_REGISTRY.md));
+  nothing uses them yet. Operator-reviewed configuration evidence and a
+  read-only, per-service exposure state derived from it are implemented
+  ([CTEM_SERVICE_EXPOSURE_EVIDENCE.md](CTEM_SERVICE_EXPOSURE_EVIDENCE.md));
+  decisions do not read it yet.
 - **Build or integrate:** build the derivation and the scope registry.
   Certificate Transparency evidence comes first (ADR-0002 AD-07).
 - **Evidence:** passive service observations, configuration evidence, and
