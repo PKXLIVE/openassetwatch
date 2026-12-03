@@ -21,6 +21,9 @@ let operatorFixtureEnabled = false;
 let operatorFixtureExpired = false;
 let rejectNextFixtureLogin = false;
 let temporaryPassword = true;
+const initialFixturePassword = "fixture-password";
+const changedFixturePassword = "fixture-new-password";
+let fixturePassword = initialFixturePassword;
 async function operatorFixture(request, path, response) {
   const instant = seconds => new Date(Date.now() + seconds * 1000).toISOString();
   const active = request.headers.cookie?.includes("__Host-oaw_session=operator-fixture");
@@ -50,14 +53,16 @@ async function operatorFixture(request, path, response) {
     }
     const chunks = await Array.fromAsync(request);
     const { username, password } = JSON.parse(Buffer.concat(chunks).toString());
-    if (username !== "fixture-operator" || password !== "fixture-password") return reply(401, { code: "invalid_credentials" });
+    if (username !== "fixture-operator" || password !== fixturePassword) return reply(401, { code: "invalid_credentials" });
     return reply(200, session, { "Set-Cookie": [cookie("__Host-oaw_session", "operator-fixture"), cookie("__Host-oaw_login", "", "; Max-Age=0")] });
   }
   if (!active || request.headers["x-openassetwatch-csrf"] !== "session-csrf-fixture") return reply(403, { code: "csrf_failed" });
   if (path.endsWith("/password")) {
     const chunks = await Array.fromAsync(request);
     const { current_password, new_password } = JSON.parse(Buffer.concat(chunks).toString());
-    if (current_password !== "fixture-password" || new_password !== "fixture-new-password") return reply(401, { code: "invalid_credentials" });
+    const expectedNewPassword = fixturePassword === initialFixturePassword ? changedFixturePassword : initialFixturePassword;
+    if (current_password !== fixturePassword || new_password !== expectedNewPassword) return reply(401, { code: "invalid_credentials" });
+    fixturePassword = new_password;
     temporaryPassword = false;
     return reply(200, { ...session, account: { ...session.account, must_change_password: false } });
   }
@@ -393,6 +398,7 @@ try {
       operatorFixtureEnabled = true;
       operatorFixtureExpired = false;
       temporaryPassword = true;
+      fixturePassword = initialFixturePassword;
       const scopedRoute = `/workspaces/findings?${new URLSearchParams({ site, tab: "vulnerabilities",
         status: "affected", range: "7d", asOf })}#scope`;
       await call("Page.navigate", { url: origin + scopedRoute });
@@ -403,17 +409,32 @@ try {
         await evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
         await call("Input.insertText", { text: value });
       };
+      const submitCredentials = () => activate('.operator-settings form button[type="submit"]');
+      const savePassword = async (currentPassword, newPassword) => {
+        await fill("current_password", currentPassword);
+        await fill("new_password", newPassword);
+        await submitCredentials();
+      };
+      const passwordChanged = label => waitFor(() => evaluate('document.querySelector(".operator-notice")?.textContent === "Password changed."'), label);
+      const browserRoute = () => evaluate("location.pathname + location.search + location.hash");
       await fill("username", "fixture-operator");
       assert.equal(await evaluate('new URL(location.href).searchParams.has("returnTo")'), false,
         "An absent operator session uses normal sign-in.");
-      await fill("password", "fixture-password");
-      await activate('.operator-settings form button[type="submit"]');
-      await waitFor(() => evaluate('document.querySelector(".operator-settings").textContent.includes("Fixture operator")'), "signed-in fixture identity");
+      await fill("password", initialFixturePassword);
+      await submitCredentials();
+      await waitFor(() => evaluate('document.querySelector(".operator-settings")?.textContent.includes("Fixture operator")'), "signed-in fixture identity");
       assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
-      await fill("current_password", "fixture-password");
-      await fill("new_password", "fixture-new-password");
-      await activate('.operator-settings form button[type="submit"]');
-      await waitFor(() => evaluate('document.querySelector(".operator-settings").textContent.includes("Password changed.")'), "forced password change");
+      await savePassword(initialFixturePassword, changedFixturePassword);
+      await passwordChanged("required password change without a return destination");
+
+      const accountWithReturn = `/workspaces/settings?${new URLSearchParams({ site, tab: "account", returnTo: scopedRoute })}`;
+      await call("Page.navigate", { url: origin + accountWithReturn });
+      const voluntaryButton = '.operator-settings .workspace-controls button:first-of-type:not(:last-of-type):not(:disabled)';
+      await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(voluntaryButton)})?.textContent === "Change password"`), "voluntary password control");
+      await activate(voluntaryButton);
+      await savePassword(changedFixturePassword, initialFixturePassword);
+      await passwordChanged("voluntary password change on Account");
+      assert.equal(await browserRoute(), accountWithReturn);
       await activate('.operator-settings a[href*="tab=access"]');
       await waitFor(() => evaluate('document.querySelector(".operator-grants")?.textContent.includes("inventory.read")'), "authorized site grants");
       assert.equal(await evaluate('document.querySelector(".operator-grants").textContent.includes("Other fixture site")'), false);
@@ -423,24 +444,28 @@ try {
       await waitFor(() => evaluate('document.querySelector(".operator-settings").textContent.includes("Signed out.")'), "explicit sign-out");
       assert.equal(await evaluate('Boolean(document.querySelector(".operator-settings dl"))'), false);
       operatorFixtureExpired = true;
+      temporaryPassword = true;
       await call("Page.navigate", { url: origin + scopedRoute });
       await activate(".workspace-access-message a");
       await waitFor(() => evaluate('document.querySelector(".operator-settings")?.textContent.includes("Your operator session expired.")'), "expired-session sign-in");
       assert.equal(await evaluate('new URL(location.href).searchParams.get("returnTo")'), scopedRoute);
+      const expiredAccountRoute = await browserRoute();
       await fill("username", "fixture-operator");
       await fill("password", "incorrect-password");
-      await activate('.operator-settings form button[type="submit"]');
+      await submitCredentials();
       await waitFor(() => evaluate('document.querySelector(".operator-notice")?.textContent.includes("The username or password was incorrect.")'), "invalid credentials");
       rejectNextFixtureLogin = true;
-      await fill("password", "fixture-password");
-      await activate('.operator-settings form button[type="submit"]');
+      await fill("password", initialFixturePassword);
+      await submitCredentials();
       await waitFor(() => evaluate('document.querySelector(".operator-notice")?.textContent.includes("The authorization request could not be verified.")'), "CSRF rejection");
-      assert.equal(await evaluate('new URL(location.href).searchParams.get("returnTo")'), scopedRoute);
-      await fill("password", "fixture-password");
-      await activate('.operator-settings form button[type="submit"]');
-      await waitFor(() => evaluate(`location.pathname !== "/workspaces/settings" || Boolean(document.querySelector(".operator-notice"))`), "return to scoped route");
-      assert.equal(await evaluate("location.pathname + location.search + location.hash"), scopedRoute,
-        await evaluate('document.querySelector(".operator-notice")?.textContent ?? "exact scoped route"'));
+      assert.equal(await browserRoute(), expiredAccountRoute);
+      await fill("password", initialFixturePassword);
+      await submitCredentials();
+      await waitFor(() => evaluate('document.querySelector(".operator-settings form")?.textContent.includes("You must change your temporary password before using protected features.")'), "required password form after expired-session sign-in");
+      assert.equal(await browserRoute(), expiredAccountRoute);
+      assert.equal(await evaluate('Boolean(document.querySelector(".operator-settings input[name=username]"))'), false);
+      await savePassword(initialFixturePassword, changedFixturePassword);
+      await waitFor(async () => await browserRoute() === scopedRoute, "exact scoped path, query and fragment after required password change");
       assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false);
       await call("Page.navigate", { url: `${origin}/workspaces/settings?${new URLSearchParams({ site, tab: "account" })}` });
       await waitFor(() => evaluate('document.querySelector(".operator-settings")?.textContent.includes("Fixture operator")'), "restored active fixture session");

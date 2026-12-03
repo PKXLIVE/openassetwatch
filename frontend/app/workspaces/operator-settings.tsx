@@ -8,7 +8,8 @@ import { operatorErrorCode, operatorReadFailure, operatorSessionExpiry, readLogi
 import { operatorReturnFromSearch, operatorSignInHref, workspaceHref } from "../../lib/workspaces";
 import { DetailDrawer } from "../detail-drawer";
 
-type SessionState = { kind: "loading" | "unavailable" } | { kind: "anonymous"; expired: boolean } | { kind: "active"; session: OperatorSession };
+type SessionState = { kind: "loading" | "unavailable" } | { kind: "anonymous"; expired: boolean }
+  | { kind: "active"; session: OperatorSession; pendingReturn?: string };
 
 async function readSession(signal?: AbortSignal): Promise<SessionState> {
   try {
@@ -129,12 +130,19 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
       const nextSession = response.ok ? readOperatorSession(body) : undefined;
       if (nextSession && operation !== "logout") {
         const confirmed = activeSession(nextSession);
-        setState(confirmed);
         setChangePassword(false);
         if (confirmed.kind === "active") {
-          const destination = operatorReturnFromSearch(window.location.search);
-          if (destination && !confirmed.session.account.must_change_password) window.location.replace(destination);
-          else setNotice(operation === "password" ? "Password changed." : "Signed in.");
+          const destination = operation === "login" ? operatorReturnFromSearch(window.location.search)
+            : state.kind === "active" && session?.account.must_change_password ? state.pendingReturn : undefined;
+          if (confirmed.session.account.must_change_password) {
+            setState({ ...confirmed, pendingReturn: destination });
+          } else {
+            setState(confirmed);
+            if (destination) window.location.replace(destination);
+            else setNotice(operation === "password" ? "Password changed." : "Signed in.");
+          }
+        } else {
+          setState(confirmed);
         }
         return;
       }
@@ -150,7 +158,14 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
       } else if (code === "password_policy") {
         setNotice("Use a new password between 12 and 256 characters.");
       } else if (code === "csrf_failed") {
-        if (operation !== "login") setState(await readSession());
+        if (operation !== "login") {
+          const refreshed = await readSession();
+          if (state.kind === "active" && refreshed.kind === "active" && refreshed.session.account.must_change_password &&
+            refreshed.session.account.operator_id === state.session.account.operator_id) {
+            refreshed.pendingReturn = state.pendingReturn;
+          }
+          setState(refreshed);
+        }
         setNotice("The authorization request could not be verified. Try the action again.");
       } else if (code === "session_expired" || code === "authentication_required") {
         setState({ kind: "anonymous", expired: code === "session_expired" });
