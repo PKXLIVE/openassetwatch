@@ -1,7 +1,8 @@
 # Application workspace coverage
 
-**More** opens nested workspaces in the existing shell. Section links retain
-the selected site, date range and cutoff.
+The desktop sidebar exposes expandable workspace sections directly. The
+compact rail and mobile bar open the same sections in a left-side navigation
+drawer. Section links retain the selected site, date range and cutoff.
 
 | Workspace | Connected behavior | Read API | Remaining integration | Validation |
 | --- | --- | --- | --- | --- |

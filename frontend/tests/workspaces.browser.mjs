@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,17 +10,34 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const frontend = fileURLToPath(new URL("../", import.meta.url));
-const api = process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000";
-const site = process.env.OAW_TEST_SITE ?? "demo-lab";
+const useFixtures = process.env.OAW_TEST_FIXTURE_API === "1";
+const site = process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
+const screenshots = process.env.OAW_TEST_SCREENSHOTS;
 const chromePath = process.env.CHROME_PATH ?? join(process.env.ProgramFiles ?? "", "Google", "Chrome", "Application", "chrome.exe");
 assert.ok(existsSync(chromePath), "Set CHROME_PATH to the installed Chrome executable.");
 assert.ok(existsSync(join(frontend, ".next/BUILD_ID")), "Run the production build first.");
-const agentsResponse = await fetch(new URL("/api/v1/agents", api));
-assert.equal(agentsResponse.status, 200, "Run against the live validation API.");
-const { agents } = await agentsResponse.json();
-const scoped = agents.filter(row => row.site_id === site);
-assert.ok(scoped.length, "The validation site must have collector records.");
-const expected = [...new Set(scoped.map(row => row.display_name || row.agent_id))];
+
+async function startFixtureApi() {
+  const observed = new Date().toISOString();
+  const server = createServer((request, response) => {
+    const path = new URL(request.url, "http://127.0.0.1").pathname;
+    const sources = {
+      "/api/v1/sites": { sites: [{ site_id: site, name: "Fixture site" }, { site_id: "another-fixture-site", name: "Other fixture site" }] },
+      "/api/v1/agents": { agents: [
+        { agent_id: "collector-fixture-1", site_id: site, display_name: "Fixture gateway sensor", agent_type: "sensor", identity_status: "authenticated", last_seen_at: observed },
+        { agent_id: "collector-fixture-2", site_id: site, display_name: "Fixture endpoint agent", agent_type: "endpoint-agent", identity_status: "authenticated", last_seen_at: observed },
+        { agent_id: "collector-fixture-3", site_id: "another-fixture-site", display_name: "Other fixture collector" },
+      ] },
+      "/api/v1/control-tower/assets": { assets: [] },
+    };
+    const fixture = request.method === "GET" && Object.hasOwn(sources, path) ? sources[path] : undefined;
+    response.writeHead(fixture ? 200 : 401, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(fixture ?? { detail: "Fixture denies protected reads" }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+}
 
 async function waitFor(check, label) {
   for (let attempt = 0; attempt < 150; attempt++) {
@@ -56,8 +73,17 @@ const tempRoot = await realpath(tmpdir());
 const profile = await mkdtemp(join(tempRoot, "oaw-workspace-browser-"));
 const failures = [];
 const unexpectedBrowserRequests = [];
-let chrome, next, ws;
+let chrome, next, ws, fixtureApi;
 try {
+  if (useFixtures) fixtureApi = await startFixtureApi();
+  const api = fixtureApi ? `http://127.0.0.1:${fixtureApi.address().port}` : process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000";
+  const agentsResponse = await fetch(new URL("/api/v1/agents", api));
+  assert.equal(agentsResponse.status, 200, "Run against the validation API or explicitly select fixture mode.");
+  const { agents } = await agentsResponse.json();
+  const scoped = agents.filter(row => row.site_id === site);
+  assert.ok(scoped.length, "The validation site must have collector records.");
+  const expected = [...new Set(scoped.map(row => row.display_name || row.agent_id))];
+
   const env = { ...process.env, OAW_API_ORIGIN: api };
   delete env.OPENASSETWATCH_ADMIN_TOKEN;
   next = spawn(process.execPath, [join(frontend, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "--port", String(port)],
@@ -135,9 +161,15 @@ try {
     await call("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: name, windowsVirtualKeyCode: code });
   };
   const activate = async selector => {
-    await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+    await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)})?.getClientRects().length)`), selector);
     await evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
     await key("Enter", 13);
+  };
+  const capture = async (name, width) => {
+    if (!screenshots) return;
+    await mkdir(screenshots, { recursive: true });
+    const { data } = await call("Page.captureScreenshot", { format: "png" });
+    await writeFile(join(screenshots, `${name}-${width}.png`), Buffer.from(data, "base64"));
   };
   for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
   await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result"].map(
@@ -149,18 +181,41 @@ try {
     const asOf = new Date().toISOString();
     const scope = new URLSearchParams({ site, range: "7d", asOf });
     await call("Page.navigate", { url: `${origin}/?${scope}` });
-    await activate('button[aria-label="Browse workspaces"]');
-    await activate(".workspace-menu details:first-child summary");
-    await activate('.workspace-menu a[href*="tab=collectors"]');
+    const sections = width === 390 ? ".workspace-navigation-drawer" : ".workspace-navigation-desktop";
+    if (width === 390) {
+      await activate('button[aria-label="Open navigation"]');
+      assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), "Close navigation");
+      await key("Escape", 27);
+      assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), "Open navigation");
+      await activate('button[aria-label="Open navigation"]');
+    }
+    const inventoryToggle = `${sections} button[title="Inventory"]`;
+    const inventoryLink = `${sections} a[href*="tab=collectors"]`;
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(inventoryLink)})?.getClientRects().length)`), false);
+    await activate(inventoryToggle);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(inventoryToggle)}).getAttribute("aria-expanded")`), "true");
+    await capture("expanded-sidebar", width);
+    await activate(inventoryLink);
     await waitFor(() => evaluate('document.querySelector("h1")?.textContent === "Inventory" && !!document.querySelector(".workspace-table tbody tr")'), "live collector inventory");
     const current = new URL(await evaluate("location.href"));
     assert.equal(current.searchParams.get("site"), site);
     assert.equal(current.searchParams.get("range"), "7d");
     assert.equal(current.searchParams.get("asOf"), asOf);
+    assert.equal(await evaluate('document.title.includes("OpenAssetWatch")'), true);
+    if (width === 1280) {
+      assert.equal(await evaluate('Boolean(document.querySelector(".workspace-navigation-desktop a[aria-current=page][href*=collectors]")?.getClientRects().length)'), true);
+      await activate('button[aria-label="Compact sidebar"]');
+      assert.equal(await evaluate('Boolean(document.querySelector(".workspace-navigation-desktop")?.getClientRects().length)'), false);
+      await activate('button[aria-label="Open navigation"]');
+      assert.equal(await evaluate('Boolean(document.querySelector(".workspace-navigation-drawer a[aria-current=page][href*=collectors]")?.getClientRects().length)'), true);
+      await key("Escape", 27);
+      await activate('button[aria-label="Compact sidebar"]');
+    }
     assert.ok(await evaluate('document.querySelector("main").textContent.includes("This table shows current records for the selected site scope.")'));
     const rendered = await evaluate('[...document.querySelectorAll(".workspace-record-link")].map(node => node.textContent)');
     assert.deepEqual(rendered.sort(), expected.sort());
     assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Workspace should fit its viewport.");
+    await capture("collector-inventory", width);
 
     const search = '.workspace-controls input[type="search"]';
     await evaluate(`document.querySelector(${JSON.stringify(search)}).focus()`);
@@ -214,11 +269,13 @@ try {
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, live authorization denial, search/reset, selection, drawer focus, Escape, local draft validation, and fixture-backed filters and metric windows" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, current links, compact and mobile navigation, scoped records, authorization denial, search/reset, selection, drawer focus, Escape, local draft validation, and fixture-backed filters and metric windows" }));
 } finally {
   ws?.close();
   chrome?.kill();
   next?.kill();
+  fixtureApi?.closeAllConnections();
+  fixtureApi?.close();
   await delay(700);
   const resolved = await realpath(profile);
   assert.equal(dirname(resolved), tempRoot);

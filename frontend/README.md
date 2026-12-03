@@ -35,7 +35,8 @@ The header theme toggle saves your choice in this browser. The dashboard follows
 your system color scheme until you choose a theme. The sidebar and favicon share
 the official PNG in `public/brand/`.
 
-Use **More** to reach the operational workspaces. The
+Expand a section in the desktop sidebar to reach its operational workspaces.
+Use **Sections** in the compact rail or on a phone. The
 [workspace coverage matrix](WORKSPACE_COVERAGE.md) records connected reads,
 table interactions and the remaining backend contracts.
 
