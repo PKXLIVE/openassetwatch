@@ -73,7 +73,12 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+        self.assertEqual(migrations[10].name, "operator_access")
+        self.assertEqual(
+            migrations[10].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0011_operator_access.sql").read_bytes()).hexdigest(),
+        )
         self.assertEqual(migrations[9].name, "exposure_evidence")
         self.assertEqual(
             migrations[9].checksum,
@@ -217,7 +222,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertNotRegex(exposure.sql, r"(?i)\bDELETE\s+FROM\b")
         self.assertNotRegex(exposure.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
         previous = schema_contract(migrations[:9])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:10])
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
@@ -229,6 +234,31 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertIn("BEFORE UPDATE OR DELETE ON exposure_evidence_events", exposure.sql)
         self.assertIn("BEFORE TRUNCATE ON exposure_evidence_events", exposure.sql)
         self.assertIn("BEFORE DELETE ON exposure_evidence_subjects", exposure.sql)
+
+    def test_operator_access_migration_is_additive_and_audit_is_append_only(self) -> None:
+        migrations = discover_migrations()
+        access = migrations[10]
+        self.assertEqual(access.identifier, "0011_operator_access")
+        self.assertNotRegex(access.sql, r"(?i)\bALTER\s+TABLE\b")
+        self.assertNotRegex(access.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN)\b")
+        self.assertNotRegex(access.sql, r"(?i)\bINSERT\s+INTO\b")
+        self.assertNotRegex(access.sql, r"(?i)\bDELETE\s+FROM\b")
+        self.assertNotRegex(access.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
+        previous = schema_contract(migrations[:10])
+        contract = schema_contract(migrations)
+        for table, columns in previous.columns.items():
+            self.assertEqual(contract.columns[table], columns, table)
+        self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
+        self.assertEqual(set(contract.columns) - set(previous.columns),
+                         {"operator_accounts", "operator_site_grants", "operator_sessions", "operator_auth_events"})
+        # Secrets are stored only as a password hash and a session-token digest.
+        self.assertEqual(
+            {name for name in contract.columns["operator_sessions"] if "token" in name or "csrf" in name},
+            {"token_digest", "csrf_nonce"},
+        )
+        self.assertNotIn("password", " ".join(contract.columns["operator_auth_events"]))
+        self.assertIn("BEFORE UPDATE OR DELETE ON operator_auth_events", access.sql)
+        self.assertIn("BEFORE TRUNCATE ON operator_auth_events", access.sql)
 
     def test_external_scope_migration_is_additive_site_bound_and_append_only(self) -> None:
         migrations = discover_migrations()

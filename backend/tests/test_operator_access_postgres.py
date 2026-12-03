@@ -1,0 +1,699 @@
+"""Gated PostgreSQL tests for operator access (checkpoint 1).
+
+Each test creates and drops its own randomly named database, applies the
+packaged migrations, and calls the real application over HTTP on a loopback
+port. Cookies are handled here, not by a client library, so the exact
+``Set-Cookie`` attributes the backend sends are asserted and only cookies the
+test chooses are sent back.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import re
+import threading
+import unittest
+from datetime import datetime, timedelta
+from typing import Any
+from unittest.mock import patch
+from uuid import uuid4
+
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine, make_url
+from sqlalchemy.exc import DBAPIError
+from sqlalchemy.pool import NullPool
+
+from app import operator_access as oa
+from app.operator_access_store import SqlOperatorAccessStore, database_clock
+from app.operator_bootstrap import main as bootstrap_main
+from app.schema_migrations import migrate_database_schema
+from tests.http_server import LiveServer
+
+ENABLED = os.getenv("OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST") == "1"
+DATABASE_NAME = re.compile(r"^openassetwatch_operator_test_[0-9a-f]{16}$")
+ORIGIN = "https://oaw.test"
+ADMIN_PASSWORD = "administrator passphrase"
+TEMPORARY = "temporary passphrase 1"
+CHOSEN = "my own long passphrase"
+
+
+class Reply:
+    def __init__(self, status: int, headers: list[tuple[str, str]], raw: bytes) -> None:
+        self.status = status
+        self.headers = headers
+        self.raw = raw
+        try:
+            self.body: Any = json.loads(raw) if raw else None
+        except ValueError:
+            self.body = raw
+
+    def header(self, name: str) -> str | None:
+        values = [value for key, value in self.headers if key.lower() == name.lower()]
+        return values[-1] if values else None
+
+    def set_cookies(self) -> dict[str, str]:
+        found = {}
+        for key, value in self.headers:
+            if key.lower() == "set-cookie":
+                found[value.split("=", 1)[0]] = value
+        return found
+
+    @property
+    def code(self) -> str | None:
+        return self.body.get("code") if isinstance(self.body, dict) else None
+
+
+class Browser:
+    """One user agent: keeps the cookies the server sets and the CSRF token it was given."""
+
+    def __init__(self, server: LiveServer, *, origin: str | None = ORIGIN, user_agent: str = "test-browser") -> None:
+        self.host, self.port = server.base.removeprefix("http://").split(":")
+        self.origin = origin
+        self.user_agent = user_agent
+        self.cookies: dict[str, str] = {}
+        self.csrf: str | None = None
+
+    def call(self, method: str, path: str, body: Any = None, *, csrf: str | None | bool = True,
+             headers: dict[str, str] | None = None, origin: str | None | bool = True) -> Reply:
+        sent = {"User-Agent": self.user_agent}
+        if body is not None:
+            sent["Content-Type"] = "application/json"
+        if self.cookies:
+            sent["Cookie"] = "; ".join(f"{name}={value}" for name, value in self.cookies.items())
+        if origin is True and self.origin:
+            sent["Origin"] = self.origin
+        elif isinstance(origin, str):
+            sent["Origin"] = origin
+        if csrf is True and self.csrf:
+            sent[oa.CSRF_HEADER] = self.csrf
+        elif isinstance(csrf, str):
+            sent[oa.CSRF_HEADER] = csrf
+        sent.update(headers or {})
+        connection = http.client.HTTPConnection(self.host, int(self.port), timeout=30)
+        try:
+            connection.request(method, "/api/v1" + path, body=json.dumps(body) if body is not None else None,
+                               headers=sent)
+            response = connection.getresponse()
+            reply = Reply(response.status, response.getheaders(), response.read())
+        finally:
+            connection.close()
+        for name, value in reply.set_cookies().items():
+            cookie_value = value.split(";", 1)[0].split("=", 1)[1].strip('"')
+            if re.search(r"(?i)max-age=0\b", value):
+                self.cookies.pop(name, None)
+            else:
+                self.cookies[name] = cookie_value
+        if isinstance(reply.body, dict) and "csrf_token" in reply.body:
+            self.csrf = reply.body["csrf_token"]
+        return reply
+
+    def login(self, username: str, password: str) -> Reply:
+        challenge = self.call("GET", "/auth/login-challenge")
+        return self.call("POST", "/auth/login", {"username": username, "password": password},
+                         csrf=challenge.body["login_token"])
+
+    @property
+    def session_cookie(self) -> str | None:
+        return self.cookies.get(oa.SESSION_COOKIE)
+
+
+@unittest.skipUnless(ENABLED, "requires an explicitly isolated disposable PostgreSQL server")
+class OperatorAccessPostgresTests(unittest.TestCase):
+    admin_engine: Engine
+    database_engine: Engine
+
+    def setUp(self) -> None:
+        parsed = make_url(os.environ["DATABASE_URL"])
+        self.database_name = f"openassetwatch_operator_test_{uuid4().hex[:16]}"
+        self.assertRegex(self.database_name, DATABASE_NAME)
+        self.admin_engine = create_engine(parsed.set(database="postgres"), isolation_level="AUTOCOMMIT",
+                                          poolclass=NullPool)
+        with self.admin_engine.connect() as connection:
+            connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
+        self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
+        migrate_database_schema(self.database_engine)
+        self.offset = timedelta(0)
+        self.patchers = [
+            patch("app.database.get_engine", return_value=self.database_engine),
+            patch("app.database.ensure_database_schema"),
+            patch("app.operator_access_api._store", side_effect=lambda: SqlOperatorAccessStore(clock=self._clock)),
+            patch.dict(os.environ, {oa.TRUSTED_ORIGINS_ENV: ORIGIN}),
+        ]
+        for patcher in self.patchers:
+            patcher.start()
+        with self.database_engine.begin() as connection:
+            connection.execute(text("INSERT INTO sites (site_id, name) VALUES ('site-a', 'Site A'), "
+                                    "('site-b', 'Site B')"))
+        self.store = SqlOperatorAccessStore(clock=self._clock)
+        self.admin_id = self.store.bootstrap_administrator(
+            username="admin", display_name="Administrator", password_hash=oa.hash_password(ADMIN_PASSWORD))
+        from app.main import app
+
+        self.server = LiveServer(app).__enter__()
+
+    def _clock(self, connection: Any) -> datetime:
+        return database_clock(connection) + self.offset
+
+    def tearDown(self) -> None:
+        self.server.__exit__(None, None, None)
+        for patcher in reversed(self.patchers):
+            patcher.stop()
+        self.database_engine.dispose()
+        self.assertRegex(self.database_name, DATABASE_NAME)
+        with self.admin_engine.connect() as connection:
+            connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{self.database_name}" WITH (FORCE)')
+        self.admin_engine.dispose()
+
+    # ----- helpers -----------------------------------------------------------
+
+    def browser(self, **kwargs: Any) -> Browser:
+        return Browser(self.server, **kwargs)
+
+    def admin(self) -> Browser:
+        browser = self.browser()
+        self.assertEqual(browser.login("admin", ADMIN_PASSWORD).status, 200)
+        return browser
+
+    def create(self, admin: Browser, username: str, *, administrator: bool = False) -> dict[str, Any]:
+        reply = admin.call("POST", "/admin/operators", {"username": username, "display_name": username.title(),
+                                                        "temporary_password": TEMPORARY,
+                                                        "administrator": administrator})
+        self.assertEqual(reply.status, 201, reply.body)
+        return reply.body
+
+    def ready_operator(self, admin: Browser, username: str, *, site: str | None = None, role: str = "viewer",
+                       administrator: bool = False) -> tuple[dict[str, Any], Browser]:
+        """An operator who has replaced the temporary password, with an optional site grant."""
+
+        summary = self.create(admin, username, administrator=administrator)
+        if site:
+            summary = admin.call("POST", f"/admin/operators/{summary['operator_id']}/site-grants",
+                                 {"expected_revision": summary["revision"], "site_id": site, "role": role}).body
+        browser = self.browser()
+        self.assertEqual(browser.login(username, TEMPORARY).status, 200)
+        changed = browser.call("POST", "/auth/password", {"current_password": TEMPORARY, "new_password": CHOSEN})
+        self.assertEqual(changed.status, 200, changed.body)
+        return admin.call("GET", f"/admin/operators/{summary['operator_id']}").body, browser
+
+    def rows(self, sql: str, **params: Any) -> list[dict[str, Any]]:
+        with self.database_engine.connect() as connection:
+            return [dict(row) for row in connection.execute(text(sql), params).mappings().all()]
+
+    def events(self, event_type: str) -> list[dict[str, Any]]:
+        return self.rows("SELECT * FROM operator_auth_events WHERE event_type = :t ORDER BY event_id", t=event_type)
+
+    def assertRefused(self, reply: Reply, status: int, code: str | None) -> None:
+        self.assertEqual((reply.status, reply.code), (status, code), reply.body)
+        self.assertEqual(reply.header("Cache-Control"), "no-store")
+
+    # ----- login challenge and cookies -----------------------------------------
+
+    def test_the_login_challenge_sets_a_host_only_strict_http_only_secure_cookie(self) -> None:
+        browser = self.browser()
+        reply = browser.call("GET", "/auth/login-challenge")
+        self.assertEqual(reply.status, 200)
+        self.assertRegex(reply.body["login_token"], r"^[0-9a-f]{64}$")
+        self.assertIn("expires_at", reply.body)
+        cookie = reply.set_cookies()[oa.LOGIN_COOKIE]
+        for attribute in ("HttpOnly", "Secure", "SameSite=strict", "Path=/", "Max-Age=600"):
+            self.assertIn(attribute.lower(), cookie.lower())
+        self.assertNotIn("domain=", cookie.lower())
+        self.assertNotIn(reply.body["login_token"], cookie)
+        self.assertEqual(reply.header("Cache-Control"), "no-store")
+
+    def test_login_sets_the_session_cookie_and_returns_the_session_view(self) -> None:
+        browser = self.browser()
+        reply = browser.login("admin", ADMIN_PASSWORD)
+        self.assertEqual(reply.status, 200, reply.body)
+        cookie = reply.set_cookies()[oa.SESSION_COOKIE]
+        for attribute in ("HttpOnly", "Secure", "SameSite=strict", "Path=/", "Max-Age=28800"):
+            self.assertIn(attribute.lower(), cookie.lower())
+        self.assertNotIn("domain=", cookie.lower())
+        self.assertRegex(reply.set_cookies()[oa.LOGIN_COOKIE], r"(?i)max-age=0")
+        view = reply.body
+        self.assertEqual(set(view), {"account", "administrator", "global_permissions", "sites", "csrf_token",
+                                     "authenticated_at", "idle_expires_at", "expires_at"})
+        self.assertEqual(view["account"], {"operator_id": self.admin_id, "username": "admin",
+                                           "display_name": "Administrator", "must_change_password": False})
+        self.assertTrue(view["administrator"])
+        self.assertIn("operators.manage", view["global_permissions"])
+        self.assertEqual([(site["site_id"], site["name"]) for site in view["sites"]],
+                         [("site-a", "Site A"), ("site-b", "Site B")])
+        authenticated = datetime.fromisoformat(view["authenticated_at"])
+        self.assertEqual(datetime.fromisoformat(view["idle_expires_at"]) - authenticated, oa.IDLE_TIMEOUT)
+        self.assertEqual(datetime.fromisoformat(view["expires_at"]) - authenticated, oa.ABSOLUTE_TIMEOUT)
+        # Only a digest of the cookie is stored, and the CSRF token not at all.
+        stored = self.rows("SELECT * FROM operator_sessions")
+        self.assertEqual(len(stored), 1)
+        self.assertEqual(stored[0]["token_digest"], oa.token_digest(browser.session_cookie))
+        self.assertNotIn(browser.session_cookie, json.dumps(stored, default=str))
+        self.assertNotIn(view["csrf_token"], json.dumps(stored, default=str))
+        self.assertEqual(stored[0]["user_agent"], "test-browser")
+        self.assertNotIn("scrypt", reply.raw.decode())
+        self.assertNotIn("password_hash", reply.raw.decode())
+        self.assertEqual(len(self.events("login-succeeded")), 1)
+
+    def test_unknown_users_wrong_passwords_and_disabled_accounts_get_one_identical_refusal(self) -> None:
+        admin = self.admin()
+        operator = self.create(admin, "dora")
+        admin.call("POST", f"/admin/operators/{operator['operator_id']}/disable",
+                   {"expected_revision": operator["revision"], "reason": "left"})
+        replies = [self.browser().login(*pair) for pair in
+                   [("nobody", ADMIN_PASSWORD), ("admin", "wrong passphrase!"), ("dora", TEMPORARY), ("x", "y" * 12)]]
+        for reply in replies:
+            self.assertRefused(reply, 401, "invalid_credentials")
+            self.assertNotIn(oa.SESSION_COOKIE, reply.set_cookies())
+        self.assertEqual({reply.raw for reply in replies}, {replies[0].raw})
+        failures = self.events("login-failed")
+        self.assertEqual(len(failures), 4)
+        self.assertEqual([row["operator_id"] for row in failures], [None, self.admin_id, operator["operator_id"], None])
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{64}", row["attempt_key"]) for row in failures))
+        self.assertNotIn("nobody", json.dumps(failures, default=str))
+
+    def test_login_needs_the_challenge_cookie_its_token_and_a_trusted_origin(self) -> None:
+        body = {"username": "admin", "password": ADMIN_PASSWORD}
+        fresh = self.browser()
+        self.assertRefused(fresh.call("POST", "/auth/login", body, csrf="0" * 64), 403, "csrf_failed")
+        browser = self.browser()
+        token = browser.call("GET", "/auth/login-challenge").body["login_token"]
+        self.assertRefused(browser.call("POST", "/auth/login", body, csrf=False), 403, "csrf_failed")
+        self.assertRefused(browser.call("POST", "/auth/login", body, csrf="0" * 64), 403, "csrf_failed")
+        # A token issued to another browser does not match this one's cookie.
+        other = self.browser().call("GET", "/auth/login-challenge").body["login_token"]
+        self.assertRefused(browser.call("POST", "/auth/login", body, csrf=other), 403, "csrf_failed")
+        self.assertRefused(browser.call("POST", "/auth/login", body, csrf=token, origin=False), 403, "csrf_failed")
+        self.assertRefused(browser.call("POST", "/auth/login", body, csrf=token, origin="https://evil.test"),
+                           403, "csrf_failed")
+        self.assertEqual(self.rows("SELECT * FROM operator_sessions"), [])
+        self.assertEqual(browser.call("POST", "/auth/login", body, csrf=token).status, 200)
+
+    def test_with_no_trusted_origin_configured_every_post_is_refused(self) -> None:
+        browser = self.browser()
+        token = browser.call("GET", "/auth/login-challenge").body["login_token"]
+        with patch.dict(os.environ, {oa.TRUSTED_ORIGINS_ENV: ""}):
+            reply = browser.call("POST", "/auth/login", {"username": "admin", "password": ADMIN_PASSWORD}, csrf=token)
+        self.assertRefused(reply, 403, "csrf_failed")
+
+    def test_repeated_refusals_for_one_username_are_rate_limited_with_retry_after(self) -> None:
+        for _ in range(5):
+            self.assertRefused(self.browser().login("Admin", "wrong passphrase!"), 401, "invalid_credentials")
+        limited = self.browser().login("admin", ADMIN_PASSWORD)
+        self.assertRefused(limited, 429, "rate_limited")
+        self.assertTrue(1 <= int(limited.header("Retry-After")) <= 15 * 60 + 1)
+        # Another account is not affected, and the limit lifts when the window passes.
+        self.offset = timedelta(minutes=16)
+        self.assertEqual(self.browser().login("admin", ADMIN_PASSWORD).status, 200)
+
+    def test_repeated_refusals_from_one_client_address_are_rate_limited(self) -> None:
+        for index in range(20):
+            self.assertRefused(self.browser().login(f"user{index:02d}", "wrong passphrase!"), 401,
+                               "invalid_credentials")
+        self.assertRefused(self.browser().login("admin", ADMIN_PASSWORD), 429, "rate_limited")
+
+    def test_a_saturated_password_hashing_gate_answers_authentication_busy(self) -> None:
+        browser = self.browser()
+        token = browser.call("GET", "/auth/login-challenge").body["login_token"]
+        with patch.object(oa.HASH_GATE, "try_enter", return_value=False):
+            reply = browser.call("POST", "/auth/login", {"username": "admin", "password": ADMIN_PASSWORD}, csrf=token)
+        self.assertRefused(reply, 429, "authentication_busy")
+        self.assertEqual(reply.header("Retry-After"), "1")
+
+    def test_a_request_with_both_a_session_and_the_administrative_token_is_ambiguous(self) -> None:
+        admin = self.admin()
+        reply = admin.call("GET", "/auth/session", headers={"X-OpenAssetWatch-Admin-Token": "anything"})
+        self.assertRefused(reply, 400, "ambiguous_principal")
+        self.assertRefused(admin.call("GET", "/admin/operators", headers={"X-OpenAssetWatch-Admin-Token": "x"}),
+                           400, "ambiguous_principal")
+        # The token alone is not a session.
+        bare = self.browser()
+        self.assertRefused(bare.call("GET", "/admin/operators", headers={"X-OpenAssetWatch-Admin-Token": "x"}),
+                           401, "authentication_required")
+
+    # ----- sessions ------------------------------------------------------------
+
+    def test_without_a_cookie_authentication_is_required_and_a_dead_cookie_has_expired(self) -> None:
+        browser = self.browser()
+        self.assertRefused(browser.call("GET", "/auth/session"), 401, "authentication_required")
+        browser.cookies[oa.SESSION_COOKIE] = "not-a-session"
+        self.assertRefused(browser.call("GET", "/auth/session"), 401, "session_expired")
+
+    def test_an_idle_session_expires_and_reading_the_session_does_not_keep_it_alive(self) -> None:
+        browser = self.admin()
+        self.offset = timedelta(minutes=29)
+        self.assertEqual(browser.call("GET", "/auth/session").status, 200)
+        self.offset = timedelta(minutes=30, seconds=1)
+        self.assertRefused(browser.call("GET", "/auth/session"), 401, "session_expired")
+
+    def test_activity_extends_the_idle_expiry_but_never_past_the_absolute_expiry(self) -> None:
+        browser = self.admin()
+        for minutes in range(25, 8 * 60, 25):
+            self.offset = timedelta(minutes=minutes)
+            self.assertEqual(browser.call("GET", "/auth/sessions").status, 200, minutes)
+        view = browser.call("GET", "/auth/session").body
+        self.assertEqual(view["idle_expires_at"], view["expires_at"])
+        self.offset = timedelta(hours=8, seconds=1)
+        self.assertRefused(browser.call("GET", "/auth/sessions"), 401, "session_expired")
+
+    def test_logout_needs_the_csrf_token_and_ends_the_session(self) -> None:
+        browser = self.admin()
+        cookie = browser.session_cookie
+        self.assertRefused(browser.call("POST", "/auth/logout", csrf=False), 403, "csrf_failed")
+        self.assertRefused(browser.call("POST", "/auth/logout", csrf="0" * 64), 403, "csrf_failed")
+        self.assertRefused(browser.call("POST", "/auth/logout", origin="https://evil.test"), 403, "csrf_failed")
+        reply = browser.call("POST", "/auth/logout")
+        self.assertEqual(reply.status, 204)
+        self.assertRegex(reply.set_cookies()[oa.SESSION_COOKIE], r"(?i)max-age=0")
+        browser.cookies[oa.SESSION_COOKIE] = cookie
+        self.assertRefused(browser.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertEqual(self.rows("SELECT revocation_reason FROM operator_sessions"), [{"revocation_reason": "logout"}])
+        self.assertEqual(len(self.events("logout")), 1)
+
+    def test_reauthentication_rotates_the_cookie_and_csrf_token_and_restarts_the_clock(self) -> None:
+        browser = self.admin()
+        old_cookie, old_csrf = browser.session_cookie, browser.csrf
+        self.offset = timedelta(minutes=10)
+        self.assertRefused(browser.call("POST", "/auth/reauthenticate", {"password": "wrong passphrase!"}),
+                           401, "invalid_credentials")
+        reply = browser.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD})
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertNotEqual(browser.session_cookie, old_cookie)
+        self.assertNotEqual(browser.csrf, old_csrf)
+        self.assertGreater(datetime.fromisoformat(reply.body["authenticated_at"]) - timedelta(minutes=10),
+                           datetime.fromisoformat(reply.body["expires_at"]) - oa.ABSOLUTE_TIMEOUT)
+        # The old cookie and the old CSRF token no longer work.
+        stale = self.browser()
+        stale.cookies[oa.SESSION_COOKIE] = old_cookie
+        self.assertRefused(stale.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertRefused(browser.call("POST", "/auth/logout", csrf=old_csrf), 403, "csrf_failed")
+        self.assertEqual(len(self.rows("SELECT * FROM operator_sessions")), 1)
+        self.assertEqual(len(self.events("reauthentication-failed")), 1)
+
+    def test_repeated_reauthentication_refusals_are_rate_limited(self) -> None:
+        browser = self.admin()
+        for _ in range(5):
+            self.assertRefused(browser.call("POST", "/auth/reauthenticate", {"password": "wrong passphrase!"}),
+                               401, "invalid_credentials")
+        limited = browser.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD})
+        self.assertRefused(limited, 429, "rate_limited")
+        self.assertIsNotNone(limited.header("Retry-After"))
+
+    def test_a_password_change_checks_policy_and_the_current_password_and_ends_other_sessions(self) -> None:
+        browser = self.admin()
+        other = self.admin()
+        self.assertRefused(browser.call("POST", "/auth/password", {"current_password": ADMIN_PASSWORD,
+                                                                    "new_password": "short"}), 400, "password_policy")
+        self.assertRefused(browser.call("POST", "/auth/password", {"current_password": ADMIN_PASSWORD,
+                                                                    "new_password": ADMIN_PASSWORD}),
+                           400, "password_policy")
+        self.assertRefused(browser.call("POST", "/auth/password", {"current_password": "wrong passphrase!",
+                                                                    "new_password": CHOSEN}), 401, "invalid_credentials")
+        old_cookie = browser.session_cookie
+        reply = browser.call("POST", "/auth/password", {"current_password": ADMIN_PASSWORD, "new_password": CHOSEN})
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertNotEqual(browser.session_cookie, old_cookie)
+        self.assertEqual(browser.call("GET", "/auth/session").status, 200)
+        self.assertRefused(other.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertRefused(self.browser().login("admin", ADMIN_PASSWORD), 401, "invalid_credentials")
+        self.assertEqual(self.browser().login("admin", CHOSEN).status, 200)
+        stored = self.rows("SELECT password_hash, revision FROM operator_accounts WHERE operator_id = :id",
+                           id=self.admin_id)[0]
+        self.assertTrue(oa.verify_password(CHOSEN, stored["password_hash"]))
+        self.assertEqual(stored["revision"], 2)
+
+    def test_a_temporary_password_allows_only_the_session_password_and_logout_routes(self) -> None:
+        admin = self.admin()
+        operator = self.create(admin, "tess", administrator=True)
+        self.assertTrue(operator["must_change_password"])
+        browser = self.browser()
+        view = browser.login("tess", TEMPORARY).body
+        self.assertTrue(view["account"]["must_change_password"])
+        self.assertEqual(browser.call("GET", "/auth/session").status, 200)
+        for method, path, body in [("GET", "/auth/sessions", None), ("GET", "/admin/operators", None),
+                                   ("POST", "/auth/reauthenticate", {"password": TEMPORARY})]:
+            self.assertRefused(browser.call(method, path, body), 403, "password_change_required")
+        self.assertEqual(browser.call("POST", "/auth/password", {"current_password": TEMPORARY,
+                                                                  "new_password": CHOSEN}).status, 200)
+        self.assertFalse(browser.call("GET", "/auth/session").body["account"]["must_change_password"])
+        self.assertEqual(browser.call("GET", "/admin/operators").status, 200)
+
+    def test_operators_list_and_revoke_only_their_own_sessions(self) -> None:
+        admin = self.admin()
+        _, viewer = self.ready_operator(admin, "vera", site="site-a")
+        second = self.browser(user_agent="second-device")
+        second.login("vera", CHOSEN)
+        listed = viewer.call("GET", "/auth/sessions").body["items"]
+        self.assertEqual(len(listed), 2)
+        self.assertEqual(sorted(item["current"] for item in listed), [False, True])
+        self.assertEqual(set(listed[0]), {"session_id", "current", "created_at", "last_seen_at", "expires_at",
+                                          "client_address", "user_agent"})
+        self.assertNotIn(viewer.session_cookie, json.dumps(listed))
+        other_id = next(item["session_id"] for item in listed if not item["current"])
+        admin_session = admin.call("GET", "/auth/sessions").body["items"][0]["session_id"]
+        self.assertRefused(viewer.call("POST", f"/auth/sessions/{admin_session}/revoke"), 404, None)
+        self.assertRefused(viewer.call("POST", "/auth/sessions/not-a-session/revoke"), 404, None)
+        self.assertRefused(viewer.call("POST", f"/auth/sessions/{other_id}/revoke", csrf=False), 403, "csrf_failed")
+        self.assertEqual(viewer.call("POST", f"/auth/sessions/{other_id}/revoke").status, 204)
+        self.assertRefused(second.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertEqual(admin.call("GET", "/auth/session").status, 200)
+
+    def test_a_session_view_lists_only_granted_sites_with_role_permissions(self) -> None:
+        admin = self.admin()
+        _, viewer = self.ready_operator(admin, "vera", site="site-b", role="responder")
+        view = viewer.call("GET", "/auth/session").body
+        self.assertFalse(view["administrator"])
+        self.assertEqual(view["global_permissions"], [])
+        self.assertEqual(view["sites"], [{"site_id": "site-b", "name": "Site B", "role": "responder",
+                                          "permissions": oa.site_permissions("responder")}])
+
+    def test_logins_beyond_twenty_sessions_end_the_oldest(self) -> None:
+        browsers = [self.admin() for _ in range(21)]
+        self.assertRefused(browsers[0].call("GET", "/auth/session"), 401, "session_expired")
+        self.assertEqual(browsers[1].call("GET", "/auth/session").status, 200)
+        self.assertEqual(len(self.rows("SELECT * FROM operator_sessions WHERE revoked_at IS NULL")), 20)
+
+    # ----- access administration -------------------------------------------------
+
+    def test_administration_needs_operators_manage(self) -> None:
+        admin = self.admin()
+        summary, viewer = self.ready_operator(admin, "vera", site="site-a", role="reviewer")
+        self.assertRefused(viewer.call("GET", "/admin/operators"), 403, "permission_denied")
+        self.assertRefused(viewer.call("GET", f"/admin/operators/{summary['operator_id']}"), 403, "permission_denied")
+        self.assertRefused(viewer.call("GET", "/admin/operator-audit"), 403, "permission_denied")
+        self.assertRefused(viewer.call("POST", "/admin/operators", {"username": "eve", "display_name": "Eve",
+                                                                    "temporary_password": TEMPORARY,
+                                                                    "administrator": True}), 403, "permission_denied")
+        self.assertEqual(self.rows("SELECT count(*) AS n FROM operator_accounts WHERE username = 'eve'"), [{"n": 0}])
+        refused = self.events("operator-change-refused")
+        self.assertEqual([(row["operator_id"], row["outcome"]) for row in refused],
+                         [(summary["operator_id"], "refused")])
+
+    def test_administrative_changes_need_authentication_within_five_minutes(self) -> None:
+        admin = self.admin()
+        self.offset = timedelta(minutes=5, seconds=1)
+        body = {"username": "olga", "display_name": "Olga", "temporary_password": TEMPORARY, "administrator": False}
+        self.assertRefused(admin.call("POST", "/admin/operators", body), 403, "recent_authentication_required")
+        self.assertEqual(admin.call("GET", "/admin/operators").status, 200)
+        self.assertEqual(admin.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD}).status, 200)
+        self.assertEqual(admin.call("POST", "/admin/operators", body).status, 201)
+
+    def test_administrative_posts_need_origin_and_csrf(self) -> None:
+        admin = self.admin()
+        body = {"username": "olga", "display_name": "Olga", "temporary_password": TEMPORARY, "administrator": False}
+        self.assertRefused(admin.call("POST", "/admin/operators", body, csrf=False), 403, "csrf_failed")
+        self.assertRefused(admin.call("POST", "/admin/operators", body, origin=False), 403, "csrf_failed")
+
+    def test_creating_operators_validates_and_refuses_duplicates(self) -> None:
+        admin = self.admin()
+        created = self.create(admin, "Olga.Ops")
+        self.assertEqual(created["username"], "olga.ops")
+        self.assertRegex(created["operator_id"], r"^opr_[0-9a-f]{32}$")
+        self.assertEqual((created["status"], created["administrator"], created["must_change_password"],
+                          created["sites"], created["revision"], created["last_login_at"]),
+                         ("active", False, True, [], 1, None))
+        self.assertNotIn("password", json.dumps(created).replace("must_change_password", ""))
+        duplicate = admin.call("POST", "/admin/operators", {"username": "OLGA.OPS", "display_name": "Other",
+                                                            "temporary_password": TEMPORARY, "administrator": False})
+        self.assertRefused(duplicate, 409, "username_unavailable")
+        short = admin.call("POST", "/admin/operators", {"username": "pat", "display_name": "Pat",
+                                                        "temporary_password": "short", "administrator": False})
+        self.assertRefused(short, 400, "password_policy")
+        bad_name = admin.call("POST", "/admin/operators", {"username": "x", "display_name": "X",
+                                                           "temporary_password": TEMPORARY, "administrator": False})
+        self.assertEqual(bad_name.status, 400)
+        extra = admin.call("POST", "/admin/operators", {"username": "pat", "display_name": "Pat", "role": "admin",
+                                                        "temporary_password": TEMPORARY, "administrator": False})
+        self.assertEqual(extra.status, 422)
+
+    def test_listing_operators_pages_and_filters(self) -> None:
+        admin = self.admin()
+        for name in ("bob", "cara", "dan"):
+            self.create(admin, name)
+        dan = admin.call("GET", "/admin/operators?limit=1&offset=3").body
+        self.assertEqual((dan["total"], dan["limit"], dan["offset"], [item["username"] for item in dan["items"]]),
+                         (4, 1, 3, ["dan"]))
+        target = admin.call("GET", "/admin/operators?limit=1&offset=1").body["items"][0]
+        admin.call("POST", f"/admin/operators/{target['operator_id']}/disable",
+                   {"expected_revision": target["revision"], "reason": "test"})
+        disabled = admin.call("GET", "/admin/operators?status=disabled").body
+        self.assertEqual([item["username"] for item in disabled["items"]], ["bob"])
+        self.assertEqual(admin.call("GET", "/admin/operators?limit=0").status, 422)
+        self.assertRefused(admin.call("GET", "/admin/operators/opr_" + "0" * 32), 404, None)
+        self.assertRefused(admin.call("GET", "/admin/operators/not-an-operator"), 404, None)
+
+    def test_disabling_ends_sessions_at_once_and_enabling_restores_login(self) -> None:
+        admin = self.admin()
+        summary, viewer = self.ready_operator(admin, "vera", site="site-a")
+        disabled = admin.call("POST", f"/admin/operators/{summary['operator_id']}/disable",
+                              {"expected_revision": summary["revision"], "reason": "on leave"})
+        self.assertEqual((disabled.status, disabled.body["status"]), (200, "disabled"))
+        self.assertEqual(disabled.body["revision"], summary["revision"] + 1)
+        self.assertRefused(viewer.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertRefused(self.browser().login("vera", CHOSEN), 401, "invalid_credentials")
+        stale = admin.call("POST", f"/admin/operators/{summary['operator_id']}/enable",
+                           {"expected_revision": summary["revision"], "reason": "back"})
+        self.assertRefused(stale, 409, "revision_conflict")
+        enabled = admin.call("POST", f"/admin/operators/{summary['operator_id']}/enable",
+                             {"expected_revision": disabled.body["revision"], "reason": "back"})
+        self.assertEqual(enabled.body["status"], "active")
+        # Enabling does not bring back the sessions that disabling ended.
+        self.assertRefused(viewer.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertEqual(self.rows("SELECT revocation_reason FROM operator_sessions WHERE operator_id = :id",
+                                   id=summary["operator_id"]), [{"revocation_reason": "operator-disabled"}])
+        self.assertEqual(self.browser().login("vera", CHOSEN).status, 200)
+        self.assertEqual([row["reason"] for row in self.events("operator-disabled")], ["on leave"])
+        self.assertEqual(len(self.events("operator-enabled")), 1)
+
+    def test_the_last_active_administrator_cannot_be_disabled_or_demoted(self) -> None:
+        admin = self.admin()
+        me = admin.call("GET", f"/admin/operators/{self.admin_id}").body
+        self.assertRefused(admin.call("POST", f"/admin/operators/{self.admin_id}/disable",
+                                      {"expected_revision": me["revision"], "reason": "x"}), 409, "last_administrator")
+        self.assertRefused(admin.call("POST", f"/admin/operators/{self.admin_id}/administrator",
+                                      {"expected_revision": me["revision"], "administrator": False}),
+                           409, "last_administrator")
+        second, _ = self.ready_operator(admin, "ada", administrator=True)
+        demoted = admin.call("POST", f"/admin/operators/{self.admin_id}/administrator",
+                             {"expected_revision": me["revision"], "administrator": False})
+        self.assertEqual((demoted.status, demoted.body["administrator"]), (200, False))
+        # Losing the administrator flag takes effect on the next request.
+        self.assertRefused(admin.call("GET", "/admin/operators"), 403, "permission_denied")
+        self.assertEqual(admin.call("GET", "/auth/session").body["global_permissions"], [])
+
+    def test_concurrent_disables_of_the_last_two_administrators_leave_one(self) -> None:
+        admin = self.admin()
+        second, ada = self.ready_operator(admin, "ada", administrator=True)
+        ada.call("POST", "/auth/reauthenticate", {"password": CHOSEN})
+        me = admin.call("GET", f"/admin/operators/{self.admin_id}").body
+        results: dict[str, Reply] = {}
+        barrier = threading.Barrier(2)
+
+        def disable(name: str, browser: Browser, target: dict[str, Any]) -> None:
+            barrier.wait()
+            results[name] = browser.call("POST", f"/admin/operators/{target['operator_id']}/disable",
+                                         {"expected_revision": target["revision"], "reason": "race"})
+
+        threads = [threading.Thread(target=disable, args=("admin", admin, second)),
+                   threading.Thread(target=disable, args=("ada", ada, me))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        statuses = sorted(reply.status for reply in results.values())
+        self.assertEqual(statuses[0], 200, {name: reply.body for name, reply in results.items()})
+        self.assertIn(statuses[1], {403, 409})
+        active = self.rows("SELECT count(*) AS n FROM operator_accounts WHERE status = 'active' AND administrator")
+        self.assertEqual(active, [{"n": 1}])
+
+    def test_a_password_reset_ends_sessions_and_requires_a_new_password(self) -> None:
+        admin = self.admin()
+        summary, viewer = self.ready_operator(admin, "vera")
+        self.assertRefused(admin.call("POST", f"/admin/operators/{summary['operator_id']}/password-reset",
+                                      {"expected_revision": summary["revision"], "temporary_password": "short"}),
+                           400, "password_policy")
+        reset = admin.call("POST", f"/admin/operators/{summary['operator_id']}/password-reset",
+                           {"expected_revision": summary["revision"], "temporary_password": "another temporary 2"})
+        self.assertEqual((reset.status, reset.body["must_change_password"]), (200, True))
+        self.assertRefused(viewer.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertRefused(self.browser().login("vera", CHOSEN), 401, "invalid_credentials")
+        fresh = self.browser()
+        self.assertTrue(fresh.login("vera", "another temporary 2").body["account"]["must_change_password"])
+
+    def test_site_grants_are_added_changed_and_revoked_with_revisions(self) -> None:
+        admin = self.admin()
+        summary = self.create(admin, "vera")
+        path = f"/admin/operators/{summary['operator_id']}/site-grants"
+        granted = admin.call("POST", path, {"expected_revision": 1, "site_id": "site-a", "role": "viewer"}).body
+        self.assertEqual((granted["sites"], granted["revision"]), ([{"site_id": "site-a", "role": "viewer"}], 2))
+        changed = admin.call("POST", path, {"expected_revision": 2, "site_id": "site-a", "role": "reviewer"}).body
+        self.assertEqual(changed["sites"], [{"site_id": "site-a", "role": "reviewer"}])
+        self.assertRefused(admin.call("POST", path, {"expected_revision": 2, "site_id": "site-b", "role": "viewer"}),
+                           409, "revision_conflict")
+        self.assertRefused(admin.call("POST", path, {"expected_revision": 3, "site_id": "nowhere", "role": "viewer"}),
+                           404, None)
+        self.assertEqual(admin.call("POST", path, {"expected_revision": 3, "site_id": "site-a",
+                                                   "role": "administrator"}).status, 422)
+        revoked = admin.call("POST", f"{path}/site-a/revoke", {"expected_revision": 3}).body
+        self.assertEqual((revoked["sites"], revoked["revision"]), ([], 4))
+        self.assertRefused(admin.call("POST", f"{path}/site-a/revoke", {"expected_revision": 4}), 404, None)
+        self.assertEqual([row["site_id"] for row in self.events("site-grant-set")], ["site-a", "site-a"])
+        self.assertEqual(len(self.events("site-grant-revoked")), 1)
+
+    def test_an_administrator_can_end_all_of_an_operators_sessions(self) -> None:
+        admin = self.admin()
+        summary, viewer = self.ready_operator(admin, "vera")
+        self.assertEqual(admin.call("POST", f"/admin/operators/{summary['operator_id']}/sessions/revoke",
+                                    {"reason": "lost laptop"}).status, 204)
+        self.assertRefused(viewer.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertRefused(admin.call("POST", f"/admin/operators/opr_{'0' * 32}/sessions/revoke",
+                                      {"reason": "x"}), 404, None)
+        self.assertEqual([row["reason"] for row in self.events("sessions-revoked")], ["lost laptop"])
+
+    def test_the_audit_lists_events_newest_first_and_filters_by_operator(self) -> None:
+        admin = self.admin()
+        summary, _ = self.ready_operator(admin, "vera", site="site-a")
+        self.browser().login("vera", "wrong passphrase!")
+        page = admin.call("GET", "/admin/operator-audit?limit=200").body
+        ids = [item["event_id"] for item in page["items"]]
+        self.assertEqual(ids, sorted(ids, reverse=True))
+        self.assertEqual(page["total"], len(page["items"]))
+        self.assertEqual(set(page["items"][0]), {"event_id", "occurred_at", "event_type", "operator_id",
+                                                 "subject_operator_id", "site_id", "client_address", "outcome"})
+        types = [item["event_type"] for item in reversed(page["items"])]
+        self.assertEqual(types[:2], ["administrator-bootstrapped", "login-succeeded"])
+        for expected in ("operator-created", "site-grant-set", "password-changed", "login-failed"):
+            self.assertIn(expected, types)
+        filtered = admin.call("GET", f"/admin/operator-audit?operator_id={summary['operator_id']}").body
+        self.assertTrue(filtered["items"])
+        self.assertTrue(all(summary["operator_id"] in (item["operator_id"], item["subject_operator_id"])
+                            for item in filtered["items"]))
+        self.assertEqual(admin.call("GET", "/admin/operator-audit?operator_id=bad").status, 422)
+        self.assertNotIn(ADMIN_PASSWORD, json.dumps(page))
+
+    def test_audit_events_are_append_only(self) -> None:
+        self.admin()
+        for statement in ("UPDATE operator_auth_events SET outcome = 'refused'", "DELETE FROM operator_auth_events",
+                          "TRUNCATE operator_auth_events"):
+            with self.assertRaises(DBAPIError):
+                with self.database_engine.begin() as connection:
+                    connection.execute(text(statement))
+        self.assertEqual(len(self.rows("SELECT * FROM operator_auth_events")), 2)
+
+    # ----- bootstrap ---------------------------------------------------------------
+
+    def test_bootstrap_refuses_once_an_active_administrator_exists(self) -> None:
+        import io
+
+        code = bootstrap_main(["--username", "second", "--display-name", "Second"],
+                              stdin=io.StringIO("another long passphrase\n"), store=self.store)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rows("SELECT count(*) AS n FROM operator_accounts"), [{"n": 1}])
+        self.assertEqual(bootstrap_main(["--username", "x", "--display-name", "X"],
+                                        stdin=io.StringIO("another long passphrase\n"), store=self.store), 2)
+        self.assertEqual(bootstrap_main(["--username", "third", "--display-name", "Third"],
+                                        stdin=io.StringIO("short\n"), store=self.store), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
