@@ -14,7 +14,7 @@ import { useSource, type Result } from "./data";
 import { AppShell, viewLabel } from "./app-shell";
 import { DetailDrawer } from "./detail-drawer";
 
-const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in", "unknown-at-cutoff": "Unknown at cutoff" };
+const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in" };
 
 function formatDate(value: number | null) {
   return value === null ? "Unknown" : new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -73,7 +73,7 @@ export function Dashboard() {
   const reporting = scopedCollectors?.filter((row) => collectorState(row, now) === "reporting").length;
   const latestCheckIn = scopedCollectors?.reduce<number | null>((latest, collector) => {
     const seen = timestamp(collector.last_seen_at);
-    return seen !== null && (latest === null || seen > latest) ? seen : latest;
+    return seen !== null && seen <= now && (latest === null || seen > latest) ? seen : latest;
   }, null) ?? null;
   const siteName = (id: string) => siteList.find((site) => site.site_id === id)?.name || id;
   const scopeName = scope.site ? siteName(scope.site) : "All sites";
@@ -179,21 +179,22 @@ export function Dashboard() {
     if (scope.view === "collectors") {
       if (!scopedCollectors) return <p className="message">{unavailable(collectors)}</p>;
       const cutoff = fromPanel ? scope.asOf : now;
+      const laterLabel = fromPanel ? "Unknown at cutoff" : "After snapshot";
       const rows = scopedCollectors.map((collector) => {
         const seen = timestamp(collector.last_seen_at);
-        const state: keyof typeof stateLabel = fromPanel && seen !== null && seen > cutoff
-          ? "unknown-at-cutoff" : collectorState(collector, cutoff);
-        return { collector, state };
-      }).filter(({ state }) => !scope.collector || (state === "unknown-at-cutoff" ? "unknown" : state) === scope.collector);
+        const state = collectorState(collector, cutoff);
+        const label = seen !== null && seen > cutoff ? laterLabel : stateLabel[state];
+        return { collector, state, label, seen };
+      }).filter(({ state }) => !scope.collector || state === scope.collector);
       const emptyMessage = !scopedCollectors.length ? "No enrolled collectors in this scope."
         : fromPanel ? "No collectors match this status at the selected cutoff." : "No collectors match this status.";
       return <>
         <p className="muted">{fromPanel
           ? `Status at ${formatDate(cutoff)}. Reporting requires a check-in within the preceding 15 minutes.`
-          : "Reporting requires a check-in within 15 minutes."}</p>
-        {rows.length ? <Table columns={["Collector", "Site", "Check-in status", "Last seen"]} rows={rows.map(({ collector, state }) => [collector.agent_id,
+          : "Reporting requires a check-in within the 15 minutes ending at this snapshot."}</p>
+        {rows.length ? <Table columns={["Collector", "Site", "Check-in status", "Last seen"]} rows={rows.map(({ collector, label, seen }) => [collector.agent_id,
           <><strong>{collector.display_name || collector.hostname || collector.agent_id}</strong><small>{collector.agent_type}</small></>,
-          siteName(collector.site_id), stateLabel[state], formatDate(timestamp(collector.last_seen_at)),
+          siteName(collector.site_id), label, formatDate(seen),
         ])} /> : <p className="message">{emptyMessage}</p>}
       </>;
     }

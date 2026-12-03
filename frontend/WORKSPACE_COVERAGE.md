@@ -7,7 +7,7 @@ drawer. Section links retain the selected site, date range and cutoff.
 
 | Workspace | Connected behavior | Read API | Remaining integration | Validation |
 | --- | --- | --- | --- | --- |
-| Inventory | Asset, software, collector and sensor tables with search, sort, pagination, row details and CSV export | Control Tower assets, components, agents, hub sensors | Scoped service inventory and detail | Live collector scope and details, route and projection tests |
+| Inventory | Asset, software, collector and sensor tables with search, sort, pagination, row details and CSV export | Control Tower assets, components, agents, hub sensors | Scoped service inventory and detail | Live collector scope and details, route and projection tests. OAW-FE-CLOCK-001 covers after-snapshot check-ins in the Overview metric and collector drilldown. |
 | Findings | Findings and vulnerability matches with details, quick views and shareable filters | Findings, vulnerability matches | Protected mutations, approval queue and decisions | Authorization denial, browser fixtures for filters, paging and shareable views |
 | Scoping and prioritization | Site selection, scope expiry and evidence reference, deterministic decision reasons | External scope, finding decisions | Authorized scope changes, approval and service exposure reads | Route and local draft tests, live scoped results pending |
 | Remediation and validation | Work-item list, verification quick views, before/after and resolution evidence, source finding links | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues | Adapter and fixture-backed evidence tests, live authorized results pending |
