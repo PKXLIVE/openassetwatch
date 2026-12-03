@@ -7,6 +7,7 @@ contradiction, supersession, withdrawal, knowledge cutoffs, and integrity.
 from __future__ import annotations
 
 import itertools
+import tracemalloc
 import typing
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -24,6 +25,7 @@ from app.exposure_evidence import (
     validate_evidence_window,
 )
 from app.exposure_evidence_store import check_integrity
+from tests.memory_limit import guard_for
 
 T = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 US = timedelta(microseconds=1)
@@ -398,6 +400,65 @@ class HistoryChronologyTests(unittest.TestCase):
                 consistent, marked = self.check(records, events)
                 self.assertFalse(consistent)
                 self.assertEqual({item["integrity_state"] for item in marked}, {"inconsistent"})
+
+
+# The stored revision column is a PostgreSQL INTEGER.
+MAX_STORED_REVISION = 2**31 - 1
+# Memory the history check may allocate for a three-event service, whatever its counter says.
+CHECK_BUDGET = 1 * 2**20
+
+
+class RevisionCounterTests(unittest.TestCase):
+    """The stored revision is data under check: it is compared with the events present before it is used."""
+
+    def setUp(self) -> None:
+        self.a = ev("internet", "reachable", recorded=T + timedelta(minutes=10))
+        self.b = ev("internal", "not-reachable", recorded=T + timedelta(minutes=20))
+        self.records = [self.a, self.b]
+        self.events = [recorded(1, self.a), recorded(2, self.b),
+                       event(3, "withdrawn", self.a, T + timedelta(hours=1))]
+
+    def assert_refused(self, revision: int, events: list | None = None) -> None:
+        consistent, marked = check_integrity(subject(revision), self.records,
+                                             self.events if events is None else events)
+        self.assertFalse(consistent)
+        self.assertEqual({item["integrity_state"] for item in marked}, {"inconsistent"})
+
+    def test_a_counter_beyond_the_events_present_is_refused_without_building_its_sequence(self) -> None:
+        for revision in (len(self.events) + 1, len(self.events) + 1_000_000, MAX_STORED_REVISION, 2**63 - 1,
+                         10**30):
+            with self.subTest(revision=revision), guard_for(revision):
+                tracemalloc.start()
+                try:
+                    self.assert_refused(revision)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertLess(peak, CHECK_BUDGET)
+
+    def test_a_counter_below_the_events_present_is_refused(self) -> None:
+        for revision in (len(self.events) - 1, 1, 0, -1):
+            with self.subTest(revision=revision):
+                self.assert_refused(revision)
+
+    def test_gaps_and_duplicates_with_a_matching_count_are_refused(self) -> None:
+        withdrawn = self.events[2]
+        cases = {
+            "gap": [self.events[0], self.events[1], {**withdrawn, "revision": 4}],
+            "duplicate": [self.events[0], self.events[1], {**withdrawn, "revision": 2}],
+            "starts after one": [{**item, "revision": item["revision"] + 1} for item in self.events],
+            "starts at zero": [{**item, "revision": item["revision"] - 1} for item in self.events],
+        }
+        for name, events in cases.items():
+            with self.subTest(name):
+                self.assert_refused(len(events), events)
+
+    def test_valid_histories_stay_consistent(self) -> None:
+        self.assertEqual(check_integrity(None, [], []), (True, []))
+        self.assertTrue(check_integrity(subject(1), [self.a], [recorded(1, self.a)])[0])
+        self.assertTrue(check_integrity(subject(3), self.records, self.events)[0])
+        # Events are ordered by revision whatever order they arrive in.
+        self.assertTrue(check_integrity(subject(3), self.records, list(reversed(self.events)))[0])
 
 
 if __name__ == "__main__":

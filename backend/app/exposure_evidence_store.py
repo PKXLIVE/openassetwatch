@@ -96,8 +96,14 @@ def _history_agrees(subject: dict[str, Any] | None, records: list[dict[str, Any]
 
     if subject is None:
         return not records and not events
+    # The stored revision is data under check. Compare it with the events
+    # present before anything is built from it, so a corrupt counter costs no
+    # more memory than the events themselves; then the sorted events must be
+    # numbered 1, 2, 3, ... without gaps or repeats.
+    if int(subject["revision"]) != len(events):
+        return False
     ordered = sorted(events, key=lambda item: int(item["revision"]))
-    if [int(item["revision"]) for item in ordered] != list(range(1, int(subject["revision"]) + 1)):
+    if any(int(item["revision"]) != position for position, item in enumerate(ordered, start=1)):
         return False
     # One service: every row names the subject's site, asset, and service.
     if any(_service(row) != _service(subject) for row in [*records, *events]):

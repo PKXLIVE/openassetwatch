@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import tracemalloc
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -34,6 +35,7 @@ from app.exposure_evidence_contracts import (
 from app.exposure_evidence_store import ExposureEvidenceError, SqlExposureEvidenceStore, database_clock
 from app.external_scope_store import SqlExternalScopeStore
 from app.schema_migrations import discover_migrations, migrate_database_schema
+from tests.memory_limit import guard_for
 
 ENABLED = os.getenv("OPENASSETWATCH_EXPOSURE_POSTGRES_TEST") == "1"
 DATABASE_NAME = re.compile(r"^openassetwatch_exposure_test_[0-9a-f]{16}$")
@@ -900,6 +902,82 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
         with self.assertRaises(ExposureEvidenceError) as raised:
             self._record("internal", at=T + timedelta(hours=1))
         self.assertEqual(raised.exception.kind, "conflict")
+
+    def test_a_corrupt_revision_counter_fails_closed_with_bounded_memory(self) -> None:
+        """A stored revision that disagrees with the events present is refused before it is used to allocate."""
+
+        from app.main import app
+        from tests.http_server import LiveServer
+
+        self._migrate()
+        now = self._db_now()
+        observed = now - timedelta(hours=1)
+        for boundary in ("internet", "external", "internal"):
+            self._record(boundary, "not-reachable", observed=observed, at=now)
+        ids = sorted(row["evidence_id"] for row in self._rows("SELECT evidence_id FROM exposure_evidence"))
+        # Records affect only later cutoffs.
+        cutoff = self._db_now()
+        self.assertGreater(cutoff, now)
+        self.assertEqual(self._state(as_of=cutoff, live=True), "not-reachable")
+        token = "test-admin-token"
+        read = "/api/v1/admin/sites/site-a/service-exposure?asset_id=asset-1&protocol=tcp&port=443"
+        change = {"actor": "sam", "asset_id": "asset-1", "protocol": "tcp", "port": 443, "boundary": "internal",
+                  "assertion": "reachable", "evidence_reference": "CFG-2", "observed_at": observed.isoformat(),
+                  "valid_until": (now + timedelta(days=1)).isoformat(), "reason": "listener reviewed"}
+
+        def assert_fails_closed(result: dict[str, Any], revision: int) -> None:
+            ServiceExposureResponse.model_validate(result)
+            self.assertEqual((result["exposure_state"], result["reason_codes"], result["limitations"],
+                              result["current_revision"]),
+                             ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"],
+                              ["INTERNET_BOUNDARY_NOT_ESTABLISHED", "EXTERNAL_BOUNDARY_NOT_ESTABLISHED",
+                               "INTERNAL_BOUNDARY_NOT_ESTABLISHED"], revision))
+            self.assertEqual(result["boundaries"], [{"boundary": name, "status": "unknown", "evidence_ids": []}
+                                                    for name in ("internet", "external", "internal")])
+            # The records stay available for audit, each marked inconsistent.
+            self.assertEqual(sorted(item["evidence_id"] for item in result["evidence"]), ids)
+            self.assertEqual({item["integrity_state"] for item in result["evidence"]}, {"inconsistent"})
+
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token}), LiveServer(app) as server:
+            # Start the server's worker threads before any address-space limit is lowered.
+            self.assertEqual(server.request("GET", read, token=token)[1]["exposure_state"], "not-reachable")
+            for revision in (2**31 - 1, 1_000_003, 4, 2):
+                with self.subTest(revision=revision):
+                    self._exec("UPDATE exposure_evidence_subjects SET revision = :revision", revision=revision)
+                    with guard_for(revision):
+                        tracemalloc.start()
+                        try:
+                            result = self._exposure(as_of=cutoff, live=True)
+                            _, peak = tracemalloc.get_traced_memory()
+                        finally:
+                            tracemalloc.stop()
+                        status, served = server.request("GET", read, token=token)
+                        refused = server.request("POST", "/api/v1/admin/sites/site-a/exposure-evidence",
+                                                 token=token, body={**change, "expected_revision": revision})
+                        # The store itself, given the corrupt revision, refuses the change.
+                        with self.assertRaises(ExposureEvidenceError) as raised:
+                            self.live.record(
+                                "site-a", asset_id="asset-1", protocol="tcp", port=443, boundary="internal",
+                                assertion="reachable", evidence_kind="configuration-review",
+                                evidence_reference="CFG-2", observed_at=observed, valid_until=now + timedelta(days=1),
+                                reason="listener reviewed", actor="sam", supersedes_evidence_id=None,
+                                expected_revision=revision)
+                    self.assertLess(peak, 8 * 2**20)
+                    assert_fails_closed(result, revision)
+                    self.assertEqual(status, 200, served)
+                    assert_fails_closed(served, revision)
+                    disagrees = "service evidence disagrees with its history; changes are refused"
+                    self.assertEqual((raised.exception.kind, raised.exception.detail), ("conflict", disagrees))
+                    if revision > 2_000_000_000:
+                        # Beyond the request contract's revision bound: refused before the store.
+                        self.assertEqual(refused[0], 422)
+                    else:
+                        self.assertEqual(refused, (409, {"detail": disagrees}))
+                    self.assertEqual(self._revision("site-a", "asset-1", "tcp", 443), revision)
+                    self.assertEqual(len(self._rows("SELECT event_id FROM exposure_evidence_events")), 3)
+        # Restoring the counter restores the service.
+        self._exec("UPDATE exposure_evidence_subjects SET revision = 3")
+        self.assertEqual(self._state(as_of=cutoff, live=True), "not-reachable")
 
 
 if __name__ == "__main__":

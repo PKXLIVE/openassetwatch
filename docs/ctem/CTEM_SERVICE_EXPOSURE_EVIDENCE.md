@@ -111,8 +111,12 @@ when exactly one recording event wrote it, by its reviewer, at its recording
 time, with its reason, and the service's history is one the store could have
 written:
 
-- events are numbered without gaps, and every event names the service's site,
-  asset, and service and a known event type;
+- the service's stored revision equals the number of its events, and the
+  events are numbered 1 to that revision without gaps or repeats. The revision
+  is compared with the events present before it is used, so a corrupt revision
+  fails the check without memory proportional to its value;
+- every event names the service's site, asset, and service and a known event
+  type;
 - every event's digest matches the record as stored now;
 - event times never go backwards as the numbering advances;
 - each record has one recording event and at most one withdrawal, which
@@ -241,8 +245,10 @@ The tests cover two sites with the same service identifier, two services on
 one asset, internal versus Internet reachability, the exact expiry boundary,
 contradiction, a later review that leaves an earlier cutoff reproducible, a
 later record without its audit event, histories the store could not have
-written (such as a withdrawal dated before its record), fail-closed results
-through HTTP, site isolation, strict request validation, and, on two database
+written (such as a withdrawal dated before its record), a stored revision that
+disagrees with the events present (up to the largest the column holds, read
+and refused with bounded memory), fail-closed results through HTTP, site
+isolation, strict request validation, and, on two database
 connections, a recording or withdrawal in flight at a cutoff that commits after
 a read of it, and two changes with the same expected revision. The concurrency
 tests run with the database's default isolation level set to each of
