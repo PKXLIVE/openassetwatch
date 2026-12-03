@@ -45,7 +45,7 @@ MAX_VALIDITY = timedelta(days=180)
 MAX_RECORDS_PER_SERVICE = 500
 
 BOUNDARY_STATUSES: tuple[str, ...] = (
-    "reachable", "segmented", "not-reachable", "conflicting", "expired", "no-evidence",
+    "reachable", "segmented", "not-reachable", "conflicting", "expired", "no-evidence", "unknown",
 )
 EVIDENCE_STATES: tuple[str, ...] = ("active", "expired", "superseded", "withdrawn")
 REACHABLE_STATE = {
@@ -222,7 +222,15 @@ def derive_service_exposure(
         boundaries.append({"boundary": name, "status": status,
                            "evidence_ids": [item["evidence_id"] for item in used]})
 
-    state, reasons, limitations = _combine(boundaries, evidence, history_consistent)
+    trusted = history_consistent and all(item.get("integrity_state") == "consistent" for item in evidence)
+    if not trusted:
+        # Fail closed: no boundary is concluded from evidence that disagrees with
+        # its history. The records stay in ``evidence`` for audit, marked
+        # inconsistent, and support nothing.
+        boundaries = [{"boundary": name, "status": "unknown", "evidence_ids": []} for name in BOUNDARIES]
+        state, reasons, limitations = "unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"], list(LIMITATION_CODES)
+    else:
+        state, reasons, limitations = _combine(boundaries)
     return {
         "derivation_version": DERIVATION_VERSION,
         "as_of": as_of,
@@ -235,9 +243,7 @@ def derive_service_exposure(
     }
 
 
-def _combine(boundaries: list[dict[str, Any]], evidence: list[dict[str, Any]], history_consistent: bool):
-    if not history_consistent or any(item.get("integrity_state") != "consistent" for item in evidence):
-        return "unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"], []
+def _combine(boundaries: list[dict[str, Any]]):
     unresolved: list[str] = []
     for item in boundaries:  # most exposed first
         if item["status"] == "conflicting":

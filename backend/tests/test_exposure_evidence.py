@@ -262,11 +262,7 @@ class DerivationTests(unittest.TestCase):
     def test_a_record_without_its_audit_event_makes_every_record_of_the_service_inconsistent(self) -> None:
         earlier = ev("internet", "not-reachable")
         later = ev("internet", "reachable", recorded=T + timedelta(days=2))
-        subject = {"revision": 1}
-        events = [{"revision": 1, "event_type": "recorded", "evidence_id": earlier["evidence_id"],
-                   "record_digest": evidence_digest(earlier), "actor_label": earlier["reviewer_label"],
-                   "occurred_at": earlier["recorded_at"], "reason": earlier["reason"]}]
-        consistent, marked = check_integrity(subject, [earlier, later], events)
+        consistent, marked = check_integrity(subject(1), [earlier, later], [recorded(1, earlier)])
         self.assertFalse(consistent)
         self.assertEqual([item["integrity_state"] for item in marked], ["inconsistent", "inconsistent"])
 
@@ -276,12 +272,132 @@ class DerivationTests(unittest.TestCase):
         for known in (records, []):
             with self.subTest(known=len(known)):
                 result = derive_service_exposure(known, [], as_of=T + timedelta(days=1), history_consistent=False)
-                self.assertEqual((result["exposure_state"], result["reason_codes"], result["limitations"]),
-                                 ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"], []))
+                self.assertEqual((result["exposure_state"], result["reason_codes"]),
+                                 ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"]))
+
+    def test_a_failed_history_check_trusts_no_boundary_and_keeps_the_records_for_audit(self) -> None:
+        records = [ev("internet", "not-reachable"), ev("external", "segmented"), ev("internal", "reachable")]
+        for name, known, consistent in (
+            ("service check failed", records, False),
+            ("one record inconsistent", records[:2] + [{**records[2], "integrity_state": "inconsistent"}], True),
+            ("service check failed, nothing known", [], False),
+        ):
+            with self.subTest(name):
+                result = derive_service_exposure(known, [], as_of=T + timedelta(days=1),
+                                                 history_consistent=consistent)
+                self.assertEqual((result["exposure_state"], result["reason_codes"]),
+                                 ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"]))
+                self.assertEqual(result["boundaries"],
+                                 [{"boundary": item, "status": "unknown", "evidence_ids": []} for item in BOUNDARIES])
+                self.assertEqual(result["limitations"],
+                                 [f"{item.upper()}_BOUNDARY_NOT_ESTABLISHED" for item in BOUNDARIES])
+                self.assertEqual([item["evidence_id"] for item in result["evidence"]],
+                                 [item["evidence_id"] for item in known])
 
     def test_cutoff_must_be_timezone_aware(self) -> None:
         with self.assertRaises(ExposureValueError):
             derive([], as_of=T.replace(tzinfo=None))
+
+
+def subject(revision: int) -> dict:
+    return {"site_id": "site-a", "asset_id": "asset-1", "service_key": "tcp/443", "revision": revision}
+
+
+def event(revision: int, event_type: str, record: dict, at: datetime) -> dict:
+    return {"site_id": record["site_id"], "asset_id": record["asset_id"], "service_key": record["service_key"],
+            "revision": revision, "event_type": event_type, "evidence_id": record["evidence_id"],
+            "record_digest": evidence_digest(record), "actor_label": record["reviewer_label"],
+            "occurred_at": at, "reason": record["reason"]}
+
+
+def recorded(revision: int, record: dict) -> dict:
+    return event(revision, "recorded", record, record["recorded_at"])
+
+
+class HistoryChronologyTests(unittest.TestCase):
+    """The audit history must be one that the store could have written."""
+
+    def setUp(self) -> None:
+        # Internet: reachable (r1), contradicted by not-reachable (n2); internal and
+        # external not-reachable. r1 is later withdrawn, which leaves not-reachable.
+        self.r1 = ev("internet", "reachable", recorded=T + timedelta(minutes=10))
+        self.n2 = ev("internet", "not-reachable", recorded=T + timedelta(minutes=20))
+        self.i3 = ev("internal", "not-reachable", recorded=T + timedelta(minutes=30))
+        self.e4 = ev("external", "not-reachable", recorded=T + timedelta(minutes=40))
+        self.records = [self.r1, self.n2, self.i3, self.e4]
+        self.withdrawn_at = T + timedelta(hours=2)
+        self.events = [recorded(1, self.r1), recorded(2, self.n2), recorded(3, self.i3), recorded(4, self.e4),
+                       event(5, "withdrawn", self.r1, self.withdrawn_at)]
+
+    def check(self, records=None, events=None, revision=None) -> tuple[bool, list]:
+        events = self.events if events is None else events
+        return check_integrity(subject(revision or len(events)), self.records if records is None else records,
+                               events)
+
+    def test_a_history_the_store_could_write_is_consistent(self) -> None:
+        superseding = ev("internal", "not-reachable", recorded=T + timedelta(hours=3),
+                         supersedes=self.i3["evidence_id"])
+        consistent, _ = self.check(self.records + [superseding], self.events + [recorded(6, superseding)])
+        self.assertTrue(consistent)
+        # A withdrawal may carry the same time as the recording it withdraws.
+        same_time = self.events[:4] + [event(5, "withdrawn", self.e4, self.e4["recorded_at"])]
+        self.assertTrue(self.check(events=same_time)[0])
+
+    def test_a_withdrawal_dated_before_its_record_is_inconsistent_and_cannot_resolve_a_conflict(self) -> None:
+        cutoff = T + timedelta(hours=1)
+        before_r1 = T + timedelta(minutes=5)
+        events = self.events[:4] + [event(5, "withdrawn", self.r1, before_r1)]
+        consistent, marked = self.check(events=events)
+        self.assertFalse(consistent)
+        self.assertEqual({item["integrity_state"] for item in marked}, {"inconsistent"})
+        withdrawals = [item for item in events if item["event_type"] == "withdrawn"]
+        result = derive_service_exposure(marked, withdrawals, as_of=cutoff, history_consistent=consistent)
+        self.assertEqual((result["exposure_state"], result["reason_codes"]),
+                         ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"]))
+
+    def test_each_broken_relationship_makes_the_history_inconsistent(self) -> None:
+        r1, n2, i3, e4 = self.r1, self.n2, self.i3, self.e4
+        base = self.events[:4]
+        other_service = ev("internet", "reachable", service_key="tcp/80", recorded=T + timedelta(minutes=50))
+        cases = {
+            "withdrawal revision before its recording": (
+                None, [event(1, "withdrawn", r1, self.withdrawn_at), recorded(2, r1), recorded(3, n2),
+                       recorded(4, i3), recorded(5, e4)]),
+            "event times go backwards": (
+                None, [recorded(1, r1), recorded(2, n2), recorded(3, e4), recorded(4, i3),
+                       event(5, "withdrawn", r1, self.withdrawn_at)]),
+            "a record withdrawn twice": (
+                None, self.events + [event(6, "withdrawn", r1, self.withdrawn_at + US)]),
+            "a record recorded twice": (
+                None, self.events + [event(6, "recorded", e4, self.withdrawn_at + US)]),
+            "an unknown event type": (
+                None, base + [event(5, "erased", r1, self.withdrawn_at)]),
+            "an event for another service": (
+                self.records + [other_service], self.events + [recorded(6, other_service)]),
+        }
+        missing = ev("internet", "not-reachable", recorded=T + timedelta(hours=3), supersedes="exv_" + "f" * 32)
+        cases["supersedes a record that does not exist"] = (self.records + [missing],
+                                                             self.events + [recorded(6, missing)])
+        other_boundary = ev("internal", "not-reachable", recorded=T + timedelta(hours=3),
+                            supersedes=e4["evidence_id"])
+        cases["supersedes a record of another boundary"] = (self.records + [other_boundary],
+                                                            self.events + [recorded(6, other_boundary)])
+        early = ev("external", "not-reachable", recorded=T + timedelta(minutes=35), supersedes=e4["evidence_id"])
+        cases["supersedes a record recorded after it"] = (
+            self.records + [early], base[:3] + [recorded(4, early), recorded(5, e4),
+                                                 event(6, "withdrawn", r1, self.withdrawn_at)])
+        first = ev("internal", "not-reachable", recorded=T + timedelta(hours=3), supersedes=i3["evidence_id"])
+        second = ev("internal", "not-reachable", recorded=T + timedelta(hours=4), supersedes=i3["evidence_id"])
+        cases["a record superseded twice"] = (self.records + [first, second],
+                                              self.events + [recorded(6, first), recorded(7, second)])
+        retired = ev("internet", "not-reachable", recorded=T + timedelta(hours=3), supersedes=r1["evidence_id"])
+        cases["a record superseded after it was withdrawn"] = (self.records + [retired],
+                                                               self.events + [recorded(6, retired)])
+        for name, (records, events) in cases.items():
+            with self.subTest(name):
+                consistent, marked = self.check(records, events)
+                self.assertFalse(consistent)
+                self.assertEqual({item["integrity_state"] for item in marked}, {"inconsistent"})
 
 
 if __name__ == "__main__":

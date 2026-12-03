@@ -15,6 +15,13 @@ read refuses a cutoff later than the database clock read under the lock. So a
 change that is in flight when a read runs either commits before the read sees
 the service (the read waits for it) or is recorded after the read's cutoff.
 Either way, the same cutoff gives the same answer before and after it commits.
+
+Every transaction here runs at READ COMMITTED, whatever the server's default.
+Each statement then reads the rows committed when it starts, so the rows read
+after the service's lock is granted include every change that held the lock
+before. A transaction-wide snapshot (REPEATABLE READ or SERIALIZABLE) can be
+taken by the statement that waits for the lock, and would hide a change that
+committed during the wait.
 """
 
 from __future__ import annotations
@@ -76,26 +83,83 @@ def project_event(row: dict[str, Any]) -> dict[str, Any]:
     return {field: (int(row[field]) if field in {"event_id", "revision"} else row[field]) for field in _EVENT_FIELDS}
 
 
+_EVENT_TYPES = ("recorded", "withdrawn")
+
+
+def _service(row: dict[str, Any]) -> tuple[Any, Any, Any]:
+    return row["site_id"], row["asset_id"], row["service_key"]
+
+
+def _history_agrees(subject: dict[str, Any] | None, records: list[dict[str, Any]],
+                    events: list[dict[str, Any]]) -> bool:
+    """Whether the service's records and events form a history the store could have written."""
+
+    if subject is None:
+        return not records and not events
+    ordered = sorted(events, key=lambda item: int(item["revision"]))
+    if [int(item["revision"]) for item in ordered] != list(range(1, int(subject["revision"]) + 1)):
+        return False
+    # One service: every row names the subject's site, asset, and service.
+    if any(_service(row) != _service(subject) for row in [*records, *events]):
+        return False
+    digests = {record["evidence_id"]: evidence_digest(record) for record in records}
+    if any(item["event_type"] not in _EVENT_TYPES or digests.get(item["evidence_id"]) != item["record_digest"]
+           for item in ordered):
+        return False
+    # Event times never go backwards as revisions advance.
+    if any(later["occurred_at"] < earlier["occurred_at"] for earlier, later in zip(ordered, ordered[1:])):
+        return False
+    by_id = {record["evidence_id"]: record for record in records}
+    written: dict[str, dict[str, Any]] = {}
+    withdrawn: dict[str, dict[str, Any]] = {}
+    for item in ordered:
+        seen = written if item["event_type"] == "recorded" else withdrawn
+        if item["evidence_id"] in seen:
+            return False
+        seen[item["evidence_id"]] = item
+    if set(written) != set(by_id):
+        return False
+    # A withdrawal follows the recording it withdraws, in revision and in time.
+    for evidence_id, item in withdrawn.items():
+        recording = written[evidence_id]
+        if int(item["revision"]) <= int(recording["revision"]) or item["occurred_at"] < by_id[evidence_id][
+                "recorded_at"]:
+            return False
+    # A record supersedes one earlier record of the same boundary, which no other
+    # record supersedes and which was not withdrawn.
+    superseded: set[str] = set()
+    for record in records:
+        earlier_id = record["supersedes_evidence_id"]
+        if earlier_id is None:
+            continue
+        earlier = by_id.get(earlier_id)
+        if (earlier is None or earlier_id in superseded or earlier_id in withdrawn
+                or earlier["boundary"] != record["boundary"]
+                or int(written[earlier_id]["revision"]) >= int(written[record["evidence_id"]]["revision"])):
+            return False
+        superseded.add(earlier_id)
+    return True
+
+
 def check_integrity(subject: dict[str, Any] | None, records: list[dict[str, Any]],
                     events: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
     """Mark each record consistent only when its audit history agrees with it.
 
     A record agrees when exactly one ``recorded`` event wrote it, by its
     reviewer, at its recording time, with its reason. The service agrees when
-    its events are numbered 1..revision without gaps and every event carries
-    the digest of every field of the record it names, as stored now. Any
-    disagreement, by any record, marks every record of the service
+    its history is one the store could have written: events numbered
+    1..revision without gaps, all for the subject's site, asset, and service,
+    each of a known type and carrying the digest of every field of the record
+    it names, as stored now; event times that never go backwards; one
+    recording per record and at most one withdrawal, after that recording in
+    revision and time; and each supersession naming an earlier record of the
+    same boundary that no other record supersedes and that was not withdrawn.
+    Any disagreement, by any record, marks every record of the service
     inconsistent. The check is made against the store as it is now, so a
     damaged record, even one recorded after a cutoff, makes every cutoff unknown.
     """
 
-    digests = {record["evidence_id"]: evidence_digest(record) for record in records}
-    revisions = sorted(int(event["revision"]) for event in events)
-    service_ok = (
-        (subject is None and not records and not events)
-        or (subject is not None and revisions == list(range(1, int(subject["revision"]) + 1))
-            and all(digests.get(event["evidence_id"]) == event["record_digest"] for event in events))
-    )
+    service_ok = _history_agrees(subject, records, events)
     recorded = {}
     for event in events:
         if event["event_type"] == "recorded":
@@ -133,6 +197,11 @@ class SqlExposureEvidenceStore:
         from .database import get_engine
 
         return get_engine()
+
+    def _transaction(self):
+        """One READ COMMITTED transaction, independent of the server's default isolation level."""
+
+        return self._engine().execution_options(isolation_level="READ COMMITTED").begin()
 
     def ensure_schema(self) -> None:
         from .database import ensure_database_schema
@@ -191,7 +260,7 @@ class SqlExposureEvidenceStore:
         if as_of is not None:
             as_of = _aware(as_of, "as_of")
         self.ensure_schema()
-        with self._engine().begin() as connection:
+        with self._transaction() as connection:
             # The shared lock waits for a change in flight and keeps new ones
             # out until the read ends, so every query below sees the same
             # service. The asset row lock keeps the asset, and with it the
@@ -220,7 +289,7 @@ class SqlExposureEvidenceStore:
     # --------------------------------------------------------------- mutations
 
     def _locked_subject(self, connection: Any, site_id: str, asset_id: str, service_key: str,
-                        expected_revision: int | None):
+                        expected_revision: int | None, *, at: datetime):
         subject, records, events = self._load(connection, site_id, asset_id, service_key, lock=True)
         current = int(subject["revision"]) if subject is not None else None
         if current != expected_revision:
@@ -230,6 +299,12 @@ class SqlExposureEvidenceStore:
         consistent, _ = check_integrity(subject, records, events)
         if not consistent:
             raise ExposureEvidenceError("conflict", "service evidence disagrees with its history; changes are refused")
+        # Event times never go backwards. If the database clock has stepped back
+        # behind the service's latest change, refuse (and let the caller retry)
+        # rather than write a history the integrity check would reject.
+        if events and at < max(event["occurred_at"] for event in events):
+            raise ExposureEvidenceError(
+                "conflict", "the database clock is earlier than this service's latest change; retry later")
         return subject, records, events
 
     @staticmethod
@@ -302,7 +377,7 @@ class SqlExposureEvidenceStore:
         _aware(observed_at, "observed_at")
         _aware(valid_until, "valid_until")
         self.ensure_schema()
-        with self._engine().begin() as connection:
+        with self._transaction() as connection:
             if not self._site_exists(connection, site_id, lock=True):
                 raise ExposureEvidenceError("site_not_found", "site not found")
             if not self._asset_exists(connection, site_id, asset_id, lock=True):
@@ -311,7 +386,7 @@ class SqlExposureEvidenceStore:
             at = self._clock(connection)
             validate_evidence_window(observed_at=observed_at, valid_until=valid_until, recorded_at=at)
             subject, records, events = self._locked_subject(connection, site_id, asset_id, service_key,
-                                                            expected_revision)
+                                                            expected_revision, at=at)
             if len(records) >= MAX_RECORDS_PER_SERVICE:
                 raise ExposureEvidenceError("conflict", "this service has the maximum number of evidence records")
             if supersedes_evidence_id is not None:
@@ -354,7 +429,7 @@ class SqlExposureEvidenceStore:
         """
 
         self.ensure_schema()
-        with self._engine().begin() as connection:
+        with self._transaction() as connection:
             if not self._site_exists(connection, site_id, lock=True):
                 raise ExposureEvidenceError("site_not_found", "site not found")
             located = connection.execute(
@@ -368,7 +443,7 @@ class SqlExposureEvidenceStore:
             self._lock_service(connection, site_id, asset_id, service_key, shared=False)
             at = _aware(self._clock(connection), "at")
             subject, records, events = self._locked_subject(connection, site_id, asset_id, service_key,
-                                                            expected_revision)
+                                                            expected_revision, at=at)
             if self._retired(events, records, evidence_id):
                 raise ExposureEvidenceError("conflict", "evidence is already superseded or withdrawn")
             record = next(item for item in records if item["evidence_id"] == evidence_id)

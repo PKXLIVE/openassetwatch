@@ -13,14 +13,17 @@ import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import quote
 from uuid import uuid4
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.pool import NullPool
+from starlette.datastructures import QueryParams
 
 from app.exposure_evidence import ExposureValueError
 from app.exposure_evidence_contracts import (
@@ -36,6 +39,9 @@ ENABLED = os.getenv("OPENASSETWATCH_EXPOSURE_POSTGRES_TEST") == "1"
 DATABASE_NAME = re.compile(r"^openassetwatch_exposure_test_[0-9a-f]{16}$")
 T = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 US = timedelta(microseconds=1)
+NO_QUERY = SimpleNamespace(query_params=QueryParams(""))
+# The store must not depend on the server's default isolation level.
+ISOLATION_DEFAULTS = ("read committed", "repeatable read", "serializable")
 
 
 @unittest.skipUnless(ENABLED, "requires an explicitly isolated disposable PostgreSQL server")
@@ -479,6 +485,20 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
                                            "until": observed + timedelta(days=180, microseconds=1),
                                            "recorded": observed + timedelta(minutes=1)})
 
+    def _default_isolation(self, level: str) -> None:
+        """Set the default isolation level of this test's own disposable database.
+
+        The engine opens a new connection for each use, so every later
+        transaction, the store's included, starts with this default.
+        """
+
+        self.assertIn(level, ISOLATION_DEFAULTS)
+        with self.admin_engine.connect() as connection:
+            connection.exec_driver_sql(
+                f'ALTER DATABASE "{self.database_name}" SET default_transaction_isolation TO \'{level}\'')
+        self.assertEqual(self._rows("SELECT current_setting('default_transaction_isolation') AS level")[0]
+                         ["level"], level)
+
     def _db_now(self) -> datetime:
         return self._rows("SELECT clock_timestamp() AS now")[0]["now"]
 
@@ -507,7 +527,10 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
         return thread, outcome
 
     def test_a_write_in_flight_at_a_cutoff_does_not_change_that_cutoff_after_it_commits(self) -> None:
-        """Two connections: the write starts before the cutoff and commits after a read of it."""
+        """Two connections: the write starts before the cutoff and commits after a read of it.
+
+        Run with each default isolation level the server might be configured with.
+        """
 
         self._migrate()
         # Pause the write before it takes the service's lock, or while it holds it.
@@ -517,63 +540,121 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
                                      " AND asset_id = 'asset-1' AND service_key = :key FOR SHARE"),
         }
         port = 2000
-        for change in ("record", "withdraw"):
-            for pause, blocking_sql in pauses.items():
-                port += 1
-                with self.subTest(change=change, pause=pause):
-                    observed = self._db_now() - timedelta(hours=1)
-                    first = self.live.record(
-                        "site-a", asset_id="asset-1", protocol="tcp", port=port, boundary="internet",
-                        assertion="reachable", evidence_kind="configuration-review", evidence_reference="CFG-1",
-                        observed_at=observed, valid_until=observed + timedelta(days=30), reason="reviewed",
-                        actor="sam", supersedes_evidence_id=None, expected_revision=None,
-                    )[0]
-                    if change == "record":
-                        def write() -> Any:
-                            return self.live.record(
-                                "site-a", asset_id="asset-1", protocol="tcp", port=port, boundary="internet",
-                                assertion="not-reachable", evidence_kind="configuration-review",
-                                evidence_reference="CFG-2", observed_at=observed,
-                                valid_until=observed + timedelta(days=30), reason="re-reviewed", actor="sam",
-                                supersedes_evidence_id=first["evidence_id"], expected_revision=1)
-                    else:
-                        def write() -> Any:
-                            return self.live.withdraw("site-a", first["evidence_id"], actor="sam",
-                                                      reason="wrong service", expected_revision=1)
+        for isolation in ISOLATION_DEFAULTS:
+            self._default_isolation(isolation)
+            for change in ("record", "withdraw"):
+                for pause, blocking_sql in pauses.items():
+                    port += 1
+                    with self.subTest(isolation=isolation, change=change, pause=pause):
+                        observed = self._db_now() - timedelta(hours=1)
+                        first = self.live.record(
+                            "site-a", asset_id="asset-1", protocol="tcp", port=port, boundary="internet",
+                            assertion="reachable", evidence_kind="configuration-review", evidence_reference="CFG-1",
+                            observed_at=observed, valid_until=observed + timedelta(days=30), reason="reviewed",
+                            actor="sam", supersedes_evidence_id=None, expected_revision=None,
+                        )[0]
+                        if change == "record":
+                            def write() -> Any:
+                                return self.live.record(
+                                    "site-a", asset_id="asset-1", protocol="tcp", port=port, boundary="internet",
+                                    assertion="not-reachable", evidence_kind="configuration-review",
+                                    evidence_reference="CFG-2", observed_at=observed,
+                                    valid_until=observed + timedelta(days=30), reason="re-reviewed", actor="sam",
+                                    supersedes_evidence_id=first["evidence_id"], expected_revision=1)
+                        else:
+                            def write() -> Any:
+                                return self.live.withdraw("site-a", first["evidence_id"], actor="sam",
+                                                          reason="wrong service", expected_revision=1)
 
+                        blocker = self.database_engine.connect()
+                        transaction = blocker.begin()
+                        blocker.execute(text(blocking_sql), {"key": f"tcp/{port}"})
+                        waiting = self._lock_waiters()
+                        started = self._db_now()
+                        writer, written = self._in_thread(write)
+                        self._until(lambda: self._lock_waiters() > waiting, "the write to wait")
+                        cutoff = self._db_now()
+                        self.assertGreater(cutoff, started)
+                        reader, read = self._in_thread(
+                            lambda: self._replayable(self._exposure(port=port, as_of=cutoff, live=True)))
+                        self._until(lambda: not reader.is_alive() or self._lock_waiters() > waiting + 1,
+                                    "the read to finish or wait")
+                        transaction.rollback()
+                        blocker.close()
+                        writer.join(20)
+                        reader.join(20)
+                        self.assertFalse(writer.is_alive() or reader.is_alive())
+                        self.assertNotIn("error", written)
+                        self.assertNotIn("error", read)
+                        # The same cutoff, asked again after the write committed, has the same answer.
+                        self.assertEqual(self._replayable(self._exposure(port=port, as_of=cutoff, live=True)),
+                                         read["value"])
+                        # The write took its time after the read, or the read waited for the write.
+                        change_time = (written["value"][0]["recorded_at"] if change == "record"
+                                       else written["value"][1]["occurred_at"])
+                        if change == "record":
+                            in_read = written["value"][0]["evidence_id"] in {
+                                item["evidence_id"] for item in read["value"]["evidence"]}
+                        else:
+                            in_read = read["value"]["evidence"][0]["state_at_cutoff"] == "withdrawn"
+                        self.assertEqual(in_read, change_time < cutoff, pause)
+                        self.assertEqual(in_read, pause == "holding-service-lock")
+
+    def test_a_change_waiting_for_another_sees_it_and_is_refused_as_a_revision_conflict(self) -> None:
+        """Two writers with the same expected revision: the second waits, then sees the first's commit."""
+
+        self._migrate()
+        port = 3000
+        for isolation in ISOLATION_DEFAULTS:
+            self._default_isolation(isolation)
+            for second in ("record", "withdraw"):
+                port += 1
+                with self.subTest(isolation=isolation, second=second):
+                    observed = self._db_now() - timedelta(hours=1)
+
+                    def record(assertion: str, *, supersedes: str | None, revision: int | None) -> Any:
+                        return self.live.record(
+                            "site-a", asset_id="asset-1", protocol="tcp", port=port, boundary="internet",
+                            assertion=assertion, evidence_kind="configuration-review", evidence_reference="CFG",
+                            observed_at=observed, valid_until=observed + timedelta(days=30), reason="reviewed",
+                            actor="sam", supersedes_evidence_id=supersedes, expected_revision=revision)
+
+                    first = record("reachable", supersedes=None, revision=None)[0]
+                    # Hold the first writer while it holds the service's lock.
                     blocker = self.database_engine.connect()
                     transaction = blocker.begin()
-                    blocker.execute(text(blocking_sql), {"key": f"tcp/{port}"})
+                    blocker.execute(text("SELECT 1 FROM exposure_evidence_subjects WHERE site_id = 'site-a'"
+                                         " AND asset_id = 'asset-1' AND service_key = :key FOR SHARE"),
+                                    {"key": f"tcp/{port}"})
                     waiting = self._lock_waiters()
-                    started = self._db_now()
-                    writer, written = self._in_thread(write)
-                    self._until(lambda: self._lock_waiters() > waiting, "the write to wait")
-                    cutoff = self._db_now()
-                    self.assertGreater(cutoff, started)
-                    reader, read = self._in_thread(
-                        lambda: self._replayable(self._exposure(port=port, as_of=cutoff, live=True)))
-                    self._until(lambda: not reader.is_alive() or self._lock_waiters() > waiting + 1,
-                                "the read to finish or wait")
-                    transaction.rollback()
-                    blocker.close()
-                    writer.join(20)
-                    reader.join(20)
-                    self.assertFalse(writer.is_alive() or reader.is_alive())
-                    self.assertNotIn("error", written)
-                    self.assertNotIn("error", read)
-                    # The same cutoff, asked again after the write committed, has the same answer.
-                    self.assertEqual(self._replayable(self._exposure(port=port, as_of=cutoff, live=True)),
-                                     read["value"])
-                    # The write took its time after the read, or the read waited for the write.
-                    change_time = (written["value"][0]["recorded_at"] if change == "record"
-                                   else written["value"][1]["occurred_at"])
-                    if change == "record":
-                        in_read = written["value"][0]["evidence_id"] in {
-                            item["evidence_id"] for item in read["value"]["evidence"]}
+                    one, one_out = self._in_thread(
+                        lambda: record("not-reachable", supersedes=first["evidence_id"], revision=1))
+                    try:
+                        self._until(lambda: self._lock_waiters() > waiting, "the first write to wait")
+                    except AssertionError:
+                        transaction.rollback()
+                        blocker.close()
+                        raise
+                    if second == "record":
+                        two, two_out = self._in_thread(
+                            lambda: record("reachable", supersedes=first["evidence_id"], revision=1))
                     else:
-                        in_read = read["value"]["evidence"][0]["state_at_cutoff"] == "withdrawn"
-                    self.assertEqual(in_read, change_time < cutoff, pause)
-                    self.assertEqual(in_read, pause == "holding-service-lock")
+                        two, two_out = self._in_thread(
+                            lambda: self.live.withdraw("site-a", first["evidence_id"], actor="sam",
+                                                       reason="wrong service", expected_revision=1))
+                    try:
+                        self._until(lambda: not two.is_alive() or self._lock_waiters() > waiting + 1,
+                                    "the second write to finish or wait")
+                    finally:
+                        transaction.rollback()
+                        blocker.close()
+                        one.join(20)
+                        two.join(20)
+                    self.assertFalse(one.is_alive() or two.is_alive())
+                    self.assertNotIn("error", one_out)
+                    self.assertIsInstance(two_out.get("error"), ExposureEvidenceError, two_out)
+                    self.assertEqual(two_out["error"].kind, "conflict")
+                    self.assertEqual(self._revision("site-a", "asset-1", "tcp", port), 2)
 
     def test_the_route_replays_its_default_cutoff_and_refuses_one_beyond_database_time(self) -> None:
         """PostgreSQL alone decides whether a cutoff is in the future, whatever the application clock says."""
@@ -599,7 +680,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
             return Clock
 
         def route(as_of: datetime | None) -> dict[str, Any]:
-            return admin_service_exposure("site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of,
+            return admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of,
                                           admin_token="test-admin-token")
 
         with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": "test-admin-token"}):
@@ -653,13 +734,156 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
         )
         result = self._exposure(as_of=cutoff)
         self.assertEqual((result["exposure_state"], result["reason_codes"], result["limitations"]),
-                         ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"], []))
+                         ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"],
+                          ["INTERNET_BOUNDARY_NOT_ESTABLISHED", "EXTERNAL_BOUNDARY_NOT_ESTABLISHED",
+                           "INTERNAL_BOUNDARY_NOT_ESTABLISHED"]))
+        self.assertEqual({(item["status"], tuple(item["evidence_ids"])) for item in result["boundaries"]},
+                         {("unknown", ())})
         # The historical response still describes only what was known at the cutoff.
         self.assertEqual(sorted(item["evidence_id"] for item in result["evidence"]),
                          sorted(item["evidence_id"] for item in earlier))
         self.assertEqual({item["integrity_state"] for item in result["evidence"]}, {"inconsistent"})
         for leaked in (later_id, "LATER-REF", "mallory", "later reason"):
             self.assertNotIn(leaked, repr(result))
+
+    def test_a_withdrawal_dated_before_its_record_cannot_resolve_a_conflict(self) -> None:
+        """A withdrawal event moved before the record it withdraws makes the service inconsistent."""
+
+        self._migrate()
+        reachable = self._record("internet", "reachable", at=T + timedelta(minutes=10))
+        self._record("internet", "not-reachable", at=T + timedelta(minutes=20))
+        self._record("internal", "not-reachable", at=T + timedelta(minutes=30))
+        self._record("external", "not-reachable", at=T + timedelta(minutes=40))
+        cutoff = T + timedelta(hours=1)
+        self.assertEqual(self._state(as_of=cutoff), "unknown")
+        self._withdraw("site-a", reachable["evidence_id"], at=T + timedelta(hours=2), actor="sam",
+                       reason="wrong service", expected_revision=4)
+        self.assertEqual(self._state(as_of=cutoff), "unknown")
+        self.assertEqual(self._state(as_of=T + timedelta(hours=3)), "not-reachable")
+        with self.database_engine.begin() as connection:
+            connection.exec_driver_sql("ALTER TABLE exposure_evidence_events DISABLE TRIGGER USER")
+            connection.execute(text("UPDATE exposure_evidence_events SET occurred_at = :at"
+                                    " WHERE evidence_id = :id AND event_type = 'withdrawn'"),
+                               {"id": reachable["evidence_id"], "at": T + timedelta(minutes=5)})
+            connection.exec_driver_sql("ALTER TABLE exposure_evidence_events ENABLE TRIGGER USER")
+        for as_of in (cutoff, T + timedelta(hours=3)):
+            with self.subTest(as_of=as_of):
+                result = self._exposure(as_of=as_of)
+                self.assertEqual((result["exposure_state"], result["reason_codes"]),
+                                 ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"]))
+                self.assertEqual({item["integrity_state"] for item in result["evidence"]}, {"inconsistent"})
+        with self.assertRaises(ExposureEvidenceError) as raised:
+            self._record("internal", at=T + timedelta(hours=4), revision=5)
+        self.assertEqual(raised.exception.kind, "conflict")
+
+    def test_a_change_dated_before_the_latest_event_is_refused_and_the_service_stays_usable(self) -> None:
+        """A database clock that steps backwards cannot write a history the integrity check rejects."""
+
+        self._migrate()
+        first = self._record("internet", "reachable", at=T + timedelta(minutes=10))
+        self._record("internal", "reachable", at=T + timedelta(minutes=20))
+        attempts = {
+            "record": lambda: self._record("external", "reachable", at=T + timedelta(minutes=15), revision=2),
+            "withdraw": lambda: self._withdraw("site-a", first["evidence_id"], at=T + timedelta(minutes=15),
+                                               actor="sam", reason="wrong service", expected_revision=2),
+        }
+        for change, attempt in attempts.items():
+            with self.subTest(change=change):
+                with self.assertRaises(ExposureEvidenceError) as raised:
+                    attempt()
+                self.assertEqual(raised.exception.kind, "conflict")
+                self.assertEqual(self._revision("site-a", "asset-1", "tcp", 443), 2)
+                result = self._exposure(as_of=T + timedelta(hours=1))
+                self.assertEqual((result["exposure_state"], {item["integrity_state"] for item in result["evidence"]}),
+                                 ("internet-reachable", {"consistent"}))
+        # Once the clock has caught up, changes succeed again; an equal time is accepted.
+        self._withdraw("site-a", first["evidence_id"], at=T + timedelta(minutes=20), actor="sam",
+                       reason="wrong service", expected_revision=2)
+        self.assertEqual(self._state(as_of=T + timedelta(hours=1)), "internally-reachable")
+
+    def test_http_requests_through_the_real_store(self) -> None:
+        """Real HTTP requests: valid use, cutoffs against database time, site isolation, and fail-closed results."""
+
+        from app.main import app
+        from tests.http_server import LiveServer
+
+        self._migrate()
+        token = "test-admin-token"
+        read = "/api/v1/admin/sites/{site}/service-exposure?asset_id=asset-1&protocol=tcp&port={port}"
+        observed = (self._db_now() - timedelta(hours=1)).isoformat()
+        valid_until = (self._db_now() + timedelta(days=30)).isoformat()
+
+        def body(boundary: str, assertion: str, port: int = 443, **extra: Any) -> dict[str, Any]:
+            return {"actor": "sam", "asset_id": "asset-1", "protocol": "tcp", "port": port, "boundary": boundary,
+                    "assertion": assertion, "evidence_reference": "CFG-1", "observed_at": observed,
+                    "valid_until": valid_until, "reason": "edge firewall rule reviewed", **extra}
+
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token}), LiveServer(app) as server:
+            def get(site: str = "site-a", port: int = 443, query: str = "") -> tuple[int, Any]:
+                return server.request("GET", read.format(site=site, port=port) + query, token=token)
+
+            # Valid record, read, and withdrawal.
+            status, created = server.request("POST", "/api/v1/admin/sites/site-a/exposure-evidence", token=token,
+                                             body=body("internet", "reachable"))
+            self.assertEqual(status, 200, created)
+            evidence_id = created["evidence"]["evidence_id"]
+            status, result = get()
+            self.assertEqual((status, result["exposure_state"], result["current_revision"]),
+                             (200, "internet-reachable", 1))
+            ServiceExposureResponse.model_validate(result)
+            # The default cutoff replays exactly; a cutoff beyond database time is refused.
+            replay = get(query="&as_of=" + quote(result["as_of"]))
+            self.assertEqual(replay, (200, result))
+            future = (self._db_now() + timedelta(hours=1)).isoformat()
+            self.assertEqual(get(query="&as_of=" + quote(future)),
+                             (400, {"detail": "as_of cannot be in the future"}))
+            self.assertEqual(get(query="&as_of=" + quote(future.replace("+00:00", "")))[0], 400)
+            self.assertEqual(get(query="&asof=" + quote(future))[0], 400)
+
+            # Site isolation: the same asset and evidence are not reachable through another site.
+            now = self._db_now()
+            self._record("internet", "not-reachable", site="site-b", observed=now - timedelta(hours=1), at=now)
+            self.assertEqual(get("site-b")[1]["exposure_state"], "unknown")
+            self.assertNotIn(evidence_id, {item["evidence_id"] for item in get("site-b")[1]["evidence"]})
+            withdraw = {"actor": "sam", "reason": "wrong service", "expected_revision": 1}
+            status, refused = server.request("POST", f"/api/v1/admin/sites/site-b/exposure-evidence/{evidence_id}"
+                                             "/withdraw", token=token, body=withdraw)
+            self.assertEqual(status, 404)
+            self.assertEqual(server.request("POST", "/api/v1/admin/sites/site-c/exposure-evidence", token=token,
+                                            body=body("internet", "reachable"))[0], 404)
+            self._asset("site-b", "asset-2")
+            self.assertEqual(server.request("GET", "/api/v1/admin/sites/site-a/service-exposure?asset_id=asset-2"
+                                            "&protocol=tcp&port=443", token=token)[0], 404)
+            status, withdrawn = server.request("POST", f"/api/v1/admin/sites/site-a/exposure-evidence/{evidence_id}"
+                                               "/withdraw", token=token, body=withdraw)
+            self.assertEqual(status, 200, withdrawn)
+            self.assertEqual(get()[1]["exposure_state"], "unknown")
+
+            # Fail closed: a tampered history concludes nothing at any boundary.
+            for boundary in ("internet", "external", "internal"):
+                status, _ = server.request("POST", "/api/v1/admin/sites/site-a/exposure-evidence", token=token,
+                                           body=body(boundary, "not-reachable", port=8443,
+                                                     **({"expected_revision": self._revision(
+                                                         "site-a", "asset-1", "tcp", 8443)}
+                                                        if boundary != "internet" else {})))
+                self.assertEqual(status, 200)
+            self.assertEqual(get(port=8443)[1]["exposure_state"], "not-reachable")
+            tampered = self._rows("SELECT evidence_id FROM exposure_evidence WHERE service_key = 'tcp/8443'"
+                                  " AND boundary = 'internal'")[0]["evidence_id"]
+            self._tamper(tampered, "reason = 'edited later'")
+            status, result = get(port=8443)
+            self.assertEqual(status, 200)
+            ServiceExposureResponse.model_validate(result)
+            self.assertEqual((result["exposure_state"], result["reason_codes"], result["limitations"]),
+                             ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"],
+                              ["INTERNET_BOUNDARY_NOT_ESTABLISHED", "EXTERNAL_BOUNDARY_NOT_ESTABLISHED",
+                               "INTERNAL_BOUNDARY_NOT_ESTABLISHED"]))
+            self.assertEqual(result["boundaries"],
+                             [{"boundary": name, "status": "unknown", "evidence_ids": []}
+                              for name in ("internet", "external", "internal")])
+            # The rejected records remain available for audit, marked inconsistent.
+            self.assertEqual(len(result["evidence"]), 3)
+            self.assertEqual({item["integrity_state"] for item in result["evidence"]}, {"inconsistent"})
 
     def test_a_tampered_record_is_reported_inconsistent_and_blocks_writes(self) -> None:
         self._migrate()

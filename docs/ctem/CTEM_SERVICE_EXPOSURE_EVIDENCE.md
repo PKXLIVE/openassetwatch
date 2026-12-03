@@ -49,14 +49,15 @@ A record counts at the cutoff only when:
 
 Each boundary then has one status: the single assertion of its current
 records; `conflicting` when they disagree; `expired` when its only records
-expired; or `no-evidence`.
+expired; `no-evidence`; or `unknown` when the service's history fails its
+integrity check (below).
 
 Boundaries are read from the most exposed (`internet`, then `external`, then
 `internal`):
 
 | First match | `exposure_state` | Reason code |
 | --- | --- | --- |
-| Any record is inconsistent with its audit history | `unknown` | `EXPOSURE_EVIDENCE_INCONSISTENT` |
+| Any record is inconsistent with its audit history | `unknown` | `EXPOSURE_EVIDENCE_INCONSISTENT`, with every boundary `unknown` (see [Fail closed](#fail-closed-when-history-integrity-fails)) |
 | A boundary is `conflicting` | `unknown` | `EXPOSURE_EVIDENCE_CONFLICT`, plus `EXPOSURE_EVIDENCE_EXPIRED` or `EXPOSURE_EVIDENCE_MISSING` for any more exposed boundary without current evidence |
 | A boundary is `reachable` | `internet-reachable`, `externally-reachable`, or `internally-reachable` | `EXPOSURE_INTERNET_REACHABLE`, `EXPOSURE_EXTERNALLY_REACHABLE`, or `EXPOSURE_INTERNALLY_REACHABLE` |
 | Any boundary is `expired` or `no-evidence` | `unknown` | `EXPOSURE_EVIDENCE_EXPIRED` and/or `EXPOSURE_EVIDENCE_MISSING` |
@@ -107,14 +108,47 @@ The append-only audit history records each recording and withdrawal with its
 actor, reason, time, and `record_digest`: the SHA-256 of every field of the
 record it refers to (times as UTC instants). A record counts as consistent only
 when exactly one recording event wrote it, by its reviewer, at its recording
-time, with its reason; every event's digest matches the record as stored now;
-and the service's events are numbered without gaps. Otherwise every record of
+time, with its reason, and the service's history is one the store could have
+written:
+
+- events are numbered without gaps, and every event names the service's site,
+  asset, and service and a known event type;
+- every event's digest matches the record as stored now;
+- event times never go backwards as the numbering advances;
+- each record has one recording event and at most one withdrawal, which
+  follows that recording in number and time (it may carry the same time);
+- each supersession names an earlier record of the same boundary that no other
+  record supersedes and that was not withdrawn.
+
+Otherwise every record of
 the service is reported `inconsistent`, the result is `unknown`, and changes to
 that service are refused. The check is made against the store as it is now, so
 a damaged record makes the result `unknown` for every cutoff, including one
 earlier than the damaged record itself. Such a result still lists only the
 records known at its cutoff. The digest detects a record that disagrees with its history; it is not a
 signature, and does not protect against someone who can rewrite both.
+
+### Fail closed when history integrity fails
+
+When the integrity check fails, nothing is concluded from the service's
+evidence, at any cutoff:
+
+- `exposure_state` is `unknown` with the reason code
+  `EXPOSURE_EVIDENCE_INCONSISTENT`;
+- every boundary has the status `unknown` and an empty `evidence_ids`: no
+  record supports any boundary, so no result implies reachability,
+  segmentation, or protection;
+- `limitations` names every boundary as not established
+  (`INTERNET_BOUNDARY_NOT_ESTABLISHED`, `EXTERNAL_BOUNDARY_NOT_ESTABLISHED`,
+  `INTERNAL_BOUNDARY_NOT_ESTABLISHED`);
+- the records known at the cutoff are still listed in `evidence` for audit,
+  each with `integrity_state: inconsistent`. Their `state_at_cutoff`,
+  supersession, and withdrawal fields are computed from the rejected history,
+  so they record what that history claims and are not a conclusion;
+- recording and withdrawal for the service are refused with `409`.
+
+Restoring a usable service needs an operator to investigate and repair the
+stored history; no API path does this.
 
 Each service has a database lock that every change holds exclusively and every
 read holds shared, until its transaction ends:
@@ -130,9 +164,18 @@ So a change in flight when a read runs either commits before the read looks at
 the service (the read waits for it) or is recorded after the read's cutoff.
 Either way the same cutoff gives the same answer before and after the change
 commits, and no change can commit between the queries of one read. Reads and
+changes run at `READ COMMITTED`, which the store requests for each transaction
+whatever the server's default isolation level: each query then sees every
+change that held the lock before it. Under a transaction-wide snapshot the
+query that waits for the lock could fix the snapshot before an earlier change
+commits. A change that waited for another change sees it, and is refused with
+`409` if its `expected_revision` is now stale. Reads and
 changes of the same service briefly wait for each other; other services are
 not affected. The guarantee assumes the database server's clock does not move
-backwards.
+backwards. If it does step back behind a service's latest change (for example
+after a clock correction), a change to that service is refused with a
+retryable `409` until the clock has caught up, so the store never writes a
+history its own integrity check would reject.
 
 ## API
 
@@ -146,12 +189,27 @@ are rejected.
 | `POST /api/v1/admin/sites/{site_id}/exposure-evidence` | Record reviewed configuration evidence, optionally superseding an earlier record |
 | `POST /api/v1/admin/sites/{site_id}/exposure-evidence/{evidence_id}/withdraw` | Withdraw a mistaken record from now on |
 
+The read accepts only `asset_id`, `protocol`, `port`, and `as_of`, each at
+most once. Any other query parameter, including a misspelling such as `asof`,
+is refused with `400 unsupported query parameter: <name>`, and a repeated one
+with `400 repeated query parameter: <name>`, so a mistyped or duplicated cutoff
+never silently selects another one. `as_of` needs a timezone; in a query string the `+` of
+an offset such as `+00:00` must be percent-encoded (`%2B`), or the cutoff can be
+given in UTC with `Z`.
+
+Request bodies are strict. Unknown fields are refused, and `port` and
+`expected_revision` must be JSON integers: a boolean (`true`), a string
+(`"443"`), or a fractional number is refused with `422`, never coerced.
+
 Mutations return the record and the audit event they appended. Errors: `400`
 invalid value, window, or cutoff (including a cutoff later than the database
-clock); `404` unknown site, an asset not in the site,
-or a record not at that site and service; `409` revision, retirement, or
-integrity conflict, and a concurrent first record of the same service (a
-duplicate key); `500` any other database failure, with a fixed message.
+clock, a cutoff without a timezone, or an unsupported or repeated query
+parameter); `422` a request that does not match the strict contract; `404`
+unknown site, an asset not in the site, or a record not at that site and
+service; `409` revision, retirement, or integrity conflict, a database clock
+behind the service's latest change, and a concurrent first record of the same
+service (a duplicate key); `500` any other database failure, with a fixed
+message.
 
 Every result carries `decision_input: not-used` and
 `derivation_version: oaw.exposure.derivation.v1`.
@@ -171,7 +229,9 @@ reject `UPDATE`, `DELETE`, and `TRUNCATE` on records and events and a direct
 
 ## Validation
 
-- unit and API tests: `test_exposure_evidence` and `test_exposure_evidence_api`;
+- unit and API tests: `test_exposure_evidence` and `test_exposure_evidence_api`.
+  The API tests include real HTTP requests to the application served on a
+  loopback port;
 - gated database tests through the production write and read paths:
   `test_exposure_evidence_postgres`, enabled by
   `OPENASSETWATCH_EXPOSURE_POSTGRES_TEST=1` (see
@@ -180,8 +240,13 @@ reject `UPDATE`, `DELETE`, and `TRUNCATE` on records and events and a direct
 The tests cover two sites with the same service identifier, two services on
 one asset, internal versus Internet reachability, the exact expiry boundary,
 contradiction, a later review that leaves an earlier cutoff reproducible, a
-later record without its audit event, and, on two database connections, a
-recording or withdrawal in flight at a cutoff that commits after a read of it.
+later record without its audit event, histories the store could not have
+written (such as a withdrawal dated before its record), fail-closed results
+through HTTP, site isolation, strict request validation, and, on two database
+connections, a recording or withdrawal in flight at a cutoff that commits after
+a read of it, and two changes with the same expected revision. The concurrency
+tests run with the database's default isolation level set to each of
+`READ COMMITTED`, `REPEATABLE READ`, and `SERIALIZABLE`.
 
 ## Not in this slice
 

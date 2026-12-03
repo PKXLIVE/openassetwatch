@@ -1,9 +1,11 @@
 """Strict API contracts for service exposure evidence (CTEM-GAP-03).
 
 Reviewers are unverified labels under the shared administrative token, not
-authenticated identities. Unknown fields are rejected. The only accepted
-evidence kind is an operator configuration review: listener observations,
-hostnames, addresses, and ownership records are not exposure evidence.
+authenticated identities. Unknown fields are rejected. Integer fields are
+strict: a JSON boolean, string, or fractional number is refused, not coerced.
+The only accepted evidence kind is an operator configuration review: listener
+observations, hostnames, addresses, and ownership records are not exposure
+evidence.
 """
 
 from __future__ import annotations
@@ -24,7 +26,9 @@ Protocol = Literal["tcp", "udp", "sctp"]
 Boundary = Literal["internet", "external", "internal"]
 Assertion = Literal["reachable", "segmented", "not-reachable"]
 EvidenceKind = Literal["configuration-review"]
-BoundaryStatus = Literal["reachable", "segmented", "not-reachable", "conflicting", "expired", "no-evidence"]
+BoundaryStatus = Literal[
+    "reachable", "segmented", "not-reachable", "conflicting", "expired", "no-evidence", "unknown",
+]
 EvidenceState = Literal["active", "expired", "superseded", "withdrawn"]
 ServiceExposureState = Literal[
     "internet-reachable",
@@ -60,7 +64,7 @@ class ExposureEvidenceRecordRequest(StrictExposureContract):
     actor: str = Field(..., pattern=ACTOR_LABEL_PATTERN, description="The reviewer, as an unverified label.")
     asset_id: str = Field(..., pattern=ASSET_ID_PATH_PATTERN)
     protocol: Protocol
-    port: int = Field(..., ge=1, le=65535)
+    port: int = Field(..., ge=1, le=65535, strict=True)
     boundary: Boundary = Field(..., description="The network boundary the review evaluated.")
     assertion: Assertion
     evidence_kind: EvidenceKind = "configuration-review"
@@ -71,13 +75,13 @@ class ExposureEvidenceRecordRequest(StrictExposureContract):
     reason: str = Field(..., pattern=IMPORTANCE_REASON_PATTERN)
     supersedes_evidence_id: str | None = Field(default=None, pattern=EVIDENCE_ID_PATTERN)
     # Omit for the first record of a service; otherwise the service's current revision.
-    expected_revision: int | None = Field(default=None, ge=1, le=2_000_000_000)
+    expected_revision: int | None = Field(default=None, ge=1, le=2_000_000_000, strict=True)
 
 
 class ExposureEvidenceWithdrawRequest(StrictExposureContract):
     actor: str = Field(..., pattern=ACTOR_LABEL_PATTERN)
     reason: str = Field(..., pattern=IMPORTANCE_REASON_PATTERN)
-    expected_revision: int = Field(..., ge=1, le=2_000_000_000)
+    expected_revision: int = Field(..., ge=1, le=2_000_000_000, strict=True)
 
 
 class ExposureEvidenceResponse(StrictExposureContract):

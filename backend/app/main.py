@@ -3461,8 +3461,12 @@ def _exposure_evidence_call(operation, failure_detail: str):
         raise HTTPException(status_code=500, detail=failure_detail) from exc
 
 
+_SERVICE_EXPOSURE_QUERY_PARAMETERS = frozenset({"asset_id", "protocol", "port", "as_of"})
+
+
 @app.get("/api/v1/admin/sites/{site_id}/service-exposure", response_model=ServiceExposureResponse)
 def admin_service_exposure(
+    request: Request,
     site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
     asset_id: str = Query(..., pattern=ASSET_ID_PATH_PATTERN),
     protocol: Literal["tcp", "udp", "sctp"] = Query(...),
@@ -3472,9 +3476,20 @@ def admin_service_exposure(
                                    "the future."),
     admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
 ):
-    """Explainable exposure of one service on one asset, derived from reviewed evidence. Read-only."""
+    """Explainable exposure of one service on one asset, derived from reviewed evidence. Read-only.
+
+    Any other query parameter, or a repeated one, is rejected, so a misspelled
+    or duplicated cutoff never silently selects another one.
+    """
 
     _require_exposure_evidence_token(admin_token)
+    unknown = sorted(set(request.query_params) - _SERVICE_EXPOSURE_QUERY_PARAMETERS)
+    if unknown:
+        raise HTTPException(status_code=400, detail=f"unsupported query parameter: {unknown[0][:40]}")
+    names = [name for name, _ in request.query_params.multi_items()]
+    repeated = sorted({name for name in names if names.count(name) > 1})
+    if repeated:
+        raise HTTPException(status_code=400, detail=f"repeated query parameter: {repeated[0]}")
     # PostgreSQL alone decides whether a cutoff is in the future: the store
     # reads its clock under the service's lock, uses it when no cutoff is
     # given, and refuses a later one. The application clock is not consulted,
