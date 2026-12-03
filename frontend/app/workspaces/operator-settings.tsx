@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useId, useState, type FormEvent } from "react";
+import { useRouter } from "next/navigation";
+import { useEffect, useId, useState, type FormEvent, type MouseEvent } from "react";
 import type { Scope } from "../../lib/dashboard";
 import { operatorErrorCode, operatorReadFailure, operatorSessionExpiry, readLoginChallenge, readOperatorSession, type OperatorSession } from "../../lib/operator-access";
-import { workspaceHref } from "../../lib/workspaces";
+import { operatorReturnFromSearch, operatorSignInHref, workspaceHref } from "../../lib/workspaces";
 import { DetailDrawer } from "../detail-drawer";
 
 type SessionState = { kind: "loading" | "unavailable" } | { kind: "anonymous"; expired: boolean } | { kind: "active"; session: OperatorSession };
@@ -39,11 +40,30 @@ function expiryTime(value: string) {
   return <time dateTime={value}>{new Date(value).toLocaleString()}</time>;
 }
 
+function currentRoute() {
+  const { pathname, search, hash } = window.location;
+  return pathname + search + hash;
+}
+
 export function OperatorReadFailure({ status, scope, fallback }: { status: number; scope: Scope; fallback: string }) {
+  const router = useRouter();
   const failure = operatorReadFailure(status);
+  const href = failure ? workspaceHref(scope, "settings", failure.tab) : undefined;
+
+  async function openAccount(event: MouseEvent<HTMLAnchorElement>) {
+    if (!href || status !== 401 || event.defaultPrevented || event.button !== 0 ||
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const route = currentRoute();
+    const state = await readSession();
+    if (currentRoute() === route) {
+      router.push(operatorSignInHref(href, route, state.kind === "anonymous" && state.expired));
+    }
+  }
+
   return <div className="message workspace-access-message" role="status">
     <p>{failure?.message ?? fallback}</p>
-    {failure && <Link className="text-link" href={workspaceHref(scope, "settings", failure.tab)} prefetch={false}>{failure.link}</Link>}
+    {failure && href && <Link className="text-link" href={href} onClick={openAccount} prefetch={false}>{failure.link}</Link>}
   </div>;
 }
 
@@ -111,7 +131,11 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
         const confirmed = activeSession(nextSession);
         setState(confirmed);
         setChangePassword(false);
-        if (confirmed.kind === "active") setNotice(operation === "password" ? "Password changed." : "Signed in.");
+        if (confirmed.kind === "active") {
+          const destination = operatorReturnFromSearch(window.location.search);
+          if (destination && !confirmed.session.account.must_change_password) window.location.replace(destination);
+          else setNotice(operation === "password" ? "Password changed." : "Signed in.");
+        }
         return;
       }
       const code = operatorErrorCode(body);

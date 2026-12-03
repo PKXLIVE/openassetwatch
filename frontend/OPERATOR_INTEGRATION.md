@@ -23,6 +23,12 @@ server owns authentication, the `__Host-oaw_login` and `__Host-oaw_session`
 cookies, session revocation, and permission enforcement. An unavailable or
 unrecognized service leaves the authentication controls unavailable.
 
+When an operator opens Account from a workspace that returned 401, the
+frontend checks the session endpoint before capturing a return route. A
+confirmed expired session can resume its internal workspace URL after
+sign-in, including the site, filters, range, cutoff and fragment. A required
+password change takes precedence. An absent session uses normal sign-in.
+
 Account administration, session list and revocation, audit views, and
 reauthentication for protected mutations remain checkpoint 1 frontend
 follow-ups. Recent authentication uses `403 recent_authentication_required`

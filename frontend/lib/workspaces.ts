@@ -126,6 +126,24 @@ export function workspaceHref(scope: Scope, section: string, tab?: string) {
   return `/workspaces/${encodeURIComponent(section)}${query.size ? "?" + query.toString() : ""}`;
 }
 
+function operatorReturnPath(value: string) {
+  if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
+  const path = value.split(/[?#]/, 1)[0];
+  const section = /^\/workspaces\/([a-z]+)$/.exec(path)?.[1];
+  if (path === "/" || (section && section !== "settings" && workspacePages(section))) return value;
+}
+
+export function operatorSignInHref(accountHref: string, current: string, expired: boolean) {
+  const destination = expired && operatorReturnPath(current);
+  if (!destination) return accountHref;
+  return `${accountHref}${accountHref.includes("?") ? "&" : "?"}${new URLSearchParams({ returnTo: destination })}`;
+}
+
+export function operatorReturnFromSearch(search: string) {
+  const values = new URLSearchParams(search).getAll("returnTo");
+  if (values.length === 1) return operatorReturnPath(values[0]);
+}
+
 export const workspaceLimit = 50;
 export const maxWorkspaceOffset = 10_000;
 

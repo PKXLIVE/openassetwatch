@@ -1,6 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+test("operator sign-in saves only a confirmed expired session's internal route", async () => {
+  const { operatorSignInHref, operatorReturnFromSearch } = await import("../lib/workspaces.ts");
+  const account = "/workspaces/settings?site=north&tab=account";
+  const route = "/workspaces/inventory?site=north&tab=software&range=7d&asOf=2026-12-03T12%3A00%3A00.000Z&search=nginx#results";
+  assert.equal(operatorSignInHref(account, route, false), account);
+  const signIn = operatorSignInHref(account, route, true);
+  assert.equal(operatorReturnFromSearch(new URL(signIn, "https://frontend.example").search), route);
+  assert.equal(operatorReturnFromSearch("?returnTo=%2F%3Fsite%3Dnorth"), "/?site=north");
+  assert.equal(operatorReturnFromSearch("?returnTo=%2F&returnTo=%2Fworkspaces%2Finventory"), undefined);
+  for (const external of ["https://external.example", "//external.example", "/\\external.example",
+    "/%2f%2fexternal.example", "/workspaces/../inventory", "/workspaces/settings?tab=account", "/api/operator/session"]) {
+    assert.equal(operatorSignInHref(account, external, true), account);
+    assert.equal(operatorReturnFromSearch("?" + new URLSearchParams({ returnTo: external })), undefined);
+  }
+});
+
 test("operator login forwards only accepted headers and preserves both session cookies", async (t) => {
   const { POST } = await import("../app/api/operator/[operation]/route.ts");
   const cookies = ["__Host-oaw_session=fixture; Secure; HttpOnly; SameSite=Strict; Path=/",
