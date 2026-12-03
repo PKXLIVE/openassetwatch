@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { severities, type Asset, type Collector, type Finding, type FindingPage, type Site } from "../lib/contracts";
 import {
   assetCategory, assetCountsBySite, collectorState, dashboardUrl, filterFindings, findingIntervals,
@@ -12,6 +12,7 @@ import { panelDrilldownParam, panelDrilldownUrl, panelFindingResults } from "../
 import { AssetChart, categoryLabel, FindingChart, Panel } from "./charts";
 import { useSource, type Result } from "./data";
 import { AppShell, viewLabel } from "./app-shell";
+import { DetailDrawer } from "./detail-drawer";
 
 const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in", "unknown-at-cutoff": "Unknown at cutoff" };
 
@@ -31,29 +32,6 @@ function Table({ columns, rows }: { columns: string[]; rows: ReactNode[][] }) {
       <tbody>{rows.map(([key, ...cells]) => <tr key={String(key)}>{cells.map((cell, index) => <td key={columns[index]}>{cell}</td>)}</tr>)}</tbody>
     </table>
   </div>;
-}
-
-function DetailDrawer({ title, subtitle, children, close }: { title: string; subtitle: string; children: ReactNode; close: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    // Let showModal focus its first control after remembering the launch point.
-    const trigger = document.activeElement;
-    if (dialog && !dialog.open) dialog.showModal();
-    return () => {
-      dialog?.close();
-      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
-    };
-  }, []);
-
-  return <dialog ref={ref} className="drawer" aria-labelledby="drawer-title" onCancel={(event) => { event.preventDefault(); close(); }}
-    onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
-    <div className="drawer-content">
-      <div className="drawer-top"><span>Overview details</span><button type="button" className="quiet-button" aria-label="Close details" onClick={close}>×</button></div>
-      <h2 id="drawer-title">{title}</h2><p className="muted">{subtitle}</p>
-      {children}
-    </div>
-  </dialog>;
 }
 
 function Kpi({ label, count, note, icon, url }: { label: string; count?: number; note: string; icon: string; url: string }) {
@@ -290,6 +268,6 @@ export function Dashboard() {
         </div>
       </> : <Panel title={resultsTitle} subtitle={scopeName} className="detail-panel">{viewDetails()}</Panel>}
 
-    {scope.drawer && <DetailDrawer title={resultsTitle} subtitle={scopeName} close={close}>{viewDetails()}</DetailDrawer>}
+    {scope.drawer && <DetailDrawer title={resultsTitle} subtitle={scopeName} close={close} headingId="drawer-title">{viewDetails()}</DetailDrawer>}
   </AppShell>;
 }

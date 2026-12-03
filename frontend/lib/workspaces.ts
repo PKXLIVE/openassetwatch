@@ -1,0 +1,194 @@
+import { dashboardUrl, type Scope } from "./dashboard.ts";
+
+type Cell = string | number | boolean | null;
+export type WorkbenchField = { key: string; label: string; format?: "date" | "status"; detail?: true };
+type ReadSource = { source: string; envelope: string; idKey: string; titleKey?: string; paged?: true; site?: "row" | "required" };
+export type WorkspacePage = {
+  id: string;
+  label: string;
+  description: string;
+  read?: ReadSource;
+  fields: WorkbenchField[];
+  blocked?: { action: string; reason: string };
+};
+export type WorkspaceRow = { id: string; key: string; title: string; cells: Record<string, Cell> };
+
+const siteField: WorkbenchField = { key: "site_id", label: "Site" };
+const lastSeen: WorkbenchField = { key: "last_seen_at", label: "Last seen", format: "date" };
+const statusField = (key: string, label: string): WorkbenchField => ({ key, label, format: "status" });
+const operatorRequired = "This operation requires a signed-in operator with permission for the selected site.";
+const scoped = { envelope: "items", paged: true, site: "row" } as const;
+
+export const workspaceSections = [
+  {
+    id: "inventory", label: "Inventory", pages: [
+      { id: "assets", label: "Assets", description: "Assets and their latest recorded observations.",
+        read: { source: "assets", envelope: "assets", idKey: "asset_key", titleKey: "hostname", site: "row" },
+        fields: [{ key: "asset_id", label: "Asset ID" }, siteField, { key: "primary_ip", label: "Address" }, { key: "platform", label: "Platform" }, lastSeen] },
+      { id: "software", label: "Software", description: "Observed components and versions by asset.",
+        read: { ...scoped, source: "software", idKey: "component_id", titleKey: "name" },
+        fields: [{ key: "version", label: "Version" }, { key: "ecosystem", label: "Ecosystem" }, { key: "asset_id", label: "Asset" }, siteField, lastSeen] },
+      { id: "services", label: "Services", description: "Review service inventory when scoped service observations are available.",
+        fields: [], blocked: { action: "Load services", reason: "A site-scoped service inventory API is required." } },
+      { id: "collectors", label: "Collectors", description: "Collector identities and their latest check-ins.",
+        read: { source: "collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
+        fields: [{ key: "agent_type", label: "Type" }, siteField, statusField("identity_status", "Identity"), lastSeen] },
+      { id: "sensors", label: "Sensors", description: "Sensor health and reporting provenance.",
+        read: { source: "sensors", envelope: "sensors", idKey: "sensor_id", titleKey: "sensor_name", site: "row" },
+        fields: [siteField, statusField("sensor_status", "Status"), lastSeen] },
+    ],
+  },
+  {
+    id: "findings", label: "Findings", pages: [
+      { id: "findings", label: "Findings", description: "Review stored findings, their evidence and recommended actions.",
+        read: { ...scoped, source: "findings-list", idKey: "finding_id", titleKey: "title" },
+        fields: [statusField("severity", "Severity"), statusField("status", "Status"), siteField, { key: "asset_id", label: "Asset" }, { key: "description", label: "Description", detail: true }, { key: "recommendation", label: "Recommendation", detail: true }],
+        blocked: { action: "Update finding", reason: operatorRequired } },
+      { id: "vulnerabilities", label: "Vulnerabilities", description: "Review vulnerability matches and affected components.",
+        read: { ...scoped, source: "vulnerabilities", idKey: "match_id", titleKey: "advisory_id" },
+        fields: [statusField("match_status", "Match"), { key: "asset_id", label: "Asset" }, { key: "component_id", label: "Component" }, siteField] },
+      { id: "approvals", label: "Approvals", description: "Review security decisions that require a human approver.",
+        fields: [], blocked: { action: "Open approval queue", reason: "An operator-scoped approval queue is required." } },
+    ],
+  },
+  {
+    id: "exposure", label: "Scoping & prioritization", pages: [
+      { id: "scope", label: "External scope", description: "Review scope records and their effective status for the selected site.",
+        read: { envelope: "items", paged: true, site: "required", source: "external-scopes", idKey: "scope_id", titleKey: "scope_value" },
+        fields: [{ key: "scope_type", label: "Type" }, statusField("effective_status", "Status"), statusField("integrity_state", "Integrity"), siteField],
+        blocked: { action: "Request or verify scope", reason: operatorRequired } },
+      { id: "prioritization", label: "Prioritization", description: "Review deterministic action bands and evidence factors.",
+        read: { ...scoped, source: "decisions", idKey: "finding_id", titleKey: "finding_rule_id" },
+        fields: [statusField("action_band", "Action band"), statusField("urgency", "Urgency"), statusField("exposure_state", "Exposure"), siteField] },
+      { id: "exposure", label: "Service exposure", description: "Review reachability evidence for individual services.",
+        fields: [], blocked: { action: "Open service exposure", reason: "An approved service exposure API and site-scoped operator session are required." } },
+    ],
+  },
+  {
+    id: "work", label: "Remediation & validation", pages: [
+      { id: "work-items", label: "Work items", description: "Review remediation ownership and progress by finding.",
+        read: { ...scoped, source: "work-items", idKey: "work_item_id", titleKey: "finding_id" },
+        fields: [statusField("work_status", "Status"), { key: "owner_label", label: "Owner" }, siteField, { key: "finding_id", label: "Finding ID", detail: true }],
+        blocked: { action: "Update work item", reason: operatorRequired } },
+      { id: "verification", label: "Awaiting verification", description: "Review completed work that still needs verification evidence.",
+        read: { ...scoped, source: "unverified", idKey: "finding_id" },
+        fields: [statusField("verification_state", "Verification"), { key: "work_item_id", label: "Work item" }, siteField],
+        blocked: { action: "Record verification", reason: operatorRequired } },
+    ],
+  },
+  {
+    id: "insights", label: "Insights", pages: [
+      { id: "metrics", label: "Outcome metrics", description: "Browse the versioned definitions used to measure program outcomes.",
+        read: { source: "metric-catalog", envelope: "metrics", idKey: "metric_id", titleKey: "display_name" },
+        fields: [{ key: "version", label: "Version" }, { key: "unit", label: "Unit" }, { key: "counting_grain", label: "Counts" }, { key: "time_semantics", label: "Time scope", detail: true }, { key: "description", label: "Definition", detail: true }] },
+      { id: "reports", label: "Reports", description: "Program reports and export history.",
+        fields: [], blocked: { action: "Generate report", reason: "A scoped report generation API is required. Inventory views can export their visible records." } },
+    ],
+  },
+  {
+    id: "operations", label: "Operations", pages: [
+      { id: "agents", label: "Agents", description: "Review endpoint agent enrollment and check-in status.",
+        read: { source: "collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
+        fields: [siteField, statusField("identity_status", "Identity"), statusField("credential_status", "Credential"), lastSeen],
+        blocked: { action: "Manage enrollment", reason: operatorRequired } },
+      { id: "advisor", label: "Advisor", description: "Ask about recorded OpenAssetWatch evidence.",
+        fields: [], blocked: { action: "Ask Advisor", reason: "Advisor needs an authorized server-side session for the requested evidence scope." } },
+      { id: "tools", label: "Tools", description: "Review available tools and their approved capabilities.",
+        fields: [], blocked: { action: "Open tool catalog", reason: "An operator-readable capability catalog is required." } },
+      { id: "knowledge", label: "Knowledge", description: "Find governed knowledge and evidence sources.",
+        fields: [], blocked: { action: "Browse knowledge", reason: "A scoped knowledge catalog API is required." } },
+    ],
+  },
+  {
+    id: "settings", label: "Settings", pages: [
+      { id: "preferences", label: "Preferences", description: "Set this browser’s display preferences.", fields: [] },
+      { id: "access", label: "Access", description: "Review account and site access.",
+        fields: [], blocked: { action: "Manage access", reason: "An account and site authorization service is required." } },
+    ],
+  },
+] satisfies { id: string; label: string; pages: WorkspacePage[] }[];
+
+export function workspacePages(section: string): WorkspacePage[] | undefined {
+  return workspaceSections.find(({ id }) => id === section)?.pages;
+}
+
+export function workspaceHref(scope: Scope, section: string, tab?: string) {
+  const query = new URLSearchParams(dashboardUrl(scope, { view: "overview" }).split("?")[1]);
+  if (tab) query.set("tab", tab);
+  return `/workspaces/${encodeURIComponent(section)}${query.size ? "?" + query.toString() : ""}`;
+}
+
+export const workspaceLimit = 50;
+export const maxWorkspaceOffset = 10_000;
+
+function record(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+function scalar(value: unknown): Cell {
+  return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? value : null;
+}
+
+export function inventoryPage(body: unknown, page: WorkspacePage, site: string) {
+  const def = page.read;
+  if (!def || !record(body)) throw new Error("Invalid workspace response");
+  const list = body[def.envelope];
+  if (!Array.isArray(list)) throw new Error("Invalid workspace response");
+  if (def.paged && (!Number.isSafeInteger(body.total) || Number(body.total) < list.length)) {
+    throw new Error("Invalid workspace total");
+  }
+  const rows = new Map<string, WorkspaceRow>();
+  for (const item of list) {
+    if (!record(item)) throw new Error("Invalid workspace row");
+    const key = item[def.idKey];
+    const rowSite = item.site_id;
+    if (typeof key !== "string" || !key || (def.site && typeof rowSite !== "string")) {
+      throw new Error("Invalid row identity");
+    }
+    if ((def.site && site && rowSite !== site) || (page.id === "agents" && item.agent_type !== "endpoint-agent")) continue;
+    const id = JSON.stringify([rowSite ?? null, key]);
+    if (rows.has(id)) continue;
+    const title = item[def.titleKey ?? def.idKey];
+    const cells = Object.fromEntries(page.fields.map(({ key }) => [
+      key, scalar(key === "owner_label" && record(item.owner) ? item.owner.label : item[key]),
+    ]));
+    rows.set(id, { id, key, title: typeof title === "string" && title.trim() ? title : key, cells });
+  }
+  return { rows: [...rows.values()], total: def.paged ? Number(body.total) : rows.size };
+}
+
+export function metricResult(value: unknown, metricId: string) {
+  if (!record(value) || value.metric_id !== metricId || typeof value.unit !== "string"
+    || typeof value.status !== "string" || !["measured", "partial", "not-measured", "unavailable"].includes(value.status)
+    || !record(value.total) || !(value.total.value === null || (typeof value.total.value === "number" && Number.isFinite(value.total.value)))
+    || !Array.isArray(value.status_reasons) || !value.status_reasons.every(reason => typeof reason === "string")) {
+    throw new Error("Invalid outcome metric response");
+  }
+  return { status: value.status, unit: value.unit, value: value.total.value, reasons: value.status_reasons as string[] };
+}
+
+export function browseRows(rows: WorkspaceRow[], query: string, field: string, direction: "asc" | "desc") {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const read = (row: WorkspaceRow) => field === "title" ? row.title : row.cells[field];
+  return rows.filter(({ title, cells }) => {
+    const text = [title, ...Object.values(cells)].join(" ").toLowerCase();
+    return terms.every(term => text.includes(term));
+  }).sort((a, b) => {
+    const left = read(a);
+    const right = read(b);
+    const order = typeof left === "number" && typeof right === "number"
+      ? left - right : String(left ?? "").localeCompare(String(right ?? ""), undefined, { numeric: true });
+    return (direction === "asc" ? order : -order) || a.id.localeCompare(b.id);
+  });
+}
+
+export function exportRows(rows: WorkspaceRow[], fields: WorkbenchField[]) {
+  function quote(value: Cell) {
+    const text = String(value ?? "");
+    const prefix = typeof value === "string" && /^(?:\s*[=+\-@]|[\t\r\n])/.test(text) ? "'" : "";
+    return `"${prefix}${text.replaceAll('"', '""')}"`;
+  }
+  return [["Record", ...fields.map(({ label }) => label)],
+    ...rows.map(row => [row.title, ...fields.map(({ key }) => row.cells[key] ?? null)]),
+  ].map(row => row.map(quote).join(",")).join("\r\n");
+}

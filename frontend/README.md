@@ -35,6 +35,10 @@ The header theme toggle saves your choice in this browser. The dashboard follows
 your system color scheme until you choose a theme. The sidebar and favicon share
 the official PNG in `public/brand/`.
 
+Use **More** to reach the operational workspaces. The
+[workspace coverage matrix](WORKSPACE_COVERAGE.md) records connected reads,
+table interactions and the remaining backend contracts.
+
 ## Reusable panel families
 
 `app/panel-families.tsx` contains the first six reusable, read-only panel
@@ -115,6 +119,11 @@ responses and a fixed clock to check cutoff boundaries, empty enrollment versus
 no matching status, keyboard activation, modal focus and Back restoration.
 It captures console errors, browser log errors and uncaught page exceptions.
 This does not validate a real backend or authorized session.
+
+With the validation API running, use `node tests/workspaces.browser.mjs` to
+check nested navigation, live site-scoped collector records, search, selection
+and drawer focus at both widths. The test defaults to `demo-lab`. Set
+`OAW_TEST_SITE` to select another lab site with collector records.
 
 For manual review, run `node tests/panel-fixture.mjs` from `frontend` and open
 `http://127.0.0.1:3410`. Press Tab and Enter to open the **Open findings**

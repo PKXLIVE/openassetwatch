@@ -1,0 +1,63 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { GET } from "../app/api/dashboard/[source]/route.ts";
+import { readScope } from "../lib/dashboard.ts";
+import { browseRows, exportRows, inventoryPage, workspaceHref, workspacePages } from "../lib/workspaces.ts";
+
+test("workspace navigation retains only established scope and selects known sections", () => {
+  const scope = readScope(new URLSearchParams("site=north%26west&range=7d&asOf=2026-11-30T12%3A00%3A00Z&view=findings&details=1"));
+  const url = new URL(workspaceHref(scope, "inventory", "software"), "http://localhost");
+  assert.equal(url.pathname, "/workspaces/inventory");
+  assert.deepEqual([...url.searchParams.keys()].sort(), ["asOf", "range", "site", "tab"]);
+  assert.equal(url.searchParams.get("site"), "north&west");
+  assert.ok(workspacePages("inventory").some(({ id }) => id === "software"));
+  assert.equal(workspacePages("__proto__"), undefined);
+});
+
+test("inventory scopes, deduplicates, sorts and CSV-escapes rows from live responses", () => {
+  const [page] = workspacePages("inventory");
+  const { rows } = inventoryPage({
+    assets: [
+      { asset_key: "a", asset_id: "a", site_id: "north", hostname: "Zulu" },
+      { asset_key: "b", asset_id: "b", site_id: "south", hostname: "Cross-site" },
+      { asset_key: "c", asset_id: "c", site_id: "north", hostname: '=SUM("1")' },
+      { asset_key: "a", asset_id: "a", site_id: "north", hostname: "Duplicate" },
+    ],
+  }, page, "north");
+  assert.deepEqual(rows.map(({ title }) => title), ["Zulu", '=SUM("1")']);
+  assert.deepEqual(browseRows(rows, "sum", "title", "asc").map(({ title }) => title), ['=SUM("1")']);
+  assert.deepEqual(browseRows(rows, "", "title", "asc").map(({ title }) => title), ['=SUM("1")', "Zulu"]);
+  assert.ok(exportRows(rows, page.fields).includes(`"'=SUM(""1"")"`));
+  assert.throws(() => inventoryPage({ assets: [{ hostname: "No site binding" }] }, page, "north"));
+});
+
+test("new workspace reads preserve upstream auth, bound pagination and reject unsafe request parameters", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => new Response("internal upstream text", { status: 401 }));
+  const read = (source, query) => GET(new Request(`http://localhost/api/dashboard/${source}?${query}`, {
+    headers: { "X-OpenAssetWatch-Admin-Token": "fake", Authorization: "Bearer fake", Cookie: "session=fake" },
+  }), { params: Promise.resolve({ source }) });
+  assert.equal((await read("external-scopes", "offset=0")).status, 400);
+  assert.equal((await read("software", "site=north&offset=-1")).status, 400);
+  assert.equal((await read("software", "site=north&url=https://example.invalid")).status, 400);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal((await read("software", "site=north&offset=50")).status, 401);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url.pathname, "/api/v1/components");
+  assert.deepEqual(Object.fromEntries(url.searchParams), { site_id: "north", limit: "50", offset: "50" });
+  assert.deepEqual([...options.headers.keys()], ["accept"]);
+  assert.equal(options.redirect, "error");
+});
+
+test("metric reads accept only canonical identifiers and complete UTC windows", async (t) => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({ status: "measured" }));
+  const read = query => GET(new Request(`http://localhost/api/dashboard/metric-result?${query}`), {
+    params: Promise.resolve({ source: "metric-result" }),
+  });
+  assert.equal((await read("metric=..%2Fadmin&site=north")).status, 400);
+  assert.equal((await read("metric=work.verified&start=2026-11-01T00%3A00%3A00.000Z")).status, 400);
+  assert.equal(fetch.mock.callCount(), 0);
+  assert.equal((await read("metric=work.verified&site=north")).status, 200);
+  const [url] = fetch.mock.calls[0].arguments;
+  assert.equal(url.pathname, "/api/v1/metrics/work.verified");
+  assert.equal(url.search, "?site_id=north");
+});

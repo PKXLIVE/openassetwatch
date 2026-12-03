@@ -1,0 +1,54 @@
+# Application workspace coverage
+
+**More** opens nested workspaces in the existing shell. Section links retain
+the selected site, date range and cutoff.
+
+| Workspace | Connected behavior | Read API | Remaining integration |
+| --- | --- | --- | --- |
+| Inventory | Asset, software, collector and sensor tables with search, sort, pagination, row details and CSV export | Control Tower assets, components, agents, hub sensors | Scoped service inventory and detail |
+| Findings | Findings and vulnerability matches with details, evidence context and finding links | Findings, vulnerability matches | Protected mutations, approval queue and decisions |
+| Scoping and prioritization | Site selection, scope status, deterministic decisions and finding links | External scope, finding decisions | Authorized scope changes, approval and service exposure reads |
+| Remediation and validation | Work-item list, unverified queue and links to source findings | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues |
+| Insights | Metric catalog and result drawer, including window or site scope and measurement state | Outcome metric catalog and results | Scoped report generation and report history |
+| Operations and settings | Endpoint identities, credential status and existing theme controls | Agent registry | Operator session, Advisor, tool and knowledge catalogs, access administration |
+| Deployment | Existing production build and loopback Control Tower integration | Fixed read-only adapter | Delegated authentication and server-enforced site scope before shared use |
+
+Backend-paged lists search and sort the retrieved page. Next and Previous
+fetch authoritative pages. CSV export is limited to shown or selected
+records. Unauthorized responses, empty collections and unavailable
+capabilities appear as distinct states.
+
+## Backend integration backlog
+
+- **Operator session and capabilities.** A server-verifiable session must carry
+  a stable actor ID, authorized site IDs and action permissions. Protected
+  APIs need site and object checks, CSRF protection for browser writes, and
+  distinct `401`, `403` and revision-conflict responses. Keep shared
+  administrative credentials server-side.
+- **Service inventory and exposure.** The scoped list needs
+  `{site_id, asset_id?, protocol?, limit, offset}` and returns
+  `{items: ServiceObservation[], total, offset, limit}`. Each observation
+  needs a stable ID, site and asset, transport, port, timestamp and provenance.
+  Return reachability separately with an as-of cutoff, reason codes and
+  evidence IDs.
+- **Scope, findings and work.** Connect the existing write contracts after
+  session authorization. Scope each command to its record and site, preserve
+  expected revisions, and attribute the actor in server-side audit history.
+  An approval queue needs `{site_id, state, assignee?, limit, offset}` and
+  returns items the actor can decide. Decisions need a reason, expected
+  revision and applicable expiry. Verification links baseline and follow-up
+  evidence. Work completion and finding resolution remain separate.
+- **Reports, Advisor and administration.** A report request needs a site,
+  date window and format. Return a scoped job ID and status before offering
+  any download. Advisor uses its evidence-bound query contract once an
+  authorized session is available. Tool and knowledge catalogs need stable
+  IDs, capability metadata and scope. Access settings need a verified account
+  and its effective permissions.
+
+## Validation and deployment
+
+Run the frontend tests, typecheck, build, and desktop and narrow browser
+checks. Exercise workspace navigation, filtering, selection, details and
+keyboard dismissal against the production frontend and validation API.
+Before enabling shared deployment, verify authorized and denied sessions,
+server-enforced site isolation, and protected write and rollback paths.

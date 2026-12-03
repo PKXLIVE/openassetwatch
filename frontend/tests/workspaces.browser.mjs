@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { existsSync } from "node:fs";
+import { mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+
+const frontend = fileURLToPath(new URL("../", import.meta.url));
+const api = process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000";
+const site = process.env.OAW_TEST_SITE ?? "demo-lab";
+const chromePath = process.env.CHROME_PATH ?? join(process.env.ProgramFiles ?? "", "Google", "Chrome", "Application", "chrome.exe");
+assert.ok(existsSync(chromePath), "Set CHROME_PATH to the installed Chrome executable.");
+assert.ok(existsSync(join(frontend, ".next/BUILD_ID")), "Run the production build first.");
+const agentsResponse = await fetch(new URL("/api/v1/agents", api));
+assert.equal(agentsResponse.status, 200, "Run against the live validation API.");
+const { agents } = await agentsResponse.json();
+const scoped = agents.filter(row => row.site_id === site);
+assert.ok(scoped.length, "The validation site must have collector records.");
+const expected = [...new Set(scoped.map(row => row.display_name || row.agent_id))];
+
+async function waitFor(check, label) {
+  for (let attempt = 0; attempt < 150; attempt++) {
+    const result = await check();
+    if (result) return result;
+    await delay(75);
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+const reservation = createServer();
+reservation.listen(0, "127.0.0.1");
+await once(reservation, "listening");
+const port = reservation.address().port;
+await new Promise(resolve => reservation.close(resolve));
+const origin = `http://127.0.0.1:${port}`;
+const tempRoot = await realpath(tmpdir());
+const profile = await mkdtemp(join(tempRoot, "oaw-workspace-browser-"));
+const failures = [];
+const unexpectedBrowserRequests = [];
+let chrome, next, ws;
+try {
+  const env = { ...process.env, OAW_API_ORIGIN: api };
+  delete env.OPENASSETWATCH_ADMIN_TOKEN;
+  next = spawn(process.execPath, [join(frontend, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "--port", String(port)],
+    { cwd: frontend, env, stdio: "ignore", windowsHide: true });
+  await waitFor(async () => {
+    if (next.exitCode !== null) throw new Error("Production frontend exited.");
+    try { return (await fetch(origin + "/api/dashboard/sites")).ok; } catch { return false; }
+  }, "production frontend");
+  chrome = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking",
+    "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
+  { stdio: "ignore", windowsHide: true });
+  const chromePort = await waitFor(async () => {
+    try { return Number((await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]); } catch { return false; }
+  }, "Chrome");
+  const targets = await (await fetch(`http://127.0.0.1:${chromePort}/json/list`)).json();
+  const target = targets.find(item => item.type === "page");
+  ws = new WebSocket(target.webSocketDebuggerUrl);
+  await once(ws, "open");
+  let nextId = 0;
+  const pending = new Map();
+  ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.id) {
+      const request = pending.get(message.id);
+      if (!request) return;
+      pending.delete(message.id);
+      if (message.error) request.reject(new Error(message.error.message));
+      else request.resolve(message.result);
+    } else if (message.method === "Runtime.exceptionThrown"
+      || (message.method === "Runtime.consoleAPICalled" && message.params.type === "error")) {
+      failures.push(message.method);
+    } else if (message.method === "Network.requestWillBeSent") {
+      const request = message.params.request;
+      if (request.url.startsWith(origin) && request.url.includes("/api/") &&
+        (request.method !== "GET" || Object.keys(request.headers).some(key => /^(authorization|x-openassetwatch-.*token)$/i.test(key)))) {
+        unexpectedBrowserRequests.push(request.method);
+      }
+    }
+  });
+  const call = (method, params = {}) => new Promise((resolve, reject) => {
+    const id = ++nextId;
+    pending.set(id, { resolve, reject });
+    ws.send(JSON.stringify({ id, method, params }));
+  });
+  const evaluate = async expression => {
+    const result = await call("Runtime.evaluate", { expression, returnByValue: true });
+    assert.ok(!result.exceptionDetails, "Browser expression failed.");
+    return result.result.value;
+  };
+  const key = async (name, code) => {
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...(name === "Enter" ? { text: "\r" } : {}) });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: name, windowsVirtualKeyCode: code });
+  };
+  const activate = async selector => {
+    await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+    await evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
+    await key("Enter", 13);
+  };
+  for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
+  const completed = [];
+  for (const width of [1280, 390]) {
+    await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
+    const asOf = new Date().toISOString();
+    const scope = new URLSearchParams({ site, range: "7d", asOf });
+    await call("Page.navigate", { url: `${origin}/?${scope}` });
+    await activate('button[aria-label="Browse workspaces"]');
+    await activate(".workspace-menu details:first-child summary");
+    await activate('.workspace-menu a[href*="tab=collectors"]');
+    await waitFor(() => evaluate('document.querySelector("h1")?.textContent === "Inventory" && !!document.querySelector(".workspace-table tbody tr")'), "live collector inventory");
+    const current = new URL(await evaluate("location.href"));
+    assert.equal(current.searchParams.get("site"), site);
+    assert.equal(current.searchParams.get("range"), "7d");
+    assert.equal(current.searchParams.get("asOf"), asOf);
+    const rendered = await evaluate('[...document.querySelectorAll(".workspace-record-link")].map(node => node.textContent)');
+    assert.deepEqual(rendered.sort(), expected.sort());
+    assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Workspace should fit its viewport.");
+
+    const search = '.workspace-controls input[type="search"]';
+    await evaluate(`document.querySelector(${JSON.stringify(search)}).focus()`);
+    await call("Input.insertText", { text: "oaw-browser-fixture-no-match-5985" });
+    await waitFor(() => evaluate('document.querySelector(".workspace-records")?.textContent.includes("No records match this filter.")'), "empty search state");
+    await activate(".workspace-controls button:last-child");
+    await waitFor(() => evaluate('Boolean(document.querySelector(".workspace-record-link"))'), "reset search");
+    await evaluate('document.querySelector(".workspace-table tbody input[type=checkbox]").click()');
+    assert.ok(await evaluate('document.querySelector(".workspace-actions").textContent.includes("Export selection")'));
+
+    await activate(".workspace-record-link");
+    await waitFor(() => evaluate('Boolean(document.querySelector("dialog.drawer[open]"))'), "record drawer");
+    assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), "Close details");
+    assert.ok(await evaluate('document.querySelector("dialog.drawer").textContent.includes("Last seen")'));
+    await key("Escape", 27);
+    await waitFor(() => evaluate('!document.querySelector("dialog.drawer")'), "Escape dismissal");
+    assert.equal(await evaluate('document.activeElement.matches(".workspace-record-link")'), true);
+    assert.equal(await evaluate("Boolean(document.querySelector('[data-nextjs-dialog]'))"), false);
+    completed.push(width);
+  }
+  assert.deepEqual(unexpectedBrowserRequests, []);
+  assert.deepEqual(failures, []);
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, search/reset, selection, drawer focus and Escape" }));
+} finally {
+  ws?.close();
+  chrome?.kill();
+  next?.kill();
+  await delay(700);
+  const resolved = await realpath(profile);
+  assert.equal(dirname(resolved), tempRoot);
+  assert.ok(resolved.startsWith(join(tempRoot, "oaw-workspace-browser-")));
+  await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+}
