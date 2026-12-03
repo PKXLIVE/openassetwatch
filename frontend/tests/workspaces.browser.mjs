@@ -17,10 +17,57 @@ const chromePath = process.env.CHROME_PATH ?? join(process.env.ProgramFiles ?? "
 assert.ok(existsSync(chromePath), "Set CHROME_PATH to the installed Chrome executable.");
 assert.ok(existsSync(join(frontend, ".next/BUILD_ID")), "Run the production build first.");
 
+let operatorFixtureEnabled = false;
+let operatorFixtureExpired = false;
+let temporaryPassword = true;
+async function operatorFixture(request, path, response) {
+  const instant = seconds => new Date(Date.now() + seconds * 1000).toISOString();
+  const active = request.headers.cookie?.includes("__Host-oaw_session=operator-fixture");
+  const session = {
+    account: { operator_id: `opr_${"4".repeat(32)}`, username: "fixture-operator", display_name: "Fixture operator", must_change_password: temporaryPassword },
+    administrator: false, global_permissions: [], sites: [{ site_id: site, name: "Fixture site", role: "viewer", permissions: ["inventory.read"] }],
+    csrf_token: "session-csrf-fixture", authenticated_at: instant(0), idle_expires_at: instant(1800), expires_at: instant(28800),
+  };
+  const cookie = (name, value, extra = "") => `${name}=${value}; Secure; HttpOnly; SameSite=Strict; Path=/${extra}`;
+  const reply = (status, body, headers = {}) => {
+    response.writeHead(status, { "Content-Type": "application/json", ...headers });
+    response.end(body ? JSON.stringify(body) : undefined);
+  };
+  if (request.headers["x-openassetwatch-admin-token"] || request.headers.authorization) return reply(400, { code: "ambiguous_principal" });
+  if (path.endsWith("/session")) return active ? reply(200, session)
+    : reply(401, { code: operatorFixtureExpired ? "session_expired" : "authentication_required" });
+  if (path.endsWith("/login-challenge")) return reply(200, { login_token: "challenge-csrf-fixture", expires_at: instant(60) },
+    { "Set-Cookie": cookie("__Host-oaw_login", "challenge-fixture") });
+  if (request.method !== "POST" || request.headers.origin !== origin) return reply(403, { code: "csrf_failed" });
+  if (path.endsWith("/login")) {
+    if (!request.headers.cookie?.includes("__Host-oaw_login=challenge-fixture") || request.headers["x-openassetwatch-csrf"] !== "challenge-csrf-fixture") {
+      return reply(403, { code: "csrf_failed" });
+    }
+    const chunks = await Array.fromAsync(request);
+    const { username, password } = JSON.parse(Buffer.concat(chunks).toString());
+    if (username !== "fixture-operator" || password !== "fixture-password") return reply(401, { code: "invalid_credentials" });
+    return reply(200, session, { "Set-Cookie": [cookie("__Host-oaw_session", "operator-fixture"), cookie("__Host-oaw_login", "", "; Max-Age=0")] });
+  }
+  if (!active || request.headers["x-openassetwatch-csrf"] !== "session-csrf-fixture") return reply(403, { code: "csrf_failed" });
+  if (path.endsWith("/password")) {
+    const chunks = await Array.fromAsync(request);
+    const { current_password, new_password } = JSON.parse(Buffer.concat(chunks).toString());
+    if (current_password !== "fixture-password" || new_password !== "fixture-new-password") return reply(401, { code: "invalid_credentials" });
+    temporaryPassword = false;
+    return reply(200, { ...session, account: { ...session.account, must_change_password: false } });
+  }
+  if (path.endsWith("/logout")) return reply(204, undefined, { "Set-Cookie": cookie("__Host-oaw_session", "", "; Max-Age=0") });
+  return reply(404, { detail: "Unknown fixture route" });
+}
+
 async function startFixtureApi() {
   const observed = new Date().toISOString();
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
+    if (operatorFixtureEnabled && path.startsWith("/api/v1/auth/")) {
+      void operatorFixture(request, path, response).catch(() => { response.writeHead(502); response.end(); });
+      return;
+    }
     const sources = {
       "/ready": { status: "ready", service: "openassetwatch-control-tower", schema_state: "ready" },
       "/api/v1/sites": { sites: [{ site_id: site, name: "Fixture site" }, { site_id: "another-fixture-site", name: "Other fixture site" }] },
@@ -129,8 +176,9 @@ try {
       failures.push(message.method);
     } else if (message.method === "Network.requestWillBeSent") {
       const request = message.params.request;
+      const approvedFixturePost = operatorFixtureEnabled && request.method === "POST" && /^\/api\/operator\/(login|password|logout)$/.test(new URL(request.url).pathname);
       if (request.url.startsWith(origin) && request.url.includes("/api/") &&
-        (request.method !== "GET" || Object.keys(request.headers).some(key => /^(authorization|x-openassetwatch-.*token)$/i.test(key)))) {
+        ((request.method !== "GET" && !approvedFixturePost) || Object.keys(request.headers).some(key => /^(authorization|x-openassetwatch-.*token)$/i.test(key)))) {
         unexpectedBrowserRequests.push(request.method);
       }
     } else if (message.method === "Fetch.requestPaused") {
@@ -336,12 +384,44 @@ try {
       await call("Page.navigate", { url: `${origin}/workspaces/work?${new URLSearchParams({ site, tab: "work-items" })}` });
       await waitFor(() => evaluate('document.querySelector(".workspace-access-message")?.textContent.includes("Access denied for this operation.")'), "403 permission guidance");
       assert.ok(await evaluate('document.querySelector(".workspace-access-message a").href.includes("tab=access")'));
+
+      operatorFixtureEnabled = true;
+      operatorFixtureExpired = false;
+      temporaryPassword = true;
+      await call("Page.navigate", { url: `${origin}/workspaces/settings?${new URLSearchParams({ site, tab: "account" })}` });
+      const fill = async (name, value) => {
+        const selector = `.operator-settings input[name="${name}"]`;
+        await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), `${name} field`);
+        await evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
+        await call("Input.insertText", { text: value });
+      };
+      await fill("username", "fixture-operator");
+      await fill("password", "fixture-password");
+      await activate('.operator-settings form button[type="submit"]');
+      await waitFor(() => evaluate('document.querySelector(".operator-settings").textContent.includes("Fixture operator")'), "signed-in fixture identity");
+      assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
+      await fill("current_password", "fixture-password");
+      await fill("new_password", "fixture-new-password");
+      await activate('.operator-settings form button[type="submit"]');
+      await waitFor(() => evaluate('document.querySelector(".operator-settings").textContent.includes("Password changed.")'), "forced password change");
+      await activate('.operator-settings a[href*="tab=access"]');
+      await waitFor(() => evaluate('document.querySelector(".operator-grants")?.textContent.includes("inventory.read")'), "authorized site grants");
+      assert.equal(await evaluate('document.querySelector(".operator-grants").textContent.includes("Other fixture site")'), false);
+      await activate('.operator-settings a[href*="tab=account"]');
+      await activate('.operator-settings .workspace-controls button:last-of-type:not(:disabled)');
+      await activate('dialog .workspace-controls button:first-child');
+      await waitFor(() => evaluate('document.querySelector(".operator-settings").textContent.includes("Signed out.")'), "explicit sign-out");
+      assert.equal(await evaluate('Boolean(document.querySelector(".operator-settings dl"))'), false);
+      operatorFixtureExpired = true;
+      await call("Page.navigate", { url: `${origin}/workspaces/settings?${new URLSearchParams({ site, tab: "account" })}` });
+      await waitFor(() => evaluate('document.querySelector(".operator-settings").textContent.includes("Your operator session expired.")'), "expired-session message without a retained cookie");
+      operatorFixtureEnabled = false;
     }
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access, and fixture-backed denial and readiness" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access, and fixture auth/denial/readiness" }));
 } finally {
   ws?.close();
   chrome?.kill();

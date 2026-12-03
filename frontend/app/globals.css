@@ -459,6 +459,10 @@ tr:hover td { background: var(--interactive-hover); }
 .workspace-actions p { margin-right: auto; }
 .workspace-access-message { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 .operator-settings .muted { margin-top: 5px; }
+.operator-credentials, .operator-notice { margin: 12px 0; }
+.operator-settings .workspace-controls { margin-top: 12px; }
+.operator-grants { padding-inline-start: 20px; overflow-wrap: anywhere; }
+.operator-grants li + li { margin-top: 6px; }
 .workspace-pagination { justify-content: flex-end; margin-top: 12px; }
 .workspace-controls:has(label) > button { align-self: end; }
 .workspace-sort { min-height: 44px; border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }

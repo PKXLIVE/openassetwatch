@@ -31,8 +31,8 @@ Account menu. The site selector provides display context for the full inventory
 response. Server-side tenant and site authorization is required before a shared
 deployment. The shell forwards neither browser credentials nor cookies.
 Protected reads link to Account when sign-in is required and to Access when
-permission is denied. The [operator integration handoff](OPERATOR_INTEGRATION.md)
-records the proposed backend contract. The [deployment readiness guide](DEPLOYMENT_READINESS.md)
+permission is denied. The [operator integration guide](OPERATOR_INTEGRATION.md)
+summarizes the accepted contracts and checkpoint boundaries. The [deployment readiness guide](DEPLOYMENT_READINESS.md)
 describes the frontend readiness probe and the protected lab refresh sequence.
 
 The header theme toggle saves your choice in this browser. The dashboard follows
