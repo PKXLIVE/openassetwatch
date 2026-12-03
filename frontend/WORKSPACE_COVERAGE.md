@@ -1,15 +1,16 @@
 # Application workspace coverage
 
-The desktop sidebar exposes expandable workspace sections directly. The
+The desktop sidebar exposes expandable workspace sections directly. Existing
+dashboard links sit alongside the matching workspace views. The
 compact rail and mobile bar open the same sections in a left-side navigation
 drawer. Section links retain the selected site, date range and cutoff.
 
 | Workspace | Connected behavior | Read API | Remaining integration | Validation |
 | --- | --- | --- | --- | --- |
 | Inventory | Asset, software, collector and sensor tables with search, sort, pagination, row details and CSV export | Control Tower assets, components, agents, hub sensors | Scoped service inventory and detail | Live collector scope and details, route and projection tests |
-| Findings | Findings and vulnerability matches with details, evidence context and finding links | Findings, vulnerability matches | Protected mutations, approval queue and decisions | Live authorization denial, browser fixture for filters and paging |
-| Scoping and prioritization | Site selection, scope status, deterministic decisions and finding links | External scope, finding decisions | Authorized scope changes, approval and service exposure reads | Route and local draft tests, live scoped results pending |
-| Remediation and validation | Work-item list, unverified queue and links to source findings | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues | Adapter tests, live authorized results pending |
+| Findings | Findings and vulnerability matches with details, quick views and shareable filters | Findings, vulnerability matches | Protected mutations, approval queue and decisions | Authorization denial, browser fixtures for filters, paging and shareable views |
+| Scoping and prioritization | Site selection, scope expiry and evidence reference, deterministic decision reasons | External scope, finding decisions | Authorized scope changes, approval and service exposure reads | Route and local draft tests, live scoped results pending |
+| Remediation and validation | Work-item list, verification quick views, before/after and resolution evidence, source finding links | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues | Adapter and fixture-backed evidence tests, live authorized results pending |
 | Insights | Metric catalog and result drawer, including window or site scope and measurement state | Outcome metric catalog and results | Scoped report generation and report history | Browser fixtures for UTC windows and measured zero, local report draft checks |
 | Operations and settings | Endpoint identities, credential status and existing theme controls | Agent registry | Operator session, Advisor, tool and knowledge catalogs, access administration | Live registry, existing theme checks |
 | Deployment | Existing production build and loopback Control Tower integration | Fixed read-only adapter | Delegated authentication and server-enforced site scope before shared use | Production build and loopback smoke tests |
@@ -17,6 +18,8 @@ drawer. Section links retain the selected site, date range and cutoff.
 Backend-paged lists search and sort the retrieved page. Next and Previous
 fetch authoritative pages. Type, severity, status, known exploitation and
 action-band filters apply before pagination where the source supports them.
+Quick views and copied links retain the selected server filters and site.
+Shared links omit the page number, local search, sorting and row selection.
 CSV export is limited to shown or selected
 records. Unauthorized responses, empty collections and unavailable
 capabilities appear as distinct states.
@@ -67,7 +70,9 @@ checks. Exercise workspace navigation, filtering, selection, details and
 keyboard dismissal against the production frontend and validation API.
 Check that the deployed API includes the external-scope list, verification
 queue and outcome metrics routes available in the repository. Older validation
-images can return `404` for these routes. Use an authenticated deployment of
-those contracts to verify live results.
+source mounts can return `404` for these routes even when the image is reused.
+All three API and PostgreSQL suites passed against the worktree source. The
+browser fixture suite exercises the UI independently of that deployment. Use
+an authenticated deployment of those contracts to verify live results.
 Before enabling shared deployment, verify authorized and denied sessions,
 server-enforced site isolation, and protected write and rollback paths.

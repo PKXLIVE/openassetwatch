@@ -32,3 +32,41 @@ const filters: Record<string, readonly WorkspaceFilter[]> = {
 export function workspaceFilters(source?: string): readonly WorkspaceFilter[] {
   return source && Object.hasOwn(filters, source) ? filters[source] : [];
 }
+
+const quickViews: Record<string, readonly { label: string; query: string }[]> = {
+  "findings-list": [
+    { label: "All findings", query: "" },
+    { label: "Active", query: "status=active" },
+    { label: "Acknowledged", query: "status=acknowledged" },
+    { label: "Resolved", query: "status=resolved" },
+  ],
+  vulnerabilities: [
+    { label: "All matches", query: "" },
+    { label: "Known exploited", query: "known_exploited=true" },
+    { label: "Affected", query: "match_status=affected" },
+    { label: "Fixed", query: "match_status=fixed" },
+  ],
+  unverified: [
+    { label: "All pending", query: "" },
+    { label: "Awaiting evidence", query: "verification_state=awaiting-evidence" },
+    { label: "Manual review", query: "verification_state=manual-review-required" },
+  ],
+};
+
+export function workspaceQuickViews(source: string) {
+  return Object.hasOwn(quickViews, source) ? quickViews[source] : [];
+}
+
+export function workspaceFilterQuery(source: string | undefined, params: Pick<URLSearchParams, "getAll">) {
+  const query = new URLSearchParams();
+  for (const { key, values } of workspaceFilters(source)) {
+    const input = params.getAll(key);
+    if (input.length === 1 && values.includes(input[0])) query.set(key, input[0]);
+  }
+  return query.toString();
+}
+
+export function workspaceViewHref(baseHref: string, filters: string) {
+  if (!filters) return baseHref;
+  return `${baseHref}${baseHref.includes("?") ? "&" : "?"}${filters}`;
+}

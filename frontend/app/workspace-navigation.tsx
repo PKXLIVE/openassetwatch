@@ -2,16 +2,23 @@
 
 import Link from "next/link";
 import { useId, useState } from "react";
-import type { Scope } from "../lib/dashboard";
+import { dashboardUrl, type Scope } from "../lib/dashboard";
 import { workspaceHref, workspaceSections } from "../lib/workspaces";
 
 const sectionIcons: Record<string, string> = {
   inventory: "◇", findings: "⚑", exposure: "◎", work: "☷", insights: "▥", operations: "⌁", settings: "⚙",
 };
 
-export function WorkspaceNavigation({ scope, active, className, onNavigate }: {
+const dashboardLinks: Record<string, readonly { label: string; view: Scope["view"] }[]> = {
+  inventory: [{ label: "Asset overview", view: "assets" }, { label: "Sites", view: "sites" }, { label: "Collector health", view: "collectors" }],
+  findings: [{ label: "Finding overview", view: "findings" }],
+};
+
+export function WorkspaceNavigation({ scope, view, active, findingTotal, className, onNavigate }: {
   scope: Scope;
+  view: Scope["view"];
   active?: { section: string; tab: string };
+  findingTotal?: number;
   className: string;
   onNavigate?: () => void;
 }) {
@@ -20,7 +27,9 @@ export function WorkspaceNavigation({ scope, active, className, onNavigate }: {
 
   return <div className={`workspace-navigation-tree ${className}`}>
     {workspaceSections.map(section => {
-      const currentSection = section.id === active?.section;
+      const shortcuts = dashboardLinks[section.id] ?? [];
+      const activeShortcut = active ? undefined : shortcuts.find(link => link.view === view)?.view;
+      const currentSection = section.id === active?.section || activeShortcut !== undefined;
       const open = expanded[section.id] ?? currentSection;
       const sectionId = `${id}-${section.id}`;
       return <div className="workspace-navigation-section" key={section.id}>
@@ -28,14 +37,20 @@ export function WorkspaceNavigation({ scope, active, className, onNavigate }: {
           aria-expanded={open} data-current-section={currentSection || undefined}
           onClick={() => setExpanded(previous => ({ ...previous, [section.id]: !open }))}>
           <span className="nav-icon" aria-hidden="true">{sectionIcons[section.id]}</span>
-          <span>{section.label}</span><span className="workspace-navigation-chevron" aria-hidden="true">›</span>
+          <span>{section.label}</span>
+          {section.id === "findings" && findingTotal !== undefined && <span className="nav-count">{findingTotal.toLocaleString()}</span>}
+          <span className="workspace-navigation-chevron" aria-hidden="true">›</span>
         </button>
         <ul className="workspace-navigation-links" id={sectionId} hidden={!open}>
           {section.pages.map(page => <li key={page.id}>
             <Link href={workspaceHref(scope, section.id, page.id)} prefetch={false} title={page.label}
-              aria-current={currentSection && active?.tab === page.id ? "page" : undefined} onClick={onNavigate}>
+              aria-current={currentSection && active?.tab === page.id ? "page" : undefined} onNavigate={onNavigate}>
               {page.label}
             </Link>
+          </li>)}
+          {shortcuts.map(link => <li key={link.view}>
+            <Link href={dashboardUrl(scope, { view: link.view })} prefetch={false} title={link.label}
+              aria-current={activeShortcut === link.view ? "page" : undefined} onNavigate={onNavigate}>{link.label}</Link>
           </li>)}
         </ul>
       </div>;

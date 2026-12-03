@@ -137,6 +137,12 @@ try {
         body = findingsFixture(searchParams);
       } else if (source === "metric-catalog") {
         body = { metrics: [{ metric_id: "work.verified", display_name: "Browser metric fixture", time_semantics: "window" }] };
+      } else if (source === "unverified") {
+        body = { total: 1, items: [{ finding_id: "Verification fixture", site_id: site, verification_state: "evidence-stale",
+          collection_completeness: "partial", ruleset_version: "oaw.verification.rules.v1",
+          reasons: [{ code: "EVIDENCE_STALE", explanation: "Follow-up evidence is outside the accepted time window." }],
+          before_evidence_references: [{ evidence_ref: "fixture:baseline", evidence_type: "component", freshness: "fresh" }],
+          after_evidence_references: [{ evidence_ref: "fixture:follow-up", evidence_type: "component", freshness: "stale" }] }] };
       } else {
         body = metricFixture(searchParams);
       }
@@ -172,7 +178,8 @@ try {
     await writeFile(join(screenshots, `${name}-${width}.png`), Buffer.from(data, "base64"));
   };
   for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
-  await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result"].map(
+  await call("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
+  await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result", "unverified"].map(
     source => ({ urlPattern: `${origin}/api/dashboard/${source}*` }),
   ) });
   const completed = [];
@@ -182,6 +189,12 @@ try {
     const scope = new URLSearchParams({ site, range: "7d", asOf });
     await call("Page.navigate", { url: `${origin}/?${scope}` });
     const sections = width === 390 ? ".workspace-navigation-drawer" : ".workspace-navigation-desktop";
+    if (width === 1280) {
+      await waitFor(() => evaluate('document.querySelectorAll(".workspace-navigation-desktop button").length === 7'), "seven direct sections");
+      assert.equal(await evaluate(`Array.from(document.querySelectorAll(".workspace-navigation-desktop button"))
+        .every(button => button.getBoundingClientRect().bottom <= document.querySelector(".sidebar").getBoundingClientRect().bottom)`), true,
+      "Every collapsed desktop section should fit in the first sidebar viewport.");
+    }
     if (width === 390) {
       await activate('button[aria-label="Open navigation"]');
       assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), "Close navigation");
@@ -194,6 +207,7 @@ try {
     assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(inventoryLink)})?.getClientRects().length)`), false);
     await activate(inventoryToggle);
     assert.equal(await evaluate(`document.querySelector(${JSON.stringify(inventoryToggle)}).getAttribute("aria-expanded")`), "true");
+    assert.equal(await evaluate(`Boolean(document.querySelector('${sections} a[title="Asset overview"]')?.getClientRects().length)`), true);
     await capture("expanded-sidebar", width);
     await activate(inventoryLink);
     await waitFor(() => evaluate('document.querySelector("h1")?.textContent === "Inventory" && !!document.querySelector(".workspace-table tbody tr")'), "live collector inventory");
@@ -255,9 +269,33 @@ try {
     })()`);
     await hasRecord("Browser fixture resolved 0");
     assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0", status: "resolved" });
+    assert.equal(new URL(await evaluate("location.href")).searchParams.get("status"), "resolved");
+    assert.equal(await evaluate('document.querySelector(".workspace-quick-views [aria-current]").textContent'), "Resolved");
+    await activate('.workspace-quick-views a[href*="status=active"]');
+    await hasRecord("Browser fixture active 0");
+    assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0", status: "active" });
+    await evaluate("history.back()");
+    await hasRecord("Browser fixture resolved 0");
+    await activate(".workspace-controls button:nth-last-child(3)");
+    await waitFor(() => evaluate('document.querySelector(".workspace-records").textContent.includes("Filtered view link copied.")'), "clipboard confirmation");
+    const clipboard = await call("Runtime.evaluate", { expression: "navigator.clipboard.readText()", awaitPromise: true, returnByValue: true });
+    const copied = new URL(clipboard.result.value);
+    assert.equal(copied.searchParams.get("status"), "resolved");
+    assert.equal(copied.searchParams.get("site"), site);
+    await capture("findings-quick-view", width);
     await activate(".workspace-controls button:last-child");
     await hasRecord("Browser fixture active 0");
     assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0" });
+
+    await call("Page.navigate", { url: `${origin}/workspaces/work?${new URLSearchParams({ site, tab: "verification" })}` });
+    await hasRecord("Verification fixture");
+    await activate(".workspace-record-link");
+    await activate(".workspace-review summary");
+    assert.ok(await evaluate('document.querySelector(\'.workspace-review [aria-label="Recorded reasons"]\').innerText.includes("EVIDENCE_STALE")'));
+    assert.ok(await evaluate('document.querySelector(\'.workspace-review [aria-label="Before the report"]\').innerText.includes("fixture:baseline")'));
+    assert.ok(await evaluate('document.querySelector(\'.workspace-review [aria-label="After the report"]\').innerText.includes("stale")'));
+    await evaluate('document.querySelector(".workspace-review").scrollIntoView({ block: "start" })');
+    await capture("verification-evidence", width);
 
     await call("Page.navigate", { url: `${origin}/workspaces/insights?${scope}` });
     await hasRecord("Browser metric fixture");
@@ -265,11 +303,12 @@ try {
     await waitFor(() => evaluate('document.querySelector(".workspace-reading")?.textContent.includes("0 findings")'), "measured zero in metric drawer");
     assert.deepEqual(await evaluate('[...document.querySelectorAll(".workspace-reading time")].map(time => time.dateTime)'),
       [new Date(Date.parse(asOf) - 7 * 24 * 60 * 60 * 1000).toISOString(), asOf, asOf]);
+    await capture("metric-details", width);
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, current links, compact and mobile navigation, scoped records, authorization denial, search/reset, selection, drawer focus, Escape, local draft validation, and fixture-backed filters and metric windows" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, current links, compact and mobile navigation, scoped records, authorization denial, search/reset, selection, drawer focus, Escape, local draft validation, quick-view history and copy, evidence review and metric windows" }));
 } finally {
   ws?.close();
   chrome?.kill();

@@ -5,8 +5,8 @@ import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useState } from "react";
 import type { Site } from "../../lib/contracts";
 import { dashboardUrl, hour, ranges, readScope, timestamp, type Scope } from "../../lib/dashboard";
-import { browseRows, exportRows, inventoryPage, maxWorkspaceOffset, metricResult, workspaceHref, workspaceLimit, workspaceSections, type WorkbenchField, type WorkspacePage, type WorkspaceRow } from "../../lib/workspaces";
-import { workspaceFilters } from "../../lib/workspace-filters";
+import { browseRows, exportRows, inventoryPage, maxWorkspaceOffset, metricResult, workspaceHref, workspaceLimit, workspaceSections, type WorkbenchField, type WorkspacePage, type WorkspaceReview, type WorkspaceRow } from "../../lib/workspaces";
+import { workspaceFilterQuery, workspaceFilters, workspaceQuickViews, workspaceViewHref } from "../../lib/workspace-filters";
 import { workflowDrafts } from "../../lib/workflow-drafts";
 import { AppShell } from "../app-shell";
 import { DetailDrawer } from "../detail-drawer";
@@ -37,6 +37,27 @@ function UnavailableAction({ blocked }: { blocked: NonNullable<WorkspacePage["bl
 function UtcTime({ milliseconds }: { milliseconds: number }) {
   const date = new Date(milliseconds);
   return <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { timeZone: "UTC", timeZoneName: "short" })}</time>;
+}
+
+function EvidenceReview({ review }: { review: WorkspaceReview }) {
+  return <details className="workspace-review">
+    <summary>Review evidence</summary>
+    {review.reasons.length > 0 && <section aria-label="Recorded reasons">
+      <h3>Recorded reasons</h3>
+      <ul>{review.reasons.map(({ code, explanation }, index) => <li key={`${code}:${index}`}><strong>{code}</strong><p>{explanation}</p></li>)}</ul>
+    </section>}
+    {review.groups.map(({ label, items }) => <section key={label} aria-label={label}>
+      <h3>{label}</h3>
+      {items.length === 0 ? <p className="muted">No evidence references were returned.</p> : <ul>
+        {items.map(({ reference, type, freshness, observedAt, summary }, index) => <li key={`${reference}:${index}`}>
+          <strong>{reference}</strong>
+          <p>{type ?? "Type unknown"} · {display({ key: "freshness", label: "Freshness", format: "status" }, freshness)}</p>
+          {observedAt && <p>Observed {display({ key: "observed_at", label: "Observed", format: "date" }, observedAt)}</p>}
+          {summary && <p>{summary}</p>}
+        </li>)}
+      </ul>}
+    </section>)}
+  </details>;
 }
 
 function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
@@ -78,22 +99,23 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
   </section>;
 }
 
-function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }) {
+function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: WorkspacePage; scope: Scope; baseHref: string; filterQuery: string }) {
   const site = scope.site;
+  const router = useRouter();
   const [loaded, setLoaded] = useState<Loaded>();
   const [revision, setRevision] = useState(0);
-  const [offset, setOffset] = useState(0);
+  const [pagination, setPagination] = useState({ filters: "", offset: 0 });
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState({ field: "title", direction: "asc" as "asc" | "desc" });
   const [localStatus, setLocalStatus] = useState("");
-  const [remoteFilters, setRemoteFilters] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [detail, setDetail] = useState<WorkspaceRow>();
   const [notice, setNotice] = useState("");
   const read = page.read;
   const required = read?.site === "required" && !site;
+  const offset = pagination.filters === filterQuery ? pagination.offset : 0;
   const remoteOffset = read?.paged ? offset : 0;
-  const filterQuery = new URLSearchParams(Object.entries(remoteFilters).filter(([, value]) => value)).toString();
+  const remoteFilters = new URLSearchParams(filterQuery);
   const requestKey = JSON.stringify([page.id, site, remoteOffset, filterQuery, revision]);
 
   useEffect(() => {
@@ -115,6 +137,8 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
   }, [page, read, required, site, remoteOffset, filterQuery, requestKey]);
 
   if (!read || required) return <p className="message">Select a site to review external scope.</p>;
+  const quickViews = workspaceQuickViews(read.source);
+  const filterFields = workspaceFilters(read.source);
   const result = loaded?.key === requestKey ? loaded.result : undefined;
   const columns = page.fields.filter(field => !field.detail);
   const status = read.paged ? undefined : columns.find(field => field.format === "status");
@@ -126,6 +150,10 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
   const visible = read.paged ? rows : rows.slice(offset, offset + workspaceLimit);
   const total = available ? (read.paged ? available.total : rows.length) : 0;
   const selectedRows = visible.filter(row => selected.has(row.id));
+
+  function setOffset(next: number) {
+    setPagination({ filters: filterQuery, offset: next });
+  }
 
   function resetSelection() {
     setSelected(new Set());
@@ -141,6 +169,24 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
     setQuery(value);
     if (!read?.paged) setOffset(0);
     resetSelection();
+  }
+
+  function selectFilter(key: string, value: string, source: string) {
+    if (value) remoteFilters.set(key, value);
+    else remoteFilters.delete(key);
+    const nextFilter = workspaceFilterQuery(source, remoteFilters);
+    paginate(0);
+    router.push(workspaceViewHref(baseHref, nextFilter), { scroll: false });
+  }
+
+  async function copyView() {
+    try {
+      const url = new URL(workspaceViewHref(baseHref, filterQuery), window.location.origin);
+      await navigator.clipboard.writeText(url.href);
+      setNotice("Filtered view link copied.");
+    } catch {
+      setNotice("Clipboard unavailable. Copy the view URL from the address bar.");
+    }
   }
 
   function sortBy(field: string) {
@@ -170,15 +216,17 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
   }
 
   return <section className="panel panel-pad workspace-records" aria-label={page.label}>
+    {quickViews.length > 0 && <nav className="workspace-quick-views" aria-label="Quick views">
+      {quickViews.map(view => <Link key={view.label} href={workspaceViewHref(baseHref, view.query)}
+        prefetch={false} scroll={false} aria-current={filterQuery === view.query ? "true" : undefined}
+        onNavigate={() => paginate(0)}>{view.label}</Link>)}
+    </nav>}
     <div className="workspace-controls">
       <label><span>{read.paged ? "Search this page" : "Search records"}</span>
         <input type="search" maxLength={160} value={query} onChange={event => updateSearch(event.currentTarget.value)} /></label>
-      {workspaceFilters(read.source).map(({ key, label, values }) => <label key={key}><span>{label}</span>
-        <select name={key} value={remoteFilters[key] ?? ""} onChange={event => {
-          setRemoteFilters({ ...remoteFilters, [key]: event.currentTarget.value });
-          setOffset(0);
-          resetSelection();
-        }}><option value="">Any</option>{values.map(value => <option key={value} value={value}>
+      {filterFields.map(({ key, label, values }) => <label key={key}><span>{label}</span>
+        <select name={key} value={remoteFilters.get(key) ?? ""} onChange={event => selectFilter(key, event.currentTarget.value, read.source)}>
+          <option value="">Any</option>{values.map(value => <option key={value} value={value}>
           {value === "true" ? "Yes" : value === "false" ? "No" : value.replace(/[-_]/g, " ")}
         </option>)}</select></label>)}
       {status && <label><span>{status.label}</span><select value={visibleFilter} onChange={event => {
@@ -188,9 +236,13 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
       }}>
         <option value="">Any</option>{options.map(option => <option key={option} value={option}>{option.replaceAll("-", " ")}</option>)}
       </select></label>}
+      {filterFields.length > 0 && <button className="shell-control workspace-button" type="button" onClick={copyView}>Copy view link</button>}
       <button className="shell-control workspace-button" type="button" onClick={() => { setRevision(revision + 1); resetSelection(); }}>Refresh</button>
       <button className="shell-control workspace-button" type="button" disabled={!query && !localStatus && !filterQuery && sort.field === "title" && sort.direction === "asc" && !offset}
-        onClick={() => { setQuery(""); setLocalStatus(""); setRemoteFilters({}); setOffset(0); setSort({ field: "title", direction: "asc" }); resetSelection(); }}>Reset</button>
+        onClick={() => {
+          setQuery(""); setLocalStatus(""); setSort({ field: "title", direction: "asc" }); paginate(0);
+          if (filterQuery) router.push(baseHref, { scroll: false });
+        }}>Reset</button>
     </div>
     {!result && <p className="message" role="status">Loading records…</p>}
     {result && "error" in result && <p className="message" role="status">{result.error === 401 || result.error === 403
@@ -207,7 +259,6 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
           {selectedRows.length ? "Export selection" : "Export shown"}
         </button>
       </div>
-      {notice && <p className="muted" role="status">{notice}</p>}
       {visible.length ? <div className="table-scroll" tabIndex={0} role="region" aria-label={`${page.label} results`}>
         <table className="workspace-table"><thead><tr>
           <th scope="col"><input type="checkbox" aria-label="Select all shown records" checked={selectedRows.length === visible.length}
@@ -234,12 +285,14 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
         {read.paged && offset >= maxWorkspaceOffset && <span className="muted">The API page limit was reached.</span>}
       </div>
     </>}
+    {notice && <p className="muted" role="status">{notice}</p>}
     {detail && <DetailDrawer title={detail.title} subtitle={page.label} eyebrow="Record details" close={() => setDetail(undefined)}>
       <dl className="details-list">
         {page.fields.map(field => <div className="workspace-detail" key={field.key}>
           <dt>{field.label}</dt><dd>{display(field, detail.cells[field.key])}</dd>
         </div>)}
       </dl>
+      {detail.review && <EvidenceReview review={detail.review} />}
       {page.id === "metrics" && <MetricReading row={detail} scope={scope} />}
       {["findings", "prioritization", "work-items", "verification"].includes(page.id) &&
         <Link className="text-link" href={dashboardUrl(scope, {
@@ -265,6 +318,8 @@ export function Workbench({ section }: { section: string }) {
   const sites = useSource<Site[]>("sites", ready, "sites");
   const site = sites?.data?.find(site => site.site_id === scope.site)?.name ?? (scope.site || "All sites");
   const title = `${group.label} / ${page.label}`;
+  const baseHref = workspaceHref(scope, section, page.id);
+  const filterQuery = workspaceFilterQuery(page.read?.source, params);
 
   return <AppShell view="overview" site={site} snapshot="" search={{ scope }} workspace={{ section, tab: page.id, title }}>
     <header className="heading">
@@ -284,7 +339,8 @@ export function Workbench({ section }: { section: string }) {
     {page.blocked && (draft && !draft.record ? <DraftForm key={`${page.id}:${scope.site}`} draft={draft} operation={page.blocked} />
       : <UnavailableAction blocked={page.blocked} />)}
     {page.read && page.id !== "metrics" && scope.asOf !== null && <p className="muted">This table shows current records for the selected site scope.</p>}
-    {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])} page={page} scope={scope} />}
+    {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])}
+      page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} />}
     {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
   </AppShell>;
 }

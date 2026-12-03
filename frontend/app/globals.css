@@ -423,6 +423,7 @@ tr:hover td { background: var(--interactive-hover); }
 .drawer .workspace-navigation-links a { min-height: 44px; }
 
 @media (min-width: 1081px) {
+  .app-shell:not(.shell-compact) .nav .nav-rail-shortcut { display: none; }
   .shell-compact .workspace-navigation-desktop { display: none; }
   .shell-compact .workspace-navigation-trigger { display: flex; justify-content: center; padding: 0; }
 }
@@ -439,6 +440,10 @@ tr:hover td { background: var(--interactive-hover); }
 .workspace-tabs a { min-height: 44px; padding: 12px; color: var(--muted); }
 .workspace-tabs a:hover, .workspace-tabs a[aria-current] { color: var(--ink); }
 .workspace-tabs a[aria-current] { box-shadow: inset 0 -2px var(--accent); font-weight: 650; }
+.workspace-quick-views { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 12px; }
+.workspace-quick-views a { display: flex; align-items: center; min-height: 44px; padding: 6px 11px; border: 1px solid var(--line); border-radius: 9px; color: var(--muted); }
+.workspace-quick-views a:hover { background: var(--interactive-hover); color: var(--ink); }
+.workspace-quick-views a[aria-current] { color: var(--accent); border-color: var(--accent); background: var(--active-surface); font-weight: 650; }
 .workspace-controls label, .workspace-site { display: grid; gap: 5px; min-width: 0; }
 .workspace-controls label { flex: 1 1 160px; }
 .workspace-controls label span, .workspace-site span { color: var(--muted); font-size: 12px; }
@@ -461,6 +466,10 @@ tr:hover td { background: var(--interactive-hover); }
 .workspace-status { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--info-surface); color: var(--info-ink); }
 .workspace-detail { display: contents; }
 .workspace-detail dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-review { margin: 0 0 14px; padding: 0 12px 8px; border: 1px solid var(--line); border-radius: 9px; overflow-wrap: anywhere; }
+.workspace-review summary { min-height: 44px; padding-top: 10px; font-weight: 650; }
+.workspace-review ul { margin: 6px 0 10px; padding-inline-start: 20px; }
+.workspace-review li + li { margin-top: 8px; }
 .workspace-draft { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
 .workspace-draft summary { min-height: 32px; line-height: 32px; cursor: pointer; font-weight: 650; }
 .workspace-draft-form { display: grid; gap: 10px; max-width: 42rem; }

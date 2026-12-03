@@ -3,6 +3,7 @@ import test from "node:test";
 import { GET } from "../app/api/dashboard/[source]/route.ts";
 import { readScope } from "../lib/dashboard.ts";
 import { checkWorkflowDraft, workflowDrafts } from "../lib/workflow-drafts.ts";
+import * as filterControls from "../lib/workspace-filters.ts";
 import { browseRows, exportRows, inventoryPage, metricResult, workspaceHref, workspacePages } from "../lib/workspaces.ts";
 
 test("workspace navigation retains only established scope and selects known sections", () => {
@@ -86,6 +87,19 @@ test("workspace filters apply to upstream pages and accept only source-specific 
   assert.equal((await read("external-scopes", "site=north&status=expired")).status, 200);
 });
 
+test("shareable views retain supported filters, discard duplicates and preserve navigation scope", () => {
+  const incoming = new URLSearchParams("severity=high&status=active&status=resolved&known_exploited=true&site=north");
+  assert.equal(filterControls.workspaceFilterQuery("findings-list", incoming), "severity=high");
+  assert.equal(filterControls.workspaceFilterQuery("vulnerabilities", incoming), "severity=high&known_exploited=true");
+  assert.equal(filterControls.workspaceFilterQuery("unverified", new URLSearchParams("verification_state=verified")), "");
+  const [all, knownExploited] = filterControls.workspaceQuickViews("vulnerabilities");
+  assert.equal(all.query, "");
+  assert.equal(knownExploited.query, "known_exploited=true");
+  assert.equal(filterControls.workspaceViewHref("/workspaces/findings?site=north&tab=vulnerabilities", knownExploited.query),
+    "/workspaces/findings?site=north&tab=vulnerabilities&known_exploited=true");
+  assert.deepEqual(filterControls.workspaceQuickViews("workspace-assets"), []);
+});
+
 test("workspace asset delivery scopes records on the server and projects only display fields", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ assets: [
     { asset_key: "north:a", asset_id: "a", site_id: "north", hostname: "Inventory asset", metadata_json: { internal: "ignored" } },
@@ -115,6 +129,20 @@ test("metric results preserve zero and require the requested site and time windo
   const current = { ...result, time_semantics: "current", time_range: { start: null, end } };
   assert.equal(metricResult(current, "work.verified", "north", null).start, null);
   assert.throws(() => metricResult(current, "work.verified", "north", window));
+});
+
+test("verification details keep authoritative reasons and before/after evidence scoped to the record", () => {
+  const page = workspacePages("work").find(({ id }) => id === "verification");
+  const { rows } = inventoryPage({ items: [
+    { finding_id: "a", site_id: "north", reasons: [{ code: "EVIDENCE_STALE", explanation: "Evidence is older than the report." }],
+      before_evidence_references: [{ evidence_ref: "before:a", evidence_type: "component", freshness: "fresh" }, { evidence_ref: {} }],
+      after_evidence_references: [{ evidence_ref: "after:a", evidence_type: "component", freshness: "stale" }] },
+    { finding_id: "b", site_id: "south", after_evidence_references: [{ evidence_ref: "other site" }] },
+  ], total: 2 }, page, "north");
+  assert.equal(rows.length, 1);
+  assert.deepEqual(rows[0].review.reasons, [{ code: "EVIDENCE_STALE", explanation: "Evidence is older than the report." }]);
+  assert.deepEqual(rows[0].review.groups.map(group => group.items.map(item => [item.reference, item.freshness])),
+    [[["before:a", "fresh"]], [["after:a", "stale"]], []]);
 });
 
 test("workflow drafts validate local input without claiming a backend operation", () => {

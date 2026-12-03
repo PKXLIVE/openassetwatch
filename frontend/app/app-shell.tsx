@@ -10,12 +10,12 @@ import { DetailDrawer } from "./detail-drawer";
 import { WorkspaceNavigation } from "./workspace-navigation";
 
 const navigation = [
-  { view: "overview", label: "Overview", icon: "▦", group: "Workspace" },
-  { view: "findings", label: "Findings", icon: "⚑", group: "Workspace" },
-  { view: "assets", label: "Assets", icon: "◇", group: "Inventory" },
-  { view: "sites", label: "Sites", icon: "◎", group: "Inventory" },
-  { view: "collectors", label: "Collectors", icon: "⌁", group: "Inventory" },
-  { view: "evidence", label: "Evidence", icon: "▤", group: "Evidence" },
+  { view: "overview", label: "Overview", icon: "▦", quick: true },
+  { view: "findings", label: "Findings", icon: "⚑" },
+  { view: "assets", label: "Assets", icon: "◇" },
+  { view: "sites", label: "Sites", icon: "◎" },
+  { view: "collectors", label: "Collectors", icon: "⌁" },
+  { view: "evidence", label: "Evidence", icon: "▤", quick: true },
 ] as const;
 
 export function viewLabel(view: Scope["view"]) {
@@ -44,15 +44,16 @@ export function AppShell({ view, site, snapshot, findingTotal, search, workspace
         </div>
       </Link>
       <nav id="workspace-navigation" className="nav" aria-label="Workspace">
-        {["Workspace", "Inventory", "Evidence"].map((group) => <div className="nav-group" key={group}>
-          <div className="nav-label">{group}</div>
-          {navigation.filter((item) => item.group === group).map(({ view: target, label, icon }) => <Link
-            key={target} href={dashboardUrl(search.scope, { view: target })} prefetch={false} aria-current={!workspace && view === target ? "page" : undefined} aria-label={label} title={label}>
-            <span className="nav-icon" aria-hidden="true">{icon}</span><span className="nav-text">{label}</span>
-            {target === "findings" && findingTotal !== undefined && <span className="nav-count">{findingTotal.toLocaleString()}</span>}
+        <div className="nav-group">
+          <div className="nav-label">Workspace</div>
+          {navigation.map(item => <Link key={item.view} className={"quick" in item ? undefined : "nav-rail-shortcut"}
+            href={dashboardUrl(search.scope, { view: item.view })} prefetch={false}
+            aria-current={!workspace && view === item.view ? "page" : undefined} aria-label={item.label} title={item.label}>
+            <span className="nav-icon" aria-hidden="true">{item.icon}</span><span className="nav-text">{item.label}</span>
+            {item.view === "findings" && findingTotal !== undefined && <span className="nav-count">{findingTotal.toLocaleString()}</span>}
           </Link>)}
-        </div>)}
-        <WorkspaceNavigation scope={search.scope} active={workspace} className="workspace-navigation-desktop" />
+        </div>
+        <WorkspaceNavigation scope={search.scope} view={view} active={workspace} findingTotal={findingTotal} className="workspace-navigation-desktop" />
         <button className="workspace-navigation-trigger" type="button" aria-label="Open navigation" title="Open navigation"
           aria-haspopup="dialog" aria-expanded={navigationOpen} onClick={() => setNavigationOpen(true)}>
           <span className="nav-icon" aria-hidden="true">☰</span><span className="nav-text">Sections</span>
@@ -74,7 +75,7 @@ export function AppShell({ view, site, snapshot, findingTotal, search, workspace
     {navigationOpen && <DetailDrawer title="Workspace sections" subtitle={site} eyebrow="Navigation" placement="start"
       closeLabel="Close navigation" close={() => setNavigationOpen(false)}>
       <nav aria-label="Workspace sections" className="nav workspace-navigation-drawer">
-        <WorkspaceNavigation scope={search.scope} active={workspace} className="workspace-navigation-mobile"
+        <WorkspaceNavigation scope={search.scope} view={view} active={workspace} findingTotal={findingTotal} className="workspace-navigation-mobile"
           onNavigate={() => setNavigationOpen(false)} />
       </nav>
     </DetailDrawer>}

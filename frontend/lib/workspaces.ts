@@ -11,7 +11,12 @@ export type WorkspacePage = {
   fields: WorkbenchField[];
   blocked?: { action: string; reason: string };
 };
-export type WorkspaceRow = { id: string; key: string; title: string; cells: Record<string, Cell> };
+type ReviewEvidence = { reference: string; type: string | null; freshness: string | null; observedAt: string | null; summary: string | null };
+export type WorkspaceReview = {
+  reasons: { code: string; explanation: string }[];
+  groups: { label: string; items: ReviewEvidence[] }[];
+};
+export type WorkspaceRow = { id: string; key: string; title: string; cells: Record<string, Cell>; review?: WorkspaceReview };
 
 const siteField: WorkbenchField = { key: "site_id", label: "Site" };
 const lastSeen: WorkbenchField = { key: "last_seen_at", label: "Last seen", format: "date" };
@@ -55,7 +60,9 @@ export const workspaceSections = [
     id: "exposure", label: "Scoping & prioritization", pages: [
       { id: "scope", label: "External scope", description: "Review scope records and their effective status for the selected site.",
         read: { envelope: "items", paged: true, site: "required", source: "external-scopes", idKey: "scope_id", titleKey: "scope_value" },
-        fields: [{ key: "scope_type", label: "Type" }, statusField("effective_status", "Status"), statusField("integrity_state", "Integrity"), siteField],
+        fields: [{ key: "scope_type", label: "Type" }, statusField("effective_status", "Status"), statusField("integrity_state", "Integrity"), siteField,
+          { key: "approved_at", label: "Approved at", format: "date", detail: true }, { key: "expires_at", label: "Expires at", format: "date", detail: true },
+          { key: "evidence_reference", label: "Evidence reference", detail: true }, { key: "reason", label: "Recorded reason", detail: true }],
         blocked: { action: "Request or verify scope", reason: operatorRequired } },
       { id: "prioritization", label: "Prioritization", description: "Review deterministic action bands and evidence factors.",
         read: { ...scoped, source: "decisions", idKey: "finding_id", titleKey: "finding_rule_id" },
@@ -72,7 +79,8 @@ export const workspaceSections = [
         blocked: { action: "Update work item", reason: operatorRequired } },
       { id: "verification", label: "Awaiting verification", description: "Review completed work that still needs verification evidence.",
         read: { ...scoped, source: "unverified", idKey: "finding_id" },
-        fields: [statusField("verification_state", "Verification"), { key: "work_item_id", label: "Work item" }, siteField],
+        fields: [statusField("verification_state", "Verification"), { key: "work_item_id", label: "Work item" }, siteField,
+          { key: "collection_completeness", label: "Collection completeness", detail: true }, { key: "ruleset_version", label: "Ruleset", detail: true }],
         blocked: { action: "Record verification", reason: operatorRequired } },
     ],
   },
@@ -129,6 +137,29 @@ function scalar(value: unknown): Cell {
   return typeof value === "string" || typeof value === "number" || typeof value === "boolean" ? value : null;
 }
 
+const reviewGroups = new Map<string, [key: string, label: string][]>([
+  ["findings", [["evidence", "Finding evidence"]]],
+  ["prioritization", [["evidence_references", "Decision evidence"]]],
+  ["verification", [["before_evidence_references", "Before the report"], ["after_evidence_references", "After the report"],
+    ["resolution_evidence", "Resolution evidence"]]],
+]);
+
+function recordReview(page: string, item: Record<string, unknown>): WorkspaceReview | undefined {
+  const groups = reviewGroups.get(page);
+  if (!groups) return undefined;
+  const string = (value: unknown) => typeof value === "string" && value.trim() ? value : null;
+  const records = (value: unknown, maximum: number) => Array.isArray(value) ? value.slice(0, maximum).filter(record) : [];
+  return {
+    reasons: records(item.reasons, 32).flatMap(({ code, explanation }) =>
+      typeof code === "string" && typeof explanation === "string" ? [{ code, explanation }] : []),
+    groups: groups.map(([key, label]) => ({ label, items: records(item[key], 8).flatMap(evidence => {
+      const reference = string(evidence.evidence_ref);
+      return reference ? [{ reference, type: string(evidence.evidence_type), freshness: string(evidence.freshness),
+        observedAt: string(evidence.observed_at), summary: string(evidence.summary) }] : [];
+    }) })),
+  };
+}
+
 export function inventoryPage(body: unknown, page: WorkspacePage, site: string) {
   const def = page.read;
   if (!def || !record(body)) throw new Error("Invalid workspace response");
@@ -152,7 +183,7 @@ export function inventoryPage(body: unknown, page: WorkspacePage, site: string) 
     const cells = Object.fromEntries(page.fields.map(({ key }) => [
       key, scalar(key === "owner_label" && record(item.owner) ? item.owner.label : item[key]),
     ]));
-    rows.set(id, { id, key, title: typeof title === "string" && title.trim() ? title : key, cells });
+    rows.set(id, { id, key, title: typeof title === "string" && title.trim() ? title : key, cells, review: recordReview(page.id, item) });
   }
   return { rows: [...rows.values()], total: def.paged ? Number(body.total) : rows.size };
 }
