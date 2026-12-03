@@ -65,7 +65,7 @@ Classifications: **ALREADY PRESENT**, **PARTIALLY PRESENT**, **USEFUL GAP**,
 | Prioritization | Known-exploited status | ALREADY PRESENT | KEV prioritization |
 | Prioritization | Exploit-likelihood context | USEFUL GAP | [`CTEM-GAP-08`](#ctem-gap-08-exploit-likelihood-context) |
 | Prioritization | Action bands with reason codes, explanations, recompute on input change | ALREADY PRESENT (v1) | [`CTEM-GAP-01`](#ctem-gap-01-deterministic-decision-layer), implemented |
-| Prioritization | Evidence-derived exposure state | USEFUL GAP | [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
+| Prioritization | Evidence-derived exposure state | USEFUL GAP | Per-service derivation from reviewed configuration evidence implemented ([CTEM_SERVICE_EXPOSURE_EVIDENCE.md](CTEM_SERVICE_EXPOSURE_EVIDENCE.md)); see [`CTEM-GAP-03`](#ctem-gap-03-evidence-derived-exposure-state-and-verified-scope) |
 | Prioritization | Scoped compensating-control assessment | USEFUL GAP | [`CTEM-GAP-07`](#ctem-gap-07-scoped-compensating-control-assessment) |
 | Prioritization | Relationship and path hints | USEFUL GAP (deferred) | [`CTEM-GAP-13`](#ctem-gap-13-freshness-gated-relationship-and-path-hints) |
 | Prioritization | Single multiplied risk score; external-posture letter grade | NOT APPROPRIATE | Hides separate dimensions (DR-03) |
@@ -171,7 +171,10 @@ RESEARCH**, **EXTERNAL RESEARCH** (generalized; sources are not recorded), and
 - **Existing equivalent:** the vocabulary is designed; all findings are
   currently `unknown`. The verified scope registry and its guard are
   implemented ([CTEM_EXTERNAL_SCOPE_REGISTRY.md](CTEM_EXTERNAL_SCOPE_REGISTRY.md));
-  nothing uses them yet.
+  nothing uses them yet. Operator-reviewed configuration evidence and a
+  read-only, per-service exposure state derived from it are implemented
+  ([CTEM_SERVICE_EXPOSURE_EVIDENCE.md](CTEM_SERVICE_EXPOSURE_EVIDENCE.md));
+  decisions do not read it yet.
 - **Build or integrate:** build the derivation and the scope registry.
   Certificate Transparency evidence comes first (ADR-0002 AD-07).
 - **Evidence:** passive service observations, configuration evidence, and

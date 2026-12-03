@@ -73,7 +73,12 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9])
+        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual(migrations[9].name, "exposure_evidence")
+        self.assertEqual(
+            migrations[9].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0010_exposure_evidence.sql").read_bytes()).hexdigest(),
+        )
         self.assertEqual(migrations[8].name, "external_scope_registry")
         self.assertEqual(
             migrations[8].checksum,
@@ -202,6 +207,29 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertIn("BEFORE TRUNCATE ON asset_importance_events", importance.sql)
         self.assertIn("BEFORE DELETE ON asset_importance_assignments", importance.sql)
 
+    def test_exposure_evidence_migration_is_additive_asset_bound_and_append_only(self) -> None:
+        migrations = discover_migrations()
+        exposure = migrations[9]
+        self.assertEqual(exposure.identifier, "0010_exposure_evidence")
+        self.assertNotRegex(exposure.sql, r"(?i)\bALTER\s+TABLE\b")
+        self.assertNotRegex(exposure.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN)\b")
+        self.assertNotRegex(exposure.sql, r"(?i)\bINSERT\s+INTO\b")
+        self.assertNotRegex(exposure.sql, r"(?i)\bDELETE\s+FROM\b")
+        self.assertNotRegex(exposure.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
+        previous = schema_contract(migrations[:9])
+        contract = schema_contract(migrations)
+        for table, columns in previous.columns.items():
+            self.assertEqual(contract.columns[table], columns, table)
+        self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
+        self.assertEqual(set(contract.columns) - set(previous.columns),
+                         {"exposure_evidence_subjects", "exposure_evidence", "exposure_evidence_events"})
+        self.assertIn("REFERENCES control_tower_assets(site_id, asset_id) ON DELETE CASCADE", exposure.sql)
+        self.assertIn("BEFORE UPDATE OR DELETE ON exposure_evidence\n", exposure.sql)
+        self.assertIn("BEFORE TRUNCATE ON exposure_evidence\n", exposure.sql)
+        self.assertIn("BEFORE UPDATE OR DELETE ON exposure_evidence_events", exposure.sql)
+        self.assertIn("BEFORE TRUNCATE ON exposure_evidence_events", exposure.sql)
+        self.assertIn("BEFORE DELETE ON exposure_evidence_subjects", exposure.sql)
+
     def test_external_scope_migration_is_additive_site_bound_and_append_only(self) -> None:
         migrations = discover_migrations()
         scope = migrations[8]
@@ -212,7 +240,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertNotRegex(scope.sql, r"(?i)\bDELETE\s+FROM\b")
         self.assertNotRegex(scope.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
         previous = schema_contract(migrations[:8])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:9])
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
