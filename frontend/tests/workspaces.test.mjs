@@ -3,7 +3,7 @@ import test from "node:test";
 import { GET } from "../app/api/dashboard/[source]/route.ts";
 import { readScope } from "../lib/dashboard.ts";
 import { checkWorkflowDraft, workflowDrafts } from "../lib/workflow-drafts.ts";
-import { browseRows, exportRows, inventoryPage, workspaceHref, workspacePages } from "../lib/workspaces.ts";
+import { browseRows, exportRows, inventoryPage, metricResult, workspaceHref, workspacePages } from "../lib/workspaces.ts";
 
 test("workspace navigation retains only established scope and selects known sections", () => {
   const scope = readScope(new URLSearchParams("site=north%26west&range=7d&asOf=2026-11-30T12%3A00%3A00Z&view=findings&details=1"));
@@ -98,6 +98,23 @@ test("workspace asset delivery scopes records on the server and projects only di
   assert.deepEqual(await response.json(), { assets: [
     { asset_key: "north:a", asset_id: "a", site_id: "north", hostname: "Inventory asset" },
   ] });
+});
+
+test("metric results preserve zero and require the requested site and time window", () => {
+  const start = "2026-11-29T00:00:00.000Z";
+  const end = "2026-11-30T00:00:00.000Z";
+  const window = { start: Date.parse(start), end: Date.parse(end) };
+  const result = {
+    metric_id: "work.verified", unit: "findings", status: "measured", status_reasons: [], total: { value: 0 },
+    filters: { site_id: "north" }, time_semantics: "window", time_range: { start, end }, computed_at: end,
+  };
+  assert.equal(metricResult(result, "work.verified", "north", window).value, 0);
+  assert.throws(() => metricResult(result, "work.verified", "south", window));
+  assert.throws(() => metricResult(result, "work.verified", "north", { ...window, end: window.end + 1000 }));
+  assert.throws(() => metricResult({ ...result, computed_at: "2026-11-30T00:00:00" }, "work.verified", "north", window));
+  const current = { ...result, time_semantics: "current", time_range: { start: null, end } };
+  assert.equal(metricResult(current, "work.verified", "north", null).start, null);
+  assert.throws(() => metricResult(current, "work.verified", "north", window));
 });
 
 test("workflow drafts validate local input without claiming a backend operation", () => {

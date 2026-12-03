@@ -1,4 +1,4 @@
-import { dashboardUrl, type Scope } from "./dashboard.ts";
+import { dashboardUrl, timestamp, type Scope } from "./dashboard.ts";
 
 type Cell = string | number | boolean | null;
 export type WorkbenchField = { key: string; label: string; format?: "date" | "status"; detail?: true };
@@ -157,14 +157,28 @@ export function inventoryPage(body: unknown, page: WorkspacePage, site: string) 
   return { rows: [...rows.values()], total: def.paged ? Number(body.total) : rows.size };
 }
 
-export function metricResult(value: unknown, metricId: string) {
+function metricTime(value: unknown) {
+  return typeof value === "string" && /(?:Z|[+-]\d{2}:\d{2})$/.test(value) ? timestamp(value) : null;
+}
+
+export function metricResult(value: unknown, metricId: string, site: string, window: { start: number; end: number } | null) {
   if (!record(value) || value.metric_id !== metricId || typeof value.unit !== "string"
     || typeof value.status !== "string" || !["measured", "partial", "not-measured", "unavailable"].includes(value.status)
+    || !record(value.filters) || value.filters.site_id !== (site || null)
+    || value.time_semantics !== (window ? "window" : "current") || !record(value.time_range)
     || !record(value.total) || !(value.total.value === null || (typeof value.total.value === "number" && Number.isFinite(value.total.value)))
     || !Array.isArray(value.status_reasons) || !value.status_reasons.every(reason => typeof reason === "string")) {
     throw new Error("Invalid outcome metric response");
   }
-  return { status: value.status, unit: value.unit, value: value.total.value, reasons: value.status_reasons as string[] };
+  const start = metricTime(value.time_range.start);
+  const end = metricTime(value.time_range.end);
+  const computedAt = metricTime(value.computed_at);
+  if (end === null || computedAt === null || (window
+    ? start !== window.start || end !== window.end
+    : value.time_range.start !== null)) {
+    throw new Error("Invalid outcome metric time range");
+  }
+  return { status: value.status, unit: value.unit, value: value.total.value, reasons: value.status_reasons as string[], start, end, computedAt };
 }
 
 export function browseRows(rows: WorkspaceRow[], query: string, field: string, direction: "asc" | "desc") {

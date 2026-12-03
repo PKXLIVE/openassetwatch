@@ -34,6 +34,11 @@ function UnavailableAction({ blocked }: { blocked: NonNullable<WorkspacePage["bl
   </div>;
 }
 
+function UtcTime({ milliseconds }: { milliseconds: number }) {
+  const date = new Date(milliseconds);
+  return <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { timeZone: "UTC", timeZoneName: "short" })}</time>;
+}
+
 function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
   const [snapshot] = useState(Date.now);
   const [result, setResult] = useState<ReturnType<typeof metricResult> | { error: number }>();
@@ -42,7 +47,8 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
   useEffect(() => {
     const params = new URLSearchParams({ metric: row.key });
     if (scope.site) params.set("site", scope.site);
-    if (row.cells.time_semantics === "window") {
+    const requestedWindow = row.cells.time_semantics === "window" ? { start, end } : null;
+    if (requestedWindow) {
       params.set("start", new Date(start).toISOString());
       params.set("end", new Date(end).toISOString());
     }
@@ -50,7 +56,7 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
     async function load() {
       try {
         const response = await fetch(`/api/dashboard/metric-result?${params}`, { signal: controller.signal, cache: "no-store" });
-        const data = response.ok ? metricResult(await response.json(), row.key) : { error: response.status };
+        const data = response.ok ? metricResult(await response.json(), row.key, scope.site, requestedWindow) : { error: response.status };
         if (!controller.signal.aborted) setResult(data);
       } catch {
         if (!controller.signal.aborted) setResult({ error: 502 });
@@ -65,6 +71,9 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
       ? <p role="status">{result.error === 401 || result.error === 403 ? "This metric requires an authorized session." : `Metric unavailable (HTTP ${result.error}).`}</p>
       : <><p><span className="workspace-status">{result.status.replaceAll("-", " ")}</span>
         {result.value !== null && <> {result.value.toLocaleString()} {result.unit}</>}</p>
+        <p className="muted">{result.start === null ? <>Current state as of <UtcTime milliseconds={result.end} /></>
+          : <>From <UtcTime milliseconds={result.start} /> through <UtcTime milliseconds={result.end} /> (end excluded)</>}</p>
+        <p className="muted">Computed <UtcTime milliseconds={result.computedAt} /></p>
         {result.reasons.length > 0 && <p className="muted">{result.reasons.join(", ")}</p>}</>}
   </section>;
 }
@@ -274,7 +283,8 @@ export function Workbench({ section }: { section: string }) {
     </nav>
     {page.blocked && (draft && !draft.record ? <DraftForm key={`${page.id}:${scope.site}`} draft={draft} operation={page.blocked} />
       : <UnavailableAction blocked={page.blocked} />)}
-    {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site])} page={page} scope={scope} />}
+    {page.read && page.id !== "metrics" && scope.asOf !== null && <p className="muted">This table shows current records for the selected site scope.</p>}
+    {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])} page={page} scope={scope} />}
     {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
   </AppShell>;
 }

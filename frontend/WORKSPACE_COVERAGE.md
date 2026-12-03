@@ -3,15 +3,15 @@
 **More** opens nested workspaces in the existing shell. Section links retain
 the selected site, date range and cutoff.
 
-| Workspace | Connected behavior | Read API | Remaining integration |
-| --- | --- | --- | --- |
-| Inventory | Asset, software, collector and sensor tables with search, sort, pagination, row details and CSV export | Control Tower assets, components, agents, hub sensors | Scoped service inventory and detail |
-| Findings | Findings and vulnerability matches with details, evidence context and finding links | Findings, vulnerability matches | Protected mutations, approval queue and decisions |
-| Scoping and prioritization | Site selection, scope status, deterministic decisions and finding links | External scope, finding decisions | Authorized scope changes, approval and service exposure reads |
-| Remediation and validation | Work-item list, unverified queue and links to source findings | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues |
-| Insights | Metric catalog and result drawer, including window or site scope and measurement state | Outcome metric catalog and results | Scoped report generation and report history |
-| Operations and settings | Endpoint identities, credential status and existing theme controls | Agent registry | Operator session, Advisor, tool and knowledge catalogs, access administration |
-| Deployment | Existing production build and loopback Control Tower integration | Fixed read-only adapter | Delegated authentication and server-enforced site scope before shared use |
+| Workspace | Connected behavior | Read API | Remaining integration | Validation |
+| --- | --- | --- | --- | --- |
+| Inventory | Asset, software, collector and sensor tables with search, sort, pagination, row details and CSV export | Control Tower assets, components, agents, hub sensors | Scoped service inventory and detail | Live collector scope and details, route and projection tests |
+| Findings | Findings and vulnerability matches with details, evidence context and finding links | Findings, vulnerability matches | Protected mutations, approval queue and decisions | Live authorization denial, browser fixture for filters and paging |
+| Scoping and prioritization | Site selection, scope status, deterministic decisions and finding links | External scope, finding decisions | Authorized scope changes, approval and service exposure reads | Route and local draft tests, live scoped results pending |
+| Remediation and validation | Work-item list, unverified queue and links to source findings | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues | Adapter tests, live authorized results pending |
+| Insights | Metric catalog and result drawer, including window or site scope and measurement state | Outcome metric catalog and results | Scoped report generation and report history | Browser fixtures for UTC windows and measured zero, local report draft checks |
+| Operations and settings | Endpoint identities, credential status and existing theme controls | Agent registry | Operator session, Advisor, tool and knowledge catalogs, access administration | Live registry, existing theme checks |
+| Deployment | Existing production build and loopback Control Tower integration | Fixed read-only adapter | Delegated authentication and server-enforced site scope before shared use | Production build and loopback smoke tests |
 
 Backend-paged lists search and sort the retrieved page. Next and Previous
 fetch authoritative pages. Type, severity, status, known exploitation and
@@ -19,6 +19,11 @@ action-band filters apply before pagination where the source supports them.
 CSV export is limited to shown or selected
 records. Unauthorized responses, empty collections and unavailable
 capabilities appear as distinct states.
+
+Current records keep the selected site when opened from a historical dashboard
+link. The table identifies its current time scope. Metric drawers display the
+backend's measurement window and computation time in UTC and check that the
+response matches the requested site and time scope.
 
 The read adapter projects public inventory and collector fields and filters
 the selected site before returning workspace rows. Shared deployments still

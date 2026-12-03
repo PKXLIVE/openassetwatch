@@ -31,6 +31,21 @@ async function waitFor(check, label) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+function findingsFixture(query) {
+  const offset = Number(query.get("offset"));
+  const status = query.get("status") ?? "active";
+  const title = `Browser fixture ${status} ${offset}`;
+  return { items: [{ finding_id: title, site_id: site, title, status }], total: status === "resolved" ? 1 : 51 };
+}
+
+function metricFixture(query) {
+  const end = query.get("end");
+  return {
+    metric_id: "work.verified", unit: "findings", status: "measured", status_reasons: [], total: { value: 0 },
+    filters: { site_id: query.get("site") }, time_semantics: "window", time_range: { start: query.get("start"), end }, computed_at: end,
+  };
+}
+
 const reservation = createServer();
 reservation.listen(0, "127.0.0.1");
 await once(reservation, "listening");
@@ -88,16 +103,21 @@ try {
       }
     } else if (message.method === "Fetch.requestPaused") {
       const { requestId, request } = message.params;
-      const query = new URL(request.url).searchParams;
-      fixtureQueries.push(Object.fromEntries(query));
-      const offset = Number(query.get("offset"));
-      const status = query.get("status") ?? "active";
-      const title = `Browser fixture ${status} ${offset}`;
-      const body = JSON.stringify({ items: [{ finding_id: title, site_id: site, title, status }], total: status === "resolved" ? 1 : 51 });
+      const { pathname, searchParams } = new URL(request.url);
+      const source = pathname.split("/").at(-1);
+      let body;
+      if (source === "findings-list") {
+        fixtureQueries.push(Object.fromEntries(searchParams));
+        body = findingsFixture(searchParams);
+      } else if (source === "metric-catalog") {
+        body = { metrics: [{ metric_id: "work.verified", display_name: "Browser metric fixture", time_semantics: "window" }] };
+      } else {
+        body = metricFixture(searchParams);
+      }
       void call("Fetch.fulfillRequest", {
         requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/json" }],
-        body: Buffer.from(body).toString("base64"),
-      }).catch(() => failures.push("Could not fulfill findings browser fixture"));
+        body: Buffer.from(JSON.stringify(body)).toString("base64"),
+      }).catch(() => failures.push("Could not fulfill workspace browser fixture"));
     }
   });
   const call = (method, params = {}) => new Promise((resolve, reject) => {
@@ -120,7 +140,9 @@ try {
     await key("Enter", 13);
   };
   for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
-  await call("Fetch.enable", { patterns: [{ urlPattern: `${origin}/api/dashboard/findings-list*` }] });
+  await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result"].map(
+    source => ({ urlPattern: `${origin}/api/dashboard/${source}*` }),
+  ) });
   const completed = [];
   for (const width of [1280, 390]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
@@ -135,6 +157,7 @@ try {
     assert.equal(current.searchParams.get("site"), site);
     assert.equal(current.searchParams.get("range"), "7d");
     assert.equal(current.searchParams.get("asOf"), asOf);
+    assert.ok(await evaluate('document.querySelector("main").textContent.includes("This table shows current records for the selected site scope.")'));
     const rendered = await evaluate('[...document.querySelectorAll(".workspace-record-link")].map(node => node.textContent)');
     assert.deepEqual(rendered.sort(), expected.sort());
     assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Workspace should fit its viewport.");
@@ -180,11 +203,18 @@ try {
     await activate(".workspace-controls button:last-child");
     await hasRecord("Browser fixture active 0");
     assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0" });
+
+    await call("Page.navigate", { url: `${origin}/workspaces/insights?${scope}` });
+    await hasRecord("Browser metric fixture");
+    await activate(".workspace-record-link");
+    await waitFor(() => evaluate('document.querySelector(".workspace-reading")?.textContent.includes("0 findings")'), "measured zero in metric drawer");
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(".workspace-reading time")].map(time => time.dateTime)'),
+      [new Date(Date.parse(asOf) - 7 * 24 * 60 * 60 * 1000).toISOString(), asOf, asOf]);
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, live authorization denial, search/reset, selection, drawer focus, Escape, local draft validation and fixture-backed server filters" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, live authorization denial, search/reset, selection, drawer focus, Escape, local draft validation, and fixture-backed filters and metric windows" }));
 } finally {
   ws?.close();
   chrome?.kill();
