@@ -111,8 +111,11 @@ when exactly one recording event wrote it, by its reviewer, at its recording
 time, with its reason, and the service's history is one the store could have
 written:
 
-- the service's stored revision equals the number of its events, and the
-  events are numbered 1 to that revision without gaps or repeats. The revision
+- the service's stored revision is at least 1 and equals the number of its
+  events, and the events are numbered 1 to that revision without gaps or
+  repeats. A stored service with a revision of zero or below is inconsistent
+  even with no records or events; a service with no stored history at all is
+  missing evidence (`EXPOSURE_EVIDENCE_MISSING`), not inconsistent. The revision
   is compared with the events present before it is used, so a corrupt revision
   fails the check without memory proportional to its value;
 - every event names the service's site, asset, and service and a known event
@@ -247,10 +250,11 @@ contradiction, a later review that leaves an earlier cutoff reproducible, a
 later record without its audit event, histories the store could not have
 written (such as a withdrawal dated before its record), a stored revision that
 disagrees with the events present (up to the largest the column holds, read
-and refused with bounded memory), fail-closed results through HTTP, site
-isolation, strict request validation, and, on two database
-connections, a recording or withdrawal in flight at a cutoff that commits after
-a read of it, and two changes with the same expected revision. The concurrency
+and refused with bounded memory) or that is zero or below with no history,
+fail-closed results through HTTP, site isolation, strict request validation,
+and, on two database connections, a recording or withdrawal in flight at a
+cutoff that commits after a read of it, and two changes with the same expected
+revision. The concurrency
 tests run with the database's default isolation level set to each of
 `READ COMMITTED`, `REPEATABLE READ`, and `SERIALIZABLE`.
 

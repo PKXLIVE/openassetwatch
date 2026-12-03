@@ -441,6 +441,43 @@ class RevisionCounterTests(unittest.TestCase):
             with self.subTest(revision=revision):
                 self.assert_refused(revision)
 
+    @staticmethod
+    def derived(subject_row: dict | None, records: list, events: list) -> tuple[bool, dict]:
+        """The integrity check and derivation, as the store's read applies them."""
+
+        consistent, marked = check_integrity(subject_row, records, events)
+        withdrawals = [item for item in events if item["event_type"] == "withdrawn"]
+        return consistent, derive_service_exposure(marked, withdrawals, as_of=T + timedelta(days=1),
+                                                   history_consistent=consistent)
+
+    def test_a_present_subject_with_a_nonpositive_revision_and_no_history_is_inconsistent(self) -> None:
+        # A stored subject's revision is at least 1, so a present subject with
+        # revision 0 or below is damaged even when it has no records or events.
+        # Revision 0 matches the empty event count, so only the positive-revision
+        # guard refuses it; -1 is also refused by the count comparison.
+        for revision in (0, -1):
+            with self.subTest(revision=revision):
+                consistent, result = self.derived(subject(revision), [], [])
+                self.assertFalse(consistent)
+                self.assertEqual((result["exposure_state"], result["reason_codes"], result["limitations"]),
+                                 ("unknown", ["EXPOSURE_EVIDENCE_INCONSISTENT"],
+                                  [f"{item.upper()}_BOUNDARY_NOT_ESTABLISHED" for item in BOUNDARIES]))
+                self.assertEqual(result["boundaries"],
+                                 [{"boundary": item, "status": "unknown", "evidence_ids": []} for item in BOUNDARIES])
+                self.assertEqual(result["evidence"], [])
+
+    def test_absent_history_is_missing_evidence_not_an_inconsistency(self) -> None:
+        consistent, result = self.derived(None, [], [])
+        self.assertTrue(consistent)
+        self.assertEqual((result["exposure_state"], result["reason_codes"]),
+                         ("unknown", ["EXPOSURE_EVIDENCE_MISSING"]))
+
+    def test_a_valid_positive_revision_history_keeps_its_result(self) -> None:
+        consistent, result = self.derived(subject(1), [self.a], [recorded(1, self.a)])
+        self.assertTrue(consistent)
+        self.assertEqual(result["exposure_state"], "internet-reachable")
+        self.assertEqual(result, derive([self.a]))
+
     def test_gaps_and_duplicates_with_a_matching_count_are_refused(self) -> None:
         withdrawn = self.events[2]
         cases = {
