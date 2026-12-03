@@ -18,6 +18,13 @@ fetch authoritative pages. CSV export is limited to shown or selected
 records. Unauthorized responses, empty collections and unavailable
 capabilities appear as distinct states.
 
+The read adapter projects public inventory and collector fields and filters
+the selected site before returning workspace rows. Shared deployments still
+need server-enforced operator access. Draft forms for scope, service exposure,
+finding review, work status, verification, reports and Advisor validate locally.
+Their submit actions stay disabled until the required backend contract or
+operator session is available.
+
 ## Backend integration backlog
 
 - **Operator session and capabilities.** A server-verifiable session must carry

@@ -8,7 +8,22 @@ const sources = {
   acknowledged: "/api/v1/findings?status=acknowledged&limit=200",
 } as const;
 
-const workspaceSources: Record<string, { path: string; paged?: true; requiresSite?: true }> = {
+type WorkspaceSource = {
+  path: string;
+  paged?: true;
+  requiresSite?: true;
+  projection?: { key: string; fields: string[] };
+};
+
+const workspaceSources: Record<string, WorkspaceSource> = {
+  "workspace-assets": {
+    path: "/api/v1/control-tower/assets",
+    projection: { key: "assets", fields: ["asset_key", "asset_id", "site_id", "hostname", "primary_ip", "platform", "last_seen_at"] },
+  },
+  "workspace-collectors": {
+    path: "/api/v1/agents",
+    projection: { key: "agents", fields: ["agent_id", "site_id", "agent_type", "display_name", "last_seen_at", "identity_status", "credential_status"] },
+  },
   software: { path: "/api/v1/components", paged: true },
   "findings-list": { path: "/api/v1/findings", paged: true },
   vulnerabilities: { path: "/api/v1/vulnerabilities", paged: true },
@@ -16,11 +31,32 @@ const workspaceSources: Record<string, { path: string; paged?: true; requiresSit
   "external-scopes": { path: "/api/v1/admin/external-scopes", paged: true, requiresSite: true },
   "work-items": { path: "/api/v1/finding-work-items", paged: true },
   unverified: { path: "/api/v1/verification/unverified-work", paged: true },
-  sensors: { path: "/api/v1/hub/sensors" },
+  sensors: {
+    path: "/api/v1/hub/sensors",
+    projection: { key: "sensors", fields: ["sensor_id", "site_id", "sensor_name", "sensor_status", "last_seen_at"] },
+  },
   "metric-catalog": { path: "/api/v1/metrics/catalog" },
 };
 
 const noCache = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+
+function projectSiteRows(body: unknown, projection: NonNullable<WorkspaceSource["projection"]>, site: string | null) {
+  const source = body && typeof body === "object" ? (body as Record<string, unknown>)[projection.key] : undefined;
+  if (!Array.isArray(source)) throw new Error("Invalid upstream collection");
+  const records: Record<string, unknown>[] = [];
+  for (const item of source) {
+    if (!item || typeof item !== "object" || typeof item.site_id !== "string") throw new Error("Invalid upstream site binding");
+    if (site && item.site_id !== site) continue;
+    const known = projection.fields.flatMap(field => {
+      if (!Object.hasOwn(item, field)) return [];
+      const value: unknown = item[field];
+      return value === null || typeof value === "string" || typeof value === "number" || typeof value === "boolean"
+        ? [[field, value]] : [];
+    });
+    records.push(Object.fromEntries(known));
+  }
+  return { [projection.key]: records };
+}
 
 function apiOrigin() {
   const origin = new URL(process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000");
@@ -69,7 +105,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
       const rawOffset = query.get("offset") ?? "0";
       const offset = Number(rawOffset);
       if ([...query.keys()].length !== new Set(query.keys()).size
-        || [...query.keys()].some(key => !workspace.paged || (key !== "site" && key !== "offset"))
+        || [...query.keys()].some(key => !(key === "site" && (workspace.paged || workspace.projection)) && !(key === "offset" && workspace.paged))
         || (workspace.requiresSite && !site)
         || hasInvalidSite
         || !/^\d{1,5}$/.test(rawOffset) || offset > maxWorkspaceOffset || offset % workspaceLimit !== 0) {
@@ -92,7 +128,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
     if (!upstream.ok) {
       return Response.json({ error: "Control Tower API request failed" }, { status: upstream.status, headers: noCache });
     }
-    return Response.json(await upstream.json(), { headers: noCache });
+    const body: unknown = await upstream.json();
+    return Response.json(workspace?.projection ? projectSiteRows(body, workspace.projection, site) : body, { headers: noCache });
   } catch {
     return Response.json({ error: "Control Tower API unavailable" }, { status: 502, headers: noCache });
   }

@@ -23,7 +23,7 @@ export const workspaceSections = [
   {
     id: "inventory", label: "Inventory", pages: [
       { id: "assets", label: "Assets", description: "Assets and their latest recorded observations.",
-        read: { source: "assets", envelope: "assets", idKey: "asset_key", titleKey: "hostname", site: "row" },
+        read: { source: "workspace-assets", envelope: "assets", idKey: "asset_key", titleKey: "hostname", site: "row" },
         fields: [{ key: "asset_id", label: "Asset ID" }, siteField, { key: "primary_ip", label: "Address" }, { key: "platform", label: "Platform" }, lastSeen] },
       { id: "software", label: "Software", description: "Observed components and versions by asset.",
         read: { ...scoped, source: "software", idKey: "component_id", titleKey: "name" },
@@ -31,7 +31,7 @@ export const workspaceSections = [
       { id: "services", label: "Services", description: "Review service inventory when scoped service observations are available.",
         fields: [], blocked: { action: "Load services", reason: "A site-scoped service inventory API is required." } },
       { id: "collectors", label: "Collectors", description: "Collector identities and their latest check-ins.",
-        read: { source: "collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
+        read: { source: "workspace-collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
         fields: [{ key: "agent_type", label: "Type" }, siteField, statusField("identity_status", "Identity"), lastSeen] },
       { id: "sensors", label: "Sensors", description: "Sensor health and reporting provenance.",
         read: { source: "sensors", envelope: "sensors", idKey: "sensor_id", titleKey: "sensor_name", site: "row" },
@@ -88,7 +88,7 @@ export const workspaceSections = [
   {
     id: "operations", label: "Operations", pages: [
       { id: "agents", label: "Agents", description: "Review endpoint agent enrollment and check-in status.",
-        read: { source: "collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
+        read: { source: "workspace-collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
         fields: [siteField, statusField("identity_status", "Identity"), statusField("credential_status", "Credential"), lastSeen],
         blocked: { action: "Manage enrollment", reason: operatorRequired } },
       { id: "advisor", label: "Advisor", description: "Ask about recorded OpenAssetWatch evidence.",

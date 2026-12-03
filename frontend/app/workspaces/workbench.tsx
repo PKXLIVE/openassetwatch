@@ -6,10 +6,12 @@ import { useEffect, useId, useState } from "react";
 import type { Site } from "../../lib/contracts";
 import { dashboardUrl, hour, ranges, readScope, timestamp, type Scope } from "../../lib/dashboard";
 import { browseRows, exportRows, inventoryPage, maxWorkspaceOffset, metricResult, workspaceHref, workspaceLimit, workspaceSections, type WorkbenchField, type WorkspacePage, type WorkspaceRow } from "../../lib/workspaces";
+import { workflowDrafts } from "../../lib/workflow-drafts";
 import { AppShell } from "../app-shell";
 import { DetailDrawer } from "../detail-drawer";
 import { useSource } from "../data";
 import { ThemeToggle } from "../theme-toggle";
+import { DraftForm } from "./draft-form";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
 
@@ -86,10 +88,8 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
     if (!read || required) return;
     const controller = new AbortController();
     const params = new URLSearchParams();
-    if (read.paged) {
-      if (site) params.set("site", site);
-      params.set("offset", String(remoteOffset));
-    }
+    if (site && read.site) params.set("site", site);
+    if (read.paged) params.set("offset", String(remoteOffset));
     const apply = (result: Loaded["result"]) => {
       if (!controller.signal.aborted) setLoaded({ key: requestKey, result });
     };
@@ -228,7 +228,8 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
           site: typeof detail.cells.site_id === "string" ? detail.cells.site_id : site,
           finding: typeof detail.cells.finding_id === "string" ? detail.cells.finding_id : detail.key,
         })} prefetch={false}>Open finding details</Link>}
-      {page.blocked && <UnavailableAction blocked={page.blocked} />}
+      {page.blocked && (workflowDrafts[page.id]?.record ? <DraftForm draft={workflowDrafts[page.id]} operation={page.blocked} />
+        : <UnavailableAction blocked={page.blocked} />)}
     </DetailDrawer>}
   </section>;
 }
@@ -239,6 +240,7 @@ export function Workbench({ section }: { section: string }) {
   const scope = readScope(params);
   const group = workspaceSections.find(entry => entry.id === section)!;
   const page: WorkspacePage = group.pages.find(entry => entry.id === params.get("tab")) ?? group.pages[0];
+  const draft = workflowDrafts[page.id];
   const [ready, setReady] = useState(0);
   useEffect(() => { setReady(Date.now()); }, []);
   const sites = useSource<Site[]>("sites", ready, "sites");
@@ -260,7 +262,8 @@ export function Workbench({ section }: { section: string }) {
       {group.pages.map(entry => <Link key={entry.id} href={workspaceHref(scope, section, entry.id)}
         prefetch={false} aria-current={page.id === entry.id ? "page" : undefined}>{entry.label}</Link>)}
     </nav>
-    {page.blocked && <UnavailableAction blocked={page.blocked} />}
+    {page.blocked && (draft && !draft.record ? <DraftForm key={`${page.id}:${scope.site}`} draft={draft} operation={page.blocked} />
+      : <UnavailableAction blocked={page.blocked} />)}
     {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site])} page={page} scope={scope} />}
     {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
   </AppShell>;

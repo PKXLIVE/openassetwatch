@@ -443,6 +443,15 @@ tr:hover td { background: var(--interactive-hover); }
 .workspace-status { display: inline-block; padding: 3px 7px; border-radius: 6px; background: var(--info-surface); color: var(--info-ink); }
 .workspace-detail { display: contents; }
 .workspace-detail dd { white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-draft { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
+.workspace-draft summary { min-height: 32px; line-height: 32px; cursor: pointer; font-weight: 650; }
+.workspace-draft-form { display: grid; gap: 10px; max-width: 42rem; }
+.workspace-draft-form label { display: grid; gap: 5px; }
+.workspace-draft-form label span { color: var(--muted); }
+.workspace-draft-form input, .workspace-draft-form select, .workspace-draft-form textarea {
+  width: 100%; min-height: 44px; padding: 7px 9px; border: 1px solid var(--line);
+  border-radius: 9px; color: var(--ink); background: var(--surface);
+}
 
 @media (max-width: 1040px) {
   .workspace-menu-trigger { justify-content: center; padding: 0; }

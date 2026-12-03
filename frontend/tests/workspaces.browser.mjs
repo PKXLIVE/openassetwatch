@@ -51,6 +51,9 @@ try {
     if (next.exitCode !== null) throw new Error("Production frontend exited.");
     try { return (await fetch(origin + "/api/dashboard/sites")).ok; } catch { return false; }
   }, "production frontend");
+  const projected = await (await fetch(`${origin}/api/dashboard/workspace-collectors?${new URLSearchParams({ site })}`)).json();
+  assert.ok(projected.agents.every(row => row.site_id === site));
+  assert.deepEqual(projected.agents.map(row => row.agent_id).sort(), scoped.map(row => row.agent_id).sort());
   chrome = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking",
     "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
   { stdio: "ignore", windowsHide: true });
@@ -137,11 +140,18 @@ try {
     await waitFor(() => evaluate('!document.querySelector("dialog.drawer")'), "Escape dismissal");
     assert.equal(await evaluate('document.activeElement.matches(".workspace-record-link")'), true);
     assert.equal(await evaluate("Boolean(document.querySelector('[data-nextjs-dialog]'))"), false);
+    await call("Page.navigate", { url: `${origin}/workspaces/insights?${new URLSearchParams({ site, tab: "reports" })}` });
+    await activate(".workspace-draft summary");
+    await activate('.workspace-draft button[type="submit"]');
+    assert.equal(await evaluate('document.querySelector(".workspace-draft [role=alert]").textContent'), "Enter Start date.");
+    assert.equal(await evaluate('document.querySelector(".workspace-draft .workspace-unavailable button").disabled'), true);
+    await activate('.workspace-draft .workspace-controls button[type="button"]');
+    assert.equal(await evaluate('Boolean(document.querySelector(".workspace-draft [role=alert]"))'), false);
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, search/reset, selection, drawer focus and Escape" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, search/reset, selection, drawer focus, Escape and local draft validation" }));
 } finally {
   ws?.close();
   chrome?.kill();

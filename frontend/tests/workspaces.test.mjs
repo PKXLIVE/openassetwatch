@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { GET } from "../app/api/dashboard/[source]/route.ts";
 import { readScope } from "../lib/dashboard.ts";
+import { checkWorkflowDraft, workflowDrafts } from "../lib/workflow-drafts.ts";
 import { browseRows, exportRows, inventoryPage, workspaceHref, workspacePages } from "../lib/workspaces.ts";
 
 test("workspace navigation retains only established scope and selects known sections", () => {
@@ -60,4 +61,27 @@ test("metric reads accept only canonical identifiers and complete UTC windows", 
   const [url] = fetch.mock.calls[0].arguments;
   assert.equal(url.pathname, "/api/v1/metrics/work.verified");
   assert.equal(url.search, "?site_id=north");
+});
+
+test("workspace asset delivery scopes records on the server and projects only display fields", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ assets: [
+    { asset_key: "north:a", asset_id: "a", site_id: "north", hostname: "Inventory asset", metadata_json: { internal: "ignored" } },
+    { asset_key: "south:b", asset_id: "b", site_id: "south", hostname: "Other site" },
+  ] }));
+  const response = await GET(new Request("http://localhost/api/dashboard/workspace-assets?site=north"), {
+    params: Promise.resolve({ source: "workspace-assets" }),
+  });
+  assert.equal(response.status, 200);
+  assert.deepEqual(await response.json(), { assets: [
+    { asset_key: "north:a", asset_id: "a", site_id: "north", hostname: "Inventory asset" },
+  ] });
+});
+
+test("workflow drafts validate local input without claiming a backend operation", () => {
+  const report = workflowDrafts.reports;
+  assert.equal(checkWorkflowDraft(report, { start: "2026-12-01", end: "2026-11-01", format: "csv" }), "End date must be on or after start date.");
+  assert.equal(checkWorkflowDraft(report, { start: "2026-02-31", end: "2026-11-01", format: "csv" }), "Enter a valid Start date.");
+  assert.equal(checkWorkflowDraft(report, { start: "2026-12-01", end: "2026-12-10", format: "unknown" }), "Choose a valid Format.");
+  assert.equal(checkWorkflowDraft(report, { start: "2026-12-01", end: "2026-12-10", format: "csv" }), undefined);
+  assert.equal(checkWorkflowDraft(workflowDrafts.advisor, { question: "  x " }), "Enter at least 3 characters for Question.");
 });
