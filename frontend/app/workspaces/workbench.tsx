@@ -13,6 +13,7 @@ import { DetailDrawer } from "../detail-drawer";
 import { useSource } from "../data";
 import { ThemeToggle } from "../theme-toggle";
 import { DraftForm } from "./draft-form";
+import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
 
@@ -89,7 +90,7 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
   return <section className="workspace-reading" aria-label="Metric result">
     <h3>Metric result</h3>
     {!result ? <p role="status">Loading result…</p> : "error" in result
-      ? <p role="status">{result.error === 401 || result.error === 403 ? "This metric requires an authorized session." : `Metric unavailable (HTTP ${result.error}).`}</p>
+      ? <OperatorReadFailure status={result.error} scope={scope} fallback={`Metric unavailable (HTTP ${result.error}).`} />
       : <><p><span className="workspace-status">{result.status.replaceAll("-", " ")}</span>
         {result.value !== null && <> {result.value.toLocaleString()} {result.unit}</>}</p>
         <p className="muted">{result.start === null ? <>Current state as of <UtcTime milliseconds={result.end} /></>
@@ -109,7 +110,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: Worksp
   const [sort, setSort] = useState({ field: "title", direction: "asc" as "asc" | "desc" });
   const [localStatus, setLocalStatus] = useState("");
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [detail, setDetail] = useState<WorkspaceRow>();
+  const [openedRecord, setOpenedRecord] = useState<{ requestKey: string; id: string }>();
   const [notice, setNotice] = useState("");
   const read = page.read;
   const required = read?.site === "required" && !site;
@@ -120,6 +121,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: Worksp
 
   useEffect(() => {
     if (!read || required) return;
+    setOpenedRecord(undefined);
     const controller = new AbortController();
     const params = new URLSearchParams(filterQuery);
     if (site && read.site) params.set("site", site);
@@ -144,6 +146,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: Worksp
   const status = read.paged ? undefined : columns.find(field => field.format === "status");
   const available = result && "rows" in result ? result : undefined;
   const records = available?.rows ?? [];
+  const detail = openedRecord?.requestKey === requestKey ? records.find(row => row.id === openedRecord.id) : undefined;
   const options = status ? [...new Set(records.map(row => row.cells[status.key]).filter(value => typeof value === "string"))].sort() : [];
   const visibleFilter = options.includes(localStatus) ? localStatus : "";
   const rows = browseRows(visibleFilter && status ? records.filter(row => row.cells[status.key] === visibleFilter) : records, query, sort.field, sort.direction);
@@ -245,9 +248,8 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: Worksp
         }}>Reset</button>
     </div>
     {!result && <p className="message" role="status">Loading records…</p>}
-    {result && "error" in result && <p className="message" role="status">{result.error === 401 || result.error === 403
-      ? "This data requires an authorized session."
-      : `Records are unavailable (HTTP ${result.error}). Use Refresh to retry.`}</p>}
+    {result && "error" in result && <OperatorReadFailure status={result.error} scope={scope}
+      fallback={`Records are unavailable (HTTP ${result.error}). Use Refresh to retry.`} />}
     {available && <>
       <div className="workspace-controls workspace-actions">
         <p className="muted" role="status">
@@ -272,7 +274,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: Worksp
           </th>)}
         </tr></thead><tbody>{visible.map(row => <tr key={row.id}>
           <td><input type="checkbox" aria-label={`Select ${row.title}`} checked={selected.has(row.id)} onChange={() => toggleRow(row.id)} /></td>
-          <td><button className="quiet-button workspace-record-link" type="button" onClick={() => setDetail(row)}>{row.title}</button></td>
+          <td><button className="quiet-button workspace-record-link" type="button" onClick={() => setOpenedRecord({ requestKey, id: row.id })}>{row.title}</button></td>
           {columns.map(field => <td key={field.key}>{display(field, row.cells[field.key])}</td>)}
         </tr>)}</tbody></table>
       </div> : <p className="message">{query || visibleFilter || filterQuery ? "No records match this filter." : "No records are available on this page."}</p>}
@@ -286,7 +288,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: Worksp
       </div>
     </>}
     {notice && <p className="muted" role="status">{notice}</p>}
-    {detail && <DetailDrawer title={detail.title} subtitle={page.label} eyebrow="Record details" close={() => setDetail(undefined)}>
+    {detail && <DetailDrawer title={detail.title} subtitle={page.label} eyebrow="Record details" close={() => setOpenedRecord(undefined)}>
       <dl className="details-list">
         {page.fields.map(field => <div className="workspace-detail" key={field.key}>
           <dt>{field.label}</dt><dd>{display(field, detail.cells[field.key])}</dd>
@@ -320,17 +322,18 @@ export function Workbench({ section }: { section: string }) {
   const title = `${group.label} / ${page.label}`;
   const baseHref = workspaceHref(scope, section, page.id);
   const filterQuery = workspaceFilterQuery(page.read?.source, params);
+  const operatorTab = page.id === "account" || page.id === "access" ? page.id : undefined;
 
   return <AppShell view="overview" site={site} snapshot="" search={{ scope }} workspace={{ section, tab: page.id, title }}>
     <header className="heading">
       <div><h1>{group.label}</h1><p>{page.description}</p></div>
-      <label className="workspace-site"><span>Site scope</span>
+      {!operatorTab && <label className="workspace-site"><span>Site scope</span>
         <select value={scope.site} onChange={event => router.push(workspaceHref({ ...scope, site: event.currentTarget.value }, section, page.id))}>
           <option value="">All sites</option>
           {scope.site && !sites?.data?.some(({ site_id }) => site_id === scope.site) && <option value={scope.site}>{scope.site}</option>}
           {sites?.data?.map(site => <option key={site.site_id} value={site.site_id}>{site.name}</option>)}
         </select>
-      </label>
+      </label>}
     </header>
     <nav className="workspace-tabs" aria-label={`${group.label} pages`}>
       {group.pages.map(entry => <Link key={entry.id} href={workspaceHref(scope, section, entry.id)}
@@ -342,5 +345,6 @@ export function Workbench({ section }: { section: string }) {
     {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])}
       page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} />}
     {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
+    {operatorTab && <OperatorSettings tab={operatorTab} scope={scope} />}
   </AppShell>;
 }

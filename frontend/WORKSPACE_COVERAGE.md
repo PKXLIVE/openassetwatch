@@ -12,8 +12,8 @@ drawer. Section links retain the selected site, date range and cutoff.
 | Scoping and prioritization | Site selection, scope expiry and evidence reference, deterministic decision reasons | External scope, finding decisions | Authorized scope changes, approval and service exposure reads | Route and local draft tests, live scoped results pending |
 | Remediation and validation | Work-item list, verification quick views, before/after and resolution evidence, source finding links | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues | Adapter and fixture-backed evidence tests, live authorized results pending |
 | Insights | Metric catalog and result drawer, including window or site scope and measurement state | Outcome metric catalog and results | Scoped report generation and report history | Browser fixtures for UTC windows and measured zero, local report draft checks |
-| Operations and settings | Endpoint identities, credential status and existing theme controls | Agent registry | Operator session, Advisor, tool and knowledge catalogs, access administration | Live registry, existing theme checks |
-| Deployment | Existing production build and loopback Control Tower integration | Fixed read-only adapter | Delegated authentication and server-enforced site scope before shared use | Production build and loopback smoke tests |
+| Operations and settings | Endpoint identities, appearance, Account and Access screens, distinct session-required and permission-denied states | Agent registry | Operator session, Advisor, tool and knowledge catalogs, access administration | Live registry history and fixture-backed navigation and denial checks |
+| Deployment | Existing production build, read-only adapter and frontend readiness probe | Backend `/ready` | Delegated authentication and server-enforced site scope before shared use | Production build and fixture-backed readiness, protected lab refresh validation pending |
 
 Backend-paged lists search and sort the retrieved page. Next and Previous
 fetch authoritative pages. Type, severity, status, known exploitation and
@@ -43,6 +43,9 @@ operator session is available.
   APIs need site and object checks, CSRF protection for browser writes, and
   distinct `401`, `403` and revision-conflict responses. Keep shared
   administrative credentials server-side.
+  Confirm the [operator contract proposal](OPERATOR_INTEGRATION.md), including
+  session expiry, access administration, reauthentication, and CSRF, before
+  wiring any production authentication requests.
 - **Service inventory and exposure.** The scoped list needs
   `{site_id, asset_id?, protocol?, limit, offset}` and returns
   `{items: ServiceObservation[], total, offset, limit}`. Each observation
@@ -76,3 +79,5 @@ browser fixture suite exercises the UI independently of that deployment. Use
 an authenticated deployment of those contracts to verify live results.
 Before enabling shared deployment, verify authorized and denied sessions,
 server-enforced site isolation, and protected write and rollback paths.
+Use the [deployment readiness guide](DEPLOYMENT_READINESS.md) for the existing
+lab refresh and the production frontend probe.

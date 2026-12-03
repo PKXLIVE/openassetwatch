@@ -457,6 +457,8 @@ tr:hover td { background: var(--interactive-hover); }
 .workspace-unavailable p, .workspace-actions p { margin: 0; }
 .workspace-actions { margin: 12px 0; }
 .workspace-actions p { margin-right: auto; }
+.workspace-access-message { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.operator-settings .muted { margin-top: 5px; }
 .workspace-pagination { justify-content: flex-end; margin-top: 12px; }
 .workspace-controls:has(label) > button { align-self: end; }
 .workspace-sort { min-height: 44px; border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; text-align: left; }

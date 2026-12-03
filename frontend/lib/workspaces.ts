@@ -110,8 +110,8 @@ export const workspaceSections = [
   {
     id: "settings", label: "Settings", pages: [
       { id: "preferences", label: "Preferences", description: "Set this browser’s display preferences.", fields: [] },
-      { id: "access", label: "Access", description: "Review account and site access.",
-        fields: [], blocked: { action: "Manage access", reason: "An account and site authorization service is required." } },
+      { id: "account", label: "Account", description: "Review operator identity and session status.", fields: [] },
+      { id: "access", label: "Access", description: "Review site membership and effective permissions.", fields: [] },
     ],
   },
 ] satisfies { id: string; label: string; pages: WorkspacePage[] }[];

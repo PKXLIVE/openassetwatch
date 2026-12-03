@@ -30,6 +30,10 @@ selected scope. The header includes a labeled demonstration inbox and a local
 Account menu. The site selector provides display context for the full inventory
 response. Server-side tenant and site authorization is required before a shared
 deployment. The shell forwards neither browser credentials nor cookies.
+Protected reads link to Account when sign-in is required and to Access when
+permission is denied. The [operator integration handoff](OPERATOR_INTEGRATION.md)
+records the proposed backend contract. The [deployment readiness guide](DEPLOYMENT_READINESS.md)
+describes the frontend readiness probe and the protected lab refresh sequence.
 
 The header theme toggle saves your choice in this browser. The dashboard follows
 your system color scheme until you choose a theme. The sidebar and favicon share

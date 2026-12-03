@@ -22,6 +22,7 @@ async function startFixtureApi() {
   const server = createServer((request, response) => {
     const path = new URL(request.url, "http://127.0.0.1").pathname;
     const sources = {
+      "/ready": { status: "ready", service: "openassetwatch-control-tower", schema_state: "ready" },
       "/api/v1/sites": { sites: [{ site_id: site, name: "Fixture site" }, { site_id: "another-fixture-site", name: "Other fixture site" }] },
       "/api/v1/agents": { agents: [
         { agent_id: "collector-fixture-1", site_id: site, display_name: "Fixture gateway sensor", agent_type: "sensor", identity_status: "authenticated", last_seen_at: observed },
@@ -31,7 +32,7 @@ async function startFixtureApi() {
       "/api/v1/control-tower/assets": { assets: [] },
     };
     const fixture = request.method === "GET" && Object.hasOwn(sources, path) ? sources[path] : undefined;
-    response.writeHead(fixture ? 200 : 401, { "Content-Type": "application/json" });
+    response.writeHead(fixture ? 200 : path === "/api/v1/finding-work-items" ? 403 : 401, { "Content-Type": "application/json" });
     response.end(JSON.stringify(fixture ?? { detail: "Fixture denies protected reads" }));
   });
   server.listen(0, "127.0.0.1");
@@ -92,6 +93,11 @@ try {
     if (next.exitCode !== null) throw new Error("Production frontend exited.");
     try { return (await fetch(origin + "/api/dashboard/sites")).ok; } catch { return false; }
   }, "production frontend");
+  if (useFixtures) {
+    const readiness = await fetch(origin + "/api/ready");
+    assert.equal(readiness.status, 200);
+    assert.deepEqual(await readiness.json(), { status: "ready" });
+  }
   const projected = await (await fetch(`${origin}/api/dashboard/workspace-collectors?${new URLSearchParams({ site })}`)).json();
   assert.ok(projected.agents.every(row => row.site_id === site));
   assert.deepEqual(projected.agents.map(row => row.agent_id).sort(), scoped.map(row => row.agent_id).sort());
@@ -283,7 +289,13 @@ try {
     assert.equal(copied.searchParams.get("status"), "resolved");
     assert.equal(copied.searchParams.get("site"), site);
     await capture("findings-quick-view", width);
+    await activate(".workspace-record-link");
+    await waitFor(() => evaluate('Boolean(document.querySelector("dialog.drawer[open]"))'), "protected record drawer");
+    await evaluate(`history.pushState(null, "", ${JSON.stringify(`/workspaces/findings?${new URLSearchParams({ site, status: "active" })}`)})`);
+    await hasRecord("Browser fixture active 0");
+    assert.equal(await evaluate('Boolean(document.querySelector("dialog.drawer[open]"))'), false);
     await activate(".workspace-controls button:last-child");
+    await waitFor(() => fixtureQueries.at(-1)?.status === undefined && fixtureQueries.at(-1)?.offset === "0", "unfiltered reset request");
     await hasRecord("Browser fixture active 0");
     assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0" });
 
@@ -304,11 +316,32 @@ try {
     assert.deepEqual(await evaluate('[...document.querySelectorAll(".workspace-reading time")].map(time => time.dateTime)'),
       [new Date(Date.parse(asOf) - 7 * 24 * 60 * 60 * 1000).toISOString(), asOf, asOf]);
     await capture("metric-details", width);
+
+    await call("Page.navigate", { url: `${origin}/?${scope}` });
+    await activate(".account-control");
+    await activate('#header-account a[href*="tab=account"]');
+    await waitFor(() => evaluate('document.querySelector(".operator-settings h2")?.textContent === "Operator account"'), "operator account settings");
+    assert.equal(await evaluate('document.querySelectorAll(".operator-settings button:disabled").length'), 2);
+    assert.equal(await evaluate('Boolean(document.querySelector(".operator-settings input"))'), false);
+    assert.equal(new URL(await evaluate("location.href")).searchParams.get("site"), site);
+    await activate('.operator-settings a[href*="tab=access"]');
+    await waitFor(() => evaluate('document.querySelector(".operator-settings h2")?.textContent === "Site access"'), "site access settings");
+    assert.equal(await evaluate('document.querySelector(".operator-settings button").disabled'), true);
+    assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true);
+
+    if (useFixtures) {
+      await call("Page.navigate", { url: `${origin}/workspaces/findings?${new URLSearchParams({ site, tab: "vulnerabilities" })}` });
+      await waitFor(() => evaluate('document.querySelector(".workspace-access-message")?.textContent.includes("An operator session is required.")'), "401 sign-in guidance");
+      assert.ok(await evaluate('document.querySelector(".workspace-access-message a").href.includes("tab=account")'));
+      await call("Page.navigate", { url: `${origin}/workspaces/work?${new URLSearchParams({ site, tab: "work-items" })}` });
+      await waitFor(() => evaluate('document.querySelector(".workspace-access-message")?.textContent.includes("Access denied for this operation.")'), "403 permission guidance");
+      assert.ok(await evaluate('document.querySelector(".workspace-access-message a").href.includes("tab=access")'));
+    }
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, current links, compact and mobile navigation, scoped records, authorization denial, search/reset, selection, drawer focus, Escape, local draft validation, quick-view history and copy, evidence review and metric windows" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access, and fixture-backed denial and readiness" }));
 } finally {
   ws?.close();
   chrome?.kill();

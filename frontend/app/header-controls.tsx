@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { searchWorkspace, type SearchSource } from "../lib/search";
+import { workspaceHref } from "../lib/workspaces";
 import { ThemeToggle } from "./theme-toggle";
 
 const noticeExamples = [
@@ -124,6 +125,8 @@ export function HeaderControls({ source, overviewUrl }: { source: SearchSource; 
     {panel === "account" && <section ref={menu} className="header-popover account-popover" id="header-account" aria-labelledby="account-heading">
       <div className="header-popover-top"><div><h2 id="account-heading">Local workspace</h2><p className="muted">Profile details unavailable</p></div></div>
       <Link className="header-list-item" href={overviewUrl} prefetch={false} onClick={() => { setPanel(null); account.current?.focus(); }}>Overview</Link>
+      <Link className="header-list-item" href={workspaceHref(source.scope, "settings", "account")} prefetch={false} onNavigate={() => setPanel(null)}>Operator account</Link>
+      <Link className="header-list-item" href={workspaceHref(source.scope, "settings", "access")} prefetch={false} onNavigate={() => setPanel(null)}>Site access</Link>
       <button className="header-list-item" type="button" onClick={showSearch}>Search workspace</button>
     </section>}
 

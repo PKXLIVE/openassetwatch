@@ -16,6 +16,15 @@ test("workspace navigation retains only established scope and selects known sect
   assert.equal(workspacePages("__proto__"), undefined);
 });
 
+test("operator access provides distinct destinations for absent credentials and denied permissions", async () => {
+  const { operatorReadFailure } = await import("../lib/operator-access.ts");
+  assert.equal(operatorReadFailure(401).tab, "account");
+  assert.equal(operatorReadFailure(403).tab, "access");
+  assert.notEqual(operatorReadFailure(401).message, operatorReadFailure(403).message);
+  assert.equal(operatorReadFailure(503), undefined);
+  assert.ok(workspacePages("settings").some(({ id }) => id === "account"));
+});
+
 test("inventory scopes, deduplicates, sorts and CSV-escapes rows from live responses", () => {
   const [page] = workspacePages("inventory");
   const { rows } = inventoryPage({
