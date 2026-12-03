@@ -54,6 +54,8 @@ try {
   const projected = await (await fetch(`${origin}/api/dashboard/workspace-collectors?${new URLSearchParams({ site })}`)).json();
   assert.ok(projected.agents.every(row => row.site_id === site));
   assert.deepEqual(projected.agents.map(row => row.agent_id).sort(), scoped.map(row => row.agent_id).sort());
+  const restricted = await fetch(`${origin}/api/dashboard/findings-list?${new URLSearchParams({ site, status: "active", severity: "high" })}`);
+  assert.ok([401, 403].includes(restricted.status), "Protected findings must deny requests without an operator session in the validation lab.");
   chrome = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking",
     "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
   { stdio: "ignore", windowsHide: true });
@@ -66,6 +68,7 @@ try {
   await once(ws, "open");
   let nextId = 0;
   const pending = new Map();
+  const fixtureQueries = [];
   ws.addEventListener("message", ({ data }) => {
     const message = JSON.parse(data);
     if (message.id) {
@@ -83,6 +86,18 @@ try {
         (request.method !== "GET" || Object.keys(request.headers).some(key => /^(authorization|x-openassetwatch-.*token)$/i.test(key)))) {
         unexpectedBrowserRequests.push(request.method);
       }
+    } else if (message.method === "Fetch.requestPaused") {
+      const { requestId, request } = message.params;
+      const query = new URL(request.url).searchParams;
+      fixtureQueries.push(Object.fromEntries(query));
+      const offset = Number(query.get("offset"));
+      const status = query.get("status") ?? "active";
+      const title = `Browser fixture ${status} ${offset}`;
+      const body = JSON.stringify({ items: [{ finding_id: title, site_id: site, title, status }], total: status === "resolved" ? 1 : 51 });
+      void call("Fetch.fulfillRequest", {
+        requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/json" }],
+        body: Buffer.from(body).toString("base64"),
+      }).catch(() => failures.push("Could not fulfill findings browser fixture"));
     }
   });
   const call = (method, params = {}) => new Promise((resolve, reject) => {
@@ -105,6 +120,7 @@ try {
     await key("Enter", 13);
   };
   for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
+  await call("Fetch.enable", { patterns: [{ urlPattern: `${origin}/api/dashboard/findings-list*` }] });
   const completed = [];
   for (const width of [1280, 390]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
@@ -147,11 +163,28 @@ try {
     assert.equal(await evaluate('document.querySelector(".workspace-draft .workspace-unavailable button").disabled'), true);
     await activate('.workspace-draft .workspace-controls button[type="button"]');
     assert.equal(await evaluate('Boolean(document.querySelector(".workspace-draft [role=alert]"))'), false);
+
+    fixtureQueries.length = 0;
+    await call("Page.navigate", { url: `${origin}/workspaces/findings?${new URLSearchParams({ site })}` });
+    const hasRecord = name => waitFor(() => evaluate(`document.querySelector(".workspace-record-link")?.textContent === ${JSON.stringify(name)}`), name);
+    await hasRecord("Browser fixture active 0");
+    await activate(".workspace-pagination button:last-child");
+    await hasRecord("Browser fixture active 50");
+    await evaluate(`(() => {
+      const select = document.querySelector('.workspace-controls select[name="status"]');
+      select.value = "resolved";
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    await hasRecord("Browser fixture resolved 0");
+    assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0", status: "resolved" });
+    await activate(".workspace-controls button:last-child");
+    await hasRecord("Browser fixture active 0");
+    assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0" });
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, search/reset, selection, drawer focus, Escape and local draft validation" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, verified: "navigation, live scoped records, live authorization denial, search/reset, selection, drawer focus, Escape, local draft validation and fixture-backed server filters" }));
 } finally {
   ws?.close();
   chrome?.kill();

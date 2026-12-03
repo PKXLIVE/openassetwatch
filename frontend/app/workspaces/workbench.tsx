@@ -6,6 +6,7 @@ import { useEffect, useId, useState } from "react";
 import type { Site } from "../../lib/contracts";
 import { dashboardUrl, hour, ranges, readScope, timestamp, type Scope } from "../../lib/dashboard";
 import { browseRows, exportRows, inventoryPage, maxWorkspaceOffset, metricResult, workspaceHref, workspaceLimit, workspaceSections, type WorkbenchField, type WorkspacePage, type WorkspaceRow } from "../../lib/workspaces";
+import { workspaceFilters } from "../../lib/workspace-filters";
 import { workflowDrafts } from "../../lib/workflow-drafts";
 import { AppShell } from "../app-shell";
 import { DetailDrawer } from "../detail-drawer";
@@ -75,19 +76,21 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
   const [offset, setOffset] = useState(0);
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState({ field: "title", direction: "asc" as "asc" | "desc" });
-  const [filter, setFilter] = useState("");
+  const [localStatus, setLocalStatus] = useState("");
+  const [remoteFilters, setRemoteFilters] = useState<Record<string, string>>({});
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [detail, setDetail] = useState<WorkspaceRow>();
   const [notice, setNotice] = useState("");
   const read = page.read;
   const required = read?.site === "required" && !site;
   const remoteOffset = read?.paged ? offset : 0;
-  const requestKey = JSON.stringify([page.id, site, remoteOffset, revision]);
+  const filterQuery = new URLSearchParams(Object.entries(remoteFilters).filter(([, value]) => value)).toString();
+  const requestKey = JSON.stringify([page.id, site, remoteOffset, filterQuery, revision]);
 
   useEffect(() => {
     if (!read || required) return;
     const controller = new AbortController();
-    const params = new URLSearchParams();
+    const params = new URLSearchParams(filterQuery);
     if (site && read.site) params.set("site", site);
     if (read.paged) params.set("offset", String(remoteOffset));
     const apply = (result: Loaded["result"]) => {
@@ -100,16 +103,16 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
       else apply({ error: response.status });
     }).catch(() => apply({ error: 502 }));
     return () => controller.abort();
-  }, [page, read, required, site, remoteOffset, requestKey]);
+  }, [page, read, required, site, remoteOffset, filterQuery, requestKey]);
 
   if (!read || required) return <p className="message">Select a site to review external scope.</p>;
   const result = loaded?.key === requestKey ? loaded.result : undefined;
   const columns = page.fields.filter(field => !field.detail);
-  const status = columns.find(field => field.format === "status");
+  const status = read.paged ? undefined : columns.find(field => field.format === "status");
   const available = result && "rows" in result ? result : undefined;
   const records = available?.rows ?? [];
   const options = status ? [...new Set(records.map(row => row.cells[status.key]).filter(value => typeof value === "string"))].sort() : [];
-  const visibleFilter = options.includes(filter) ? filter : "";
+  const visibleFilter = options.includes(localStatus) ? localStatus : "";
   const rows = browseRows(visibleFilter && status ? records.filter(row => row.cells[status.key] === visibleFilter) : records, query, sort.field, sort.direction);
   const visible = read.paged ? rows : rows.slice(offset, offset + workspaceLimit);
   const total = available ? (read.paged ? available.total : rows.length) : 0;
@@ -123,7 +126,6 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
   function paginate(next: number) {
     setOffset(next);
     resetSelection();
-    if (read?.paged) setFilter("");
   }
 
   function updateSearch(value: string) {
@@ -162,16 +164,24 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
     <div className="workspace-controls">
       <label><span>{read.paged ? "Search this page" : "Search records"}</span>
         <input type="search" maxLength={160} value={query} onChange={event => updateSearch(event.currentTarget.value)} /></label>
+      {workspaceFilters(read.source).map(({ key, label, values }) => <label key={key}><span>{label}</span>
+        <select name={key} value={remoteFilters[key] ?? ""} onChange={event => {
+          setRemoteFilters({ ...remoteFilters, [key]: event.currentTarget.value });
+          setOffset(0);
+          resetSelection();
+        }}><option value="">Any</option>{values.map(value => <option key={value} value={value}>
+          {value === "true" ? "Yes" : value === "false" ? "No" : value.replace(/[-_]/g, " ")}
+        </option>)}</select></label>)}
       {status && <label><span>{status.label}</span><select value={visibleFilter} onChange={event => {
-        setFilter(event.currentTarget.value);
-        if (!read.paged) setOffset(0);
+        setLocalStatus(event.currentTarget.value);
+        setOffset(0);
         resetSelection();
       }}>
         <option value="">Any</option>{options.map(option => <option key={option} value={option}>{option.replaceAll("-", " ")}</option>)}
       </select></label>}
       <button className="shell-control workspace-button" type="button" onClick={() => { setRevision(revision + 1); resetSelection(); }}>Refresh</button>
-      <button className="shell-control workspace-button" type="button" disabled={!query && !filter && sort.field === "title" && sort.direction === "asc" && !offset}
-        onClick={() => { setQuery(""); setFilter(""); setOffset(0); setSort({ field: "title", direction: "asc" }); resetSelection(); }}>Reset</button>
+      <button className="shell-control workspace-button" type="button" disabled={!query && !localStatus && !filterQuery && sort.field === "title" && sort.direction === "asc" && !offset}
+        onClick={() => { setQuery(""); setLocalStatus(""); setRemoteFilters({}); setOffset(0); setSort({ field: "title", direction: "asc" }); resetSelection(); }}>Reset</button>
     </div>
     {!result && <p className="message" role="status">Loading records…</p>}
     {result && "error" in result && <p className="message" role="status">{result.error === 401 || result.error === 403
@@ -205,7 +215,7 @@ function WorkspaceRecords({ page, scope }: { page: WorkspacePage; scope: Scope }
           <td><button className="quiet-button workspace-record-link" type="button" onClick={() => setDetail(row)}>{row.title}</button></td>
           {columns.map(field => <td key={field.key}>{display(field, row.cells[field.key])}</td>)}
         </tr>)}</tbody></table>
-      </div> : <p className="message">{query || visibleFilter ? "No records match this filter." : "No records are available on this page."}</p>}
+      </div> : <p className="message">{query || visibleFilter || filterQuery ? "No records match this filter." : "No records are available on this page."}</p>}
       <div className="workspace-controls workspace-pagination" aria-label="Pagination">
         <button type="button" className="shell-control workspace-button" disabled={!offset} onClick={() => paginate(offset - workspaceLimit)}>Previous</button>
         <span>Page {Math.floor(offset / workspaceLimit) + 1}</span>

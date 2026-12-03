@@ -1,4 +1,5 @@
 import { maxWorkspaceOffset, workspaceLimit } from "../../../../lib/workspaces.ts";
+import { workspaceFilters } from "../../../../lib/workspace-filters.ts";
 
 const sources = {
   assets: "/api/v1/control-tower/assets",
@@ -104,8 +105,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
     } else if (workspace) {
       const rawOffset = query.get("offset") ?? "0";
       const offset = Number(rawOffset);
+      const filters = workspaceFilters(source);
+      const baseKeys = workspace.paged ? ["site", "offset"] : workspace.projection ? ["site"] : [];
       if ([...query.keys()].length !== new Set(query.keys()).size
-        || [...query.keys()].some(key => !(key === "site" && (workspace.paged || workspace.projection)) && !(key === "offset" && workspace.paged))
+        || [...query].some(([key, value]) => !baseKeys.includes(key) && !filters.some(filter => filter.key === key && filter.values.includes(value)))
         || (workspace.requiresSite && !site)
         || hasInvalidSite
         || !/^\d{1,5}$/.test(rawOffset) || offset > maxWorkspaceOffset || offset % workspaceLimit !== 0) {
@@ -115,6 +118,10 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
         if (site) upstreamUrl.searchParams.set("site_id", site);
         upstreamUrl.searchParams.set("limit", String(workspaceLimit));
         upstreamUrl.searchParams.set("offset", String(offset));
+        for (const { key } of filters) {
+          const value = query.get(key);
+          if (value !== null) upstreamUrl.searchParams.set(key, value);
+        }
       }
     } else if (source === "active" || source === "acknowledged") {
       if (site) upstreamUrl.searchParams.set("site_id", site);

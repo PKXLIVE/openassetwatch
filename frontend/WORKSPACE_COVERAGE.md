@@ -14,7 +14,9 @@ the selected site, date range and cutoff.
 | Deployment | Existing production build and loopback Control Tower integration | Fixed read-only adapter | Delegated authentication and server-enforced site scope before shared use |
 
 Backend-paged lists search and sort the retrieved page. Next and Previous
-fetch authoritative pages. CSV export is limited to shown or selected
+fetch authoritative pages. Type, severity, status, known exploitation and
+action-band filters apply before pagination where the source supports them.
+CSV export is limited to shown or selected
 records. Unauthorized responses, empty collections and unavailable
 capabilities appear as distinct states.
 
@@ -57,5 +59,9 @@ operator session is available.
 Run the frontend tests, typecheck, build, and desktop and narrow browser
 checks. Exercise workspace navigation, filtering, selection, details and
 keyboard dismissal against the production frontend and validation API.
+Check that the deployed API includes the external-scope list, verification
+queue and outcome metrics routes available in the repository. Older validation
+images can return `404` for these routes. Use an authenticated deployment of
+those contracts to verify live results.
 Before enabling shared deployment, verify authorized and denied sessions,
 server-enforced site isolation, and protected write and rollback paths.

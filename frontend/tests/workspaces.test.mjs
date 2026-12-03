@@ -63,6 +63,29 @@ test("metric reads accept only canonical identifiers and complete UTC windows", 
   assert.equal(url.search, "?site_id=north");
 });
 
+test("workspace filters apply to upstream pages and accept only source-specific values", async (t) => {
+  const upstream = t.mock.method(globalThis, "fetch", async () => Response.json({ items: [], total: 0 }));
+  const read = (source, query) => GET(new Request(`http://localhost/api/dashboard/${source}?${query}`), {
+    params: Promise.resolve({ source }),
+  });
+  assert.equal((await read("findings-list", "status=active&status=resolved")).status, 400);
+  assert.equal((await read("findings-list", "severity=unknown")).status, 400);
+  assert.equal((await read("findings-list", "known_exploited=false")).status, 400);
+  assert.equal((await read("unverified", "verification_state=verified")).status, 400);
+  assert.equal(upstream.mock.callCount(), 0);
+
+  assert.equal((await read("findings-list", "site=north&offset=50&status=active&severity=high")).status, 200);
+  const [findingsUrl] = upstream.mock.calls[0].arguments;
+  assert.deepEqual(Object.fromEntries(findingsUrl.searchParams), {
+    site_id: "north", limit: "50", offset: "50", status: "active", severity: "high",
+  });
+  assert.equal((await read("vulnerabilities", "known_exploited=false&match_status=affected")).status, 200);
+  const [vulnerabilitiesUrl] = upstream.mock.calls[1].arguments;
+  assert.equal(vulnerabilitiesUrl.searchParams.get("known_exploited"), "false");
+  assert.equal(vulnerabilitiesUrl.searchParams.get("match_status"), "affected");
+  assert.equal((await read("external-scopes", "site=north&status=expired")).status, 200);
+});
+
 test("workspace asset delivery scopes records on the server and projects only display fields", async (t) => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ assets: [
     { asset_key: "north:a", asset_id: "a", site_id: "north", hostname: "Inventory asset", metadata_json: { internal: "ignored" } },
