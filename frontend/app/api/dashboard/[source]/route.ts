@@ -1,5 +1,6 @@
 import { maxWorkspaceOffset, workspaceLimit } from "../../../../lib/workspaces.ts";
 import { workspaceFilters } from "../../../../lib/workspace-filters.ts";
+import { apiOrigin } from "../../../../lib/api-origin.ts";
 
 const sources = {
   assets: "/api/v1/control-tower/assets",
@@ -57,16 +58,6 @@ function projectSiteRows(body: unknown, projection: NonNullable<WorkspaceSource[
     records.push(Object.fromEntries(known));
   }
   return { [projection.key]: records };
-}
-
-function apiOrigin() {
-  const origin = new URL(process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000");
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
-  if (origin.username || origin.password || origin.pathname !== "/" || origin.search || origin.hash ||
-      (origin.protocol !== "https:" && !(origin.protocol === "http:" && loopback))) {
-    throw new Error("Invalid Control Tower API origin");
-  }
-  return origin;
 }
 
 export async function GET(request: Request, { params }: { params: Promise<{ source: string }> }) {

@@ -38,3 +38,44 @@ test("authentication failures remain visible without relaying upstream credentia
   assert.equal(response.status, 401);
   assert.deepEqual(await response.json(), { error: "Control Tower API request failed" });
 });
+
+test("readiness reflects only the backend and database readiness contract", async (t) => {
+  const { GET: readiness } = await import("../app/api/ready/route.ts");
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json({
+    status: "ready", service: "openassetwatch-control-tower", schema_state: "ready", current_schema_version: 9,
+  }));
+  const result = await readiness(new Request("http://localhost/api/ready?path=/wrong", {
+    headers: { Cookie: "synthetic=value", Authorization: "Bearer synthetic" },
+  }));
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { status: "ready" });
+  assert.equal(result.headers.get("Cache-Control"), "no-store");
+  const [origin, options] = fetch.mock.calls[0].arguments;
+  assert.equal(origin.pathname, "/ready");
+  assert.equal(origin.search, "");
+  assert.deepEqual([...new Headers(options.headers).keys()], ["accept"]);
+  assert.equal(options.redirect, "error");
+
+  for (const upstream of [
+    () => Response.json({ status: "ready", schema_state: "unready" }),
+    () => Response.json({ status: "unready", failure_code: "private-detail" }, { status: 503 }),
+    () => new Response("Unexpected content"),
+    () => { throw new Error("Private endpoint unreachable"); },
+  ]) {
+    fetch.mock.mockImplementation(upstream);
+    const response = await readiness();
+    assert.equal(response.status, 503);
+    assert.deepEqual(await response.json(), { status: "unready" });
+  }
+
+  const previousOrigin = process.env.OAW_API_ORIGIN;
+  const requests = fetch.mock.callCount();
+  try {
+    process.env.OAW_API_ORIGIN = "http://internal.example";
+    assert.equal((await readiness()).status, 503);
+    assert.equal(fetch.mock.callCount(), requests);
+  } finally {
+    if (previousOrigin === undefined) delete process.env.OAW_API_ORIGIN;
+    else process.env.OAW_API_ORIGIN = previousOrigin;
+  }
+});
