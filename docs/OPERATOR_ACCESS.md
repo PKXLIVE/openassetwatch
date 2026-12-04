@@ -76,14 +76,28 @@ every authentication and access-administration event.
   - Returned as `csrf_token` in the session view.
 - **Timeouts:**
   - Idle timeout is 30 minutes, absolute timeout 8 hours.
-  - Activity extends the idle expiry, never past the absolute expiry.
-  - Reading `GET /auth/session` is not activity, so a page that polls its timer
-    does not keep an idle session alive.
+  - Only a request that succeeds is activity. It extends the idle expiry once
+    the route has done its work, never past the absolute expiry.
+  - A refused request never extends it, whatever the reason:
+    - an untrusted origin, or a missing or stale CSRF token;
+    - a missing permission or stale authentication;
+    - an unknown object or a malformed body;
+    - a wrong password;
+    - a rate limit.
+  - Reading `GET /auth/session` is not activity either, so a page that polls
+    its timer does not keep an idle session alive.
 - **Validity:** a session is valid only while it is unrevoked, inside both
   expiries and its account is active. A revocation, a disabled account or a
   lost administrator flag takes effect on the next request.
 - **Rotation:**
   - Reauthentication and a password change issue a new cookie and CSRF token.
+  - Each runs in one transaction:
+    - The account and the session rows are locked.
+    - The password is verified against the locked account.
+    - The rotation applies only if the session still has the cookie the
+      request presented.
+  - A request that read the session before another request rotated it is
+    refused with `401 session_expired`. It never replaces the newer cookie.
   - Both restart the 5-minute recent-authentication clock.
   - A password change ends the operator's other sessions.
   - An administrator's password reset or disable ends all of that operator's
@@ -127,15 +141,51 @@ every authentication and access-administration event.
 - **How failures are counted:**
   - The counts come from the audit table, so they hold across processes and
     restarts.
+  - Each attempt runs in one transaction that does all of this:
+    - takes transaction-scoped PostgreSQL advisory locks, for the username and
+      the client address (login) or for the operator (reauthentication and
+      password change);
+    - counts earlier failures;
+    - verifies the password;
+    - records the outcome.
+
+    Concurrent attempts, in any number of backend processes, wait for each
+    other and see each other's failures. They cannot pass a limit together.
+  - Attempts that share a count are therefore handled one at a time. Each
+    takes about one password hash.
   - A refused login records the SHA-256 of the username tried, never the text.
 - **Identical refusals:** unknown usernames, wrong passwords and disabled
   accounts all get the same `401 invalid_credentials`. An unknown username
   still costs one full password hash.
 - **Password hashing:**
-  - scrypt with N=2^15, r=8 and p=1 (32 MiB, about 0.1 second per hash), with
-    a 16-byte random salt.
-  - Verification computes only that exact cost, so a damaged stored hash
-    cannot demand more memory.
+  - New hashes use scrypt with N=2^15, r=8 and p=3, and a 16-byte random salt.
+    Each hash needs 32 MiB of memory.
+  - **Earlier hashes:** hashes stored at checkpoint 1's first cost (N=2^15,
+    r=8, p=1) still verify. They are rehashed at the current cost on the next
+    successful login. That is not a password change, so it leaves the
+    revision and `password_changed_at` alone.
+  - **Fixed costs:** verification computes only these two costs, so a damaged
+    stored hash cannot demand more memory or time.
+  - **Measured cost** in the backend image (Python 3.12, OpenSSL 3.5, 32-CPU
+    development host):
+
+    | Concurrent hashes | Median time per hash | Hashes per second | Peak process memory |
+    | --- | --- | --- | --- |
+    | 1 | 0.19 s | 5.4 | 52 MiB |
+    | 2 (the default gate) | 0.19 s | 10.4 | 85 MiB |
+    | 4 | 0.20 s | 19.2 | 149 MiB |
+
+  - **Memory budget:** each concurrent hash adds 32 MiB.
+    - One backend process with the default gate of 2 needs up to 64 MiB for
+      hashing.
+    - W processes need up to W × gate × 32 MiB; the largest gate, 16, needs
+      512 MiB per process.
+    - Size `OPENASSETWATCH_PASSWORD_HASH_CONCURRENCY` and the worker count to
+      the host.
+  - **Requests that hash more than once:**
+    - A login that rehashes an earlier hash costs two hashes.
+    - A password change costs up to three: the current password, the reuse
+      check and the new hash.
 
 ## Limitations
 
@@ -145,9 +195,19 @@ every authentication and access-administration event.
   - If the frontend server does not send that header, every browser behind it
     shares one address, so the per-address limit counts them together.
   - Per-username limits are unaffected.
-- **Concurrent attempts:** rate-limit counts are read before a password is
-  verified, so a few concurrent attempts can pass the limit together. The
-  hashing gate bounds how many.
+- **Serialized attempts:** attempts that share a username, a client address
+  or an operator wait for each other, and each holds a database connection and
+  a hashing slot while it waits.
+  - A flood against one username or one address therefore slows other
+    attempts that share its count.
+  - It also fills the hashing gate sooner, which answers
+    `429 authentication_busy`.
+  - Behind a frontend server that sends no `X-Forwarded-For`, all logins share
+    one address and are handled one at a time: about 5 per second at the
+    measured hash cost.
+- **Transaction isolation:** every operator access transaction explicitly runs
+  at `READ COMMITTED`, whatever the server's default. The advisory locks,
+  row locks and conditional updates provide the guarantees above.
 - **Rate-limited attempts** are refused but not recorded, so a flood of them
   adds no rows.
 
@@ -169,5 +229,10 @@ Migration `0011_operator_access` adds four tables:
   permissions and the hashing gate.
 - **PostgreSQL tests:** `backend/tests/test_operator_access_postgres.py` covers
   every route over real HTTP, with cookie attributes checked on the wire.
+  - Concurrency tests release many requests at once with the per-process
+    hashing gate widened, so only the database locks can hold the limits. Each
+    request uses its own database connection, as separate backend processes
+    would. Other tests hold one request after it has read its session and
+    rotate the session meanwhile.
   - It runs with `OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST=1`.
   - See [development validation](DEVELOPMENT_VALIDATION.md).

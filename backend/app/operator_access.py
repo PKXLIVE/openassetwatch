@@ -42,12 +42,19 @@ MAX_PASSWORD_CHARACTERS = 256
 # to 256 characters can be longer when decomposed.
 MAX_PASSWORD_INPUT = 1024
 
-# Fixed scrypt cost: 32 MiB and roughly 0.1 s per hash. Verification computes
-# only this exact cost, so a damaged stored hash cannot demand more memory.
+# scrypt cost. New hashes use N=2^15, r=8, p=3: 32 MiB of memory per hash,
+# with three sequential passes. Checkpoint 1 first stored N=2^15, r=8, p=1;
+# those hashes still verify and are rehashed at the current cost on the next
+# successful login. Verification computes only these two costs, so a damaged
+# stored hash cannot demand more memory or time.
 _SCRYPT_N = 1 << 15
 _SCRYPT_R = 8
-_SCRYPT_P = 1
+_SCRYPT_P = 3
 _SCRYPT_PARAMS = f"n={_SCRYPT_N},r={_SCRYPT_R},p={_SCRYPT_P}"
+_SCRYPT_COSTS = {
+    _SCRYPT_PARAMS: (_SCRYPT_N, _SCRYPT_R, _SCRYPT_P),
+    "n=32768,r=8,p=1": (1 << 15, 8, 1),
+}
 _SCRYPT_MAXMEM = 64 << 20
 _SCRYPT_LENGTH = 32
 _SALT_BYTES = 16
@@ -114,10 +121,10 @@ def _unb64(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
-def _scrypt(password: str, salt: bytes) -> bytes:
+def _scrypt(password: str, salt: bytes, params: str = _SCRYPT_PARAMS) -> bytes:
+    n, r, p = _SCRYPT_COSTS[params]
     return hashlib.scrypt(
-        _compose(password).encode("utf-8"), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P,
-        maxmem=_SCRYPT_MAXMEM, dklen=_SCRYPT_LENGTH,
+        _compose(password).encode("utf-8"), salt=salt, n=n, r=r, p=p, maxmem=_SCRYPT_MAXMEM, dklen=_SCRYPT_LENGTH,
     )
 
 
@@ -134,7 +141,7 @@ def verify_password(password: object, encoded: object) -> bool:
     if len(_compose(password)) > MAX_PASSWORD_CHARACTERS:
         return False
     parts = encoded.split("$")
-    if len(parts) != 5 or parts[:3] != ["scrypt", "v1", _SCRYPT_PARAMS]:
+    if len(parts) != 5 or parts[:2] != ["scrypt", "v1"] or parts[2] not in _SCRYPT_COSTS:
         return False
     try:
         salt, expected = _unb64(parts[3]), _unb64(parts[4])
@@ -142,7 +149,14 @@ def verify_password(password: object, encoded: object) -> bool:
         return False
     if len(salt) != _SALT_BYTES or len(expected) != _SCRYPT_LENGTH:
         return False
-    return hmac.compare_digest(_scrypt(password, salt), expected)
+    return hmac.compare_digest(_scrypt(password, salt, parts[2]), expected)
+
+
+def needs_rehash(encoded: str) -> bool:
+    """Whether a stored hash that verified was made at an earlier cost."""
+
+    parts = encoded.split("$")
+    return len(parts) == 5 and parts[2] != _SCRYPT_PARAMS
 
 
 _unknown_hash: str | None = None

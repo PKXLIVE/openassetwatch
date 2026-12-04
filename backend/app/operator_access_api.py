@@ -6,6 +6,10 @@ with a session cookie is refused as ambiguous, and one that carries only the
 token has no session. Every POST needs a trusted ``Origin``; every POST made
 with a session also needs that session's CSRF token, and the login POST needs
 the login challenge instead. Refusals return ``{detail, code}``.
+
+Only a request that succeeds counts as activity: the idle expiry is extended
+after the route has done its work, never for a refused request, and never for
+``GET /auth/session``, which a page may poll for its timer.
 """
 
 from __future__ import annotations
@@ -40,8 +44,6 @@ from .operator_access import (
     normalize_username,
     origin_trusted,
     site_permissions,
-    unknown_account_hash,
-    verify_password,
 )
 from .operator_access_contracts import (
     AdministratorChangeRequest,
@@ -125,17 +127,40 @@ def _trusted_origin(request: Request) -> None:
         raise OperatorAccessError(403, "csrf_failed", "request origin is not trusted")
 
 
-def _session(request: Request, *, touch: bool = True, during_password_change: bool = False) -> dict[str, Any]:
+def _session(request: Request, *, during_password_change: bool = False) -> dict[str, Any]:
+    """The request's active session. Reading it is not activity; see ``_activity``."""
+
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         raise OperatorAccessError(401, "authentication_required", "sign in to continue")
-    context = _call(lambda: _store().resolve_session(token, touch=touch))
+    context = _call(lambda: _store().resolve_session(token))
     if context is None:
         raise OperatorAccessError(401, "session_expired", "the session has ended; sign in again")
     if context["must_change_password"] and not during_password_change:
         raise OperatorAccessError(403, "password_change_required", "change the temporary password first")
     context["token"] = token
     return context
+
+
+def _activity(context: dict[str, Any]) -> None:
+    """Extend the idle expiry once a request has succeeded.
+
+    Called by each route as its last step, so a refused request never extends
+    it. Failing to extend is safe, so a database error here does not fail a
+    request whose work is done.
+    """
+
+    try:
+        _store().record_activity(context["session_id"], context["token"])
+    except SQLAlchemyError:
+        pass
+
+
+def _done(context: dict[str, Any], result: Any) -> Any:
+    """Record activity for a route that succeeded with ``result``."""
+
+    _activity(context)
+    return result
 
 
 def _csrf(request: Request, context: dict[str, Any]) -> None:
@@ -218,7 +243,7 @@ def _view(context: dict[str, Any], token: str) -> dict[str, Any]:
 def _fresh_view(response: Response, token: str) -> dict[str, Any]:
     """Set the session cookie and return the view of the session it names."""
 
-    context = _call(lambda: _store().resolve_session(token, touch=False))
+    context = _call(lambda: _store().resolve_session(token))
     if context is None:
         raise OperatorAccessError(401, "session_expired", "the session has ended; sign in again")
     _set_session_cookie(response, token)
@@ -252,22 +277,11 @@ def login(payload: LoginRequest, request: Request, response: Response) -> dict[s
     if not login_challenge_matches(request.cookies.get(LOGIN_COOKIE), request.headers.get(CSRF_HEADER),
                                    _wall_clock()):
         raise OperatorAccessError(403, "csrf_failed", "request a new login challenge and retry")
-    store = _store()
-    client = _client(request)
     username = normalize_username(payload.username)
     key = attempt_key(username or payload.username.strip().lower())
-    wait = _call(lambda: store.login_retry_after(key, client))
-    if wait is not None:
-        raise OperatorAccessError(429, "rate_limited", "too many attempts; wait and retry", retry_after=wait)
     with HASH_GATE.slot():
-        account = _call(lambda: store.account_for_login(username)) if username else None
-        verified = verify_password(payload.password, account["password_hash"] if account else unknown_account_hash())
-    if not verified or account is None or account["status"] != "active":
-        _call(lambda: store.record_event(event_type="login-failed", outcome="refused",
-                                         operator_id=account["operator_id"] if account else None,
-                                         client_address=client, attempt=key))
-        raise OperatorAccessError(401, "invalid_credentials", "invalid username or password")
-    token = _call(lambda: store.open_session(account, client_address=client, user_agent=_user_agent(request)))
+        token = _call(lambda: _store().login(username, payload.password, attempt=key, client_address=_client(request),
+                                             user_agent=_user_agent(request)))
     _clear_cookie(response, LOGIN_COOKIE)
     response.headers.update(_NO_STORE)
     return _fresh_view(response, token)
@@ -278,7 +292,7 @@ def logout(request: Request) -> Response:
     _single_principal(request)
     _trusted_origin(request)
     token = request.cookies.get(SESSION_COOKIE)
-    context = _call(lambda: _store().resolve_session(token, touch=False)) if token else None
+    context = _call(lambda: _store().resolve_session(token)) if token else None
     if context is None:
         return _no_content(SESSION_COOKIE)
     context["token"] = token
@@ -293,31 +307,16 @@ def session(request: Request, response: Response) -> dict[str, Any]:
     _single_principal(request)
     # Reading the session is not activity: a page that polls its timer does
     # not keep an idle session alive.
-    context = _session(request, touch=False, during_password_change=True)
+    context = _session(request, during_password_change=True)
     response.headers.update(_NO_STORE)
     return _view(context, context["token"])
-
-
-def _secret_wait(store: SqlOperatorAccessStore, operator_id: str) -> None:
-    wait = _call(lambda: store.secret_retry_after(operator_id))
-    if wait is not None:
-        raise OperatorAccessError(429, "rate_limited", "too many attempts; wait and retry", retry_after=wait)
 
 
 @router.post("/auth/reauthenticate", response_model=SessionView)
 def reauthenticate(payload: ReauthenticateRequest, request: Request, response: Response) -> dict[str, Any]:
     context = _session_post(request)
-    store = _store()
-    client = _client(request)
-    _secret_wait(store, context["operator_id"])
     with HASH_GATE.slot():
-        verified = verify_password(payload.password, context["password_hash"])
-    if not verified:
-        _call(lambda: store.record_event(event_type="reauthentication-failed", outcome="refused",
-                                         operator_id=context["operator_id"], client_address=client))
-        raise OperatorAccessError(401, "invalid_credentials", "the password is not correct")
-    token = _call(lambda: store.rotate_session(context["session_id"], operator_id=context["operator_id"],
-                                               client_address=client))
+        token = _call(lambda: _store().reauthenticate(context, payload.password, client_address=_client(request)))
     if token is None:
         raise OperatorAccessError(401, "session_expired", "the session has ended; sign in again")
     response.headers.update(_NO_STORE)
@@ -327,20 +326,10 @@ def reauthenticate(payload: ReauthenticateRequest, request: Request, response: R
 @router.post("/auth/password", response_model=SessionView)
 def change_password(payload: PasswordChangeRequest, request: Request, response: Response) -> dict[str, Any]:
     context = _session_post(request, during_password_change=True)
-    store = _store()
-    client = _client(request)
     new_password = _password(payload.new_password)
-    _secret_wait(store, context["operator_id"])
     with HASH_GATE.slot():
-        verified = verify_password(payload.current_password, context["password_hash"])
-        if verified and verify_password(new_password, context["password_hash"]):
-            raise OperatorAccessError(400, "password_policy", "the new password must differ from the current one")
-        new_hash = hash_password(new_password) if verified else None
-    if new_hash is None:
-        _call(lambda: store.record_event(event_type="password-change-failed", outcome="refused",
-                                         operator_id=context["operator_id"], client_address=client))
-        raise OperatorAccessError(401, "invalid_credentials", "the current password is not correct")
-    token = _call(lambda: store.change_password(context, new_hash=new_hash, client_address=client))
+        token = _call(lambda: _store().change_password(context, payload.current_password, new_password,
+                                                       client_address=_client(request)))
     if token is None:
         raise OperatorAccessError(401, "session_expired", "the session has ended; sign in again")
     response.headers.update(_NO_STORE)
@@ -352,7 +341,9 @@ def sessions(request: Request, response: Response) -> dict[str, Any]:
     _single_principal(request)
     context = _session(request)
     response.headers.update(_NO_STORE)
-    return {"items": _call(lambda: _store().list_sessions(context["operator_id"], context["session_id"]))}
+    items = _call(lambda: _store().list_sessions(context["operator_id"], context["session_id"]))
+    _activity(context)
+    return {"items": items}
 
 
 @router.post("/auth/sessions/{session_id}/revoke", status_code=204)
@@ -362,6 +353,7 @@ def revoke_session(session_id: str, request: Request) -> Response:
         lambda: _store().revoke_own_session(context["operator_id"], session_id, client_address=_client(request)))
     if not revoked:
         raise OperatorAccessError(404, None, "session not found")
+    _activity(context)
     return _no_content(*((SESSION_COOKIE,) if session_id == context["session_id"] else ()))
 
 
@@ -376,16 +368,16 @@ def list_operators(
     offset: int = Query(0, ge=0, le=1_000_000),
     status: str | None = Query(None, pattern="^(active|disabled)$"),
 ) -> dict[str, Any]:
-    _admin_read(request)
+    context = _admin_read(request)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().list_operators(limit=limit, offset=offset, status=status))
+    return _done(context, _call(lambda: _store().list_operators(limit=limit, offset=offset, status=status)))
 
 
 @router.get("/admin/operators/{operator_id}", response_model=OperatorSummary)
 def get_operator(operator_id: str, request: Request, response: Response) -> dict[str, Any]:
-    _admin_read(request)
+    context = _admin_read(request)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().get_operator(_operator_id(operator_id)))
+    return _done(context, _call(lambda: _store().get_operator(_operator_id(operator_id))))
 
 
 @router.post("/admin/operators", response_model=OperatorSummary, status_code=201)
@@ -400,9 +392,9 @@ def create_operator(payload: CreateOperatorRequest, request: Request, response: 
     with HASH_GATE.slot():
         password_hash = hash_password(password)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().create_operator(
+    return _done(context, _call(lambda: _store().create_operator(
         context["operator_id"], username=username, display_name=display_name, password_hash=password_hash,
-        administrator=payload.administrator, client_address=_client(request)))
+        administrator=payload.administrator, client_address=_client(request))))
 
 
 def _status(operator_id: str, payload: StatusChangeRequest, request: Request, response: Response,
@@ -410,9 +402,9 @@ def _status(operator_id: str, payload: StatusChangeRequest, request: Request, re
     context = _admin_write(request)
     reason = clean_text(payload.reason, field="reason", maximum=500)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().change_status(
+    return _done(context, _call(lambda: _store().change_status(
         context["operator_id"], _operator_id(operator_id), expected_revision=payload.expected_revision,
-        status=status, reason=reason, client_address=_client(request)))
+        status=status, reason=reason, client_address=_client(request))))
 
 
 @router.post("/admin/operators/{operator_id}/disable", response_model=OperatorSummary)
@@ -436,9 +428,9 @@ def reset_password(operator_id: str, payload: PasswordResetRequest, request: Req
     with HASH_GATE.slot():
         password_hash = hash_password(password)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().reset_password(
+    return _done(context, _call(lambda: _store().reset_password(
         context["operator_id"], target, expected_revision=payload.expected_revision, password_hash=password_hash,
-        client_address=_client(request)))
+        client_address=_client(request))))
 
 
 @router.post("/admin/operators/{operator_id}/administrator", response_model=OperatorSummary)
@@ -446,9 +438,9 @@ def set_administrator(operator_id: str, payload: AdministratorChangeRequest, req
                       response: Response) -> dict[str, Any]:
     context = _admin_write(request)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().set_administrator(
+    return _done(context, _call(lambda: _store().set_administrator(
         context["operator_id"], _operator_id(operator_id), expected_revision=payload.expected_revision,
-        administrator=payload.administrator, client_address=_client(request)))
+        administrator=payload.administrator, client_address=_client(request))))
 
 
 @router.post("/admin/operators/{operator_id}/site-grants", response_model=OperatorSummary)
@@ -456,9 +448,9 @@ def set_site_grant(operator_id: str, payload: SiteGrantRequest, request: Request
                    response: Response) -> dict[str, Any]:
     context = _admin_write(request)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().set_site_grant(
+    return _done(context, _call(lambda: _store().set_site_grant(
         context["operator_id"], _operator_id(operator_id), expected_revision=payload.expected_revision,
-        site_id=payload.site_id, role=payload.role, client_address=_client(request)))
+        site_id=payload.site_id, role=payload.role, client_address=_client(request))))
 
 
 @router.post("/admin/operators/{operator_id}/site-grants/{site_id}/revoke", response_model=OperatorSummary)
@@ -466,9 +458,9 @@ def revoke_site_grant(operator_id: str, site_id: str, payload: SiteGrantRevokeRe
                       response: Response) -> dict[str, Any]:
     context = _admin_write(request)
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().revoke_site_grant(
+    return _done(context, _call(lambda: _store().revoke_site_grant(
         context["operator_id"], _operator_id(operator_id), expected_revision=payload.expected_revision,
-        site_id=site_id, client_address=_client(request)))
+        site_id=site_id, client_address=_client(request))))
 
 
 @router.post("/admin/operators/{operator_id}/sessions/revoke", status_code=204)
@@ -477,6 +469,7 @@ def revoke_operator_sessions(operator_id: str, payload: SessionsRevokeRequest, r
     reason = clean_text(payload.reason, field="reason", maximum=500)
     _call(lambda: _store().revoke_operator_sessions(context["operator_id"], _operator_id(operator_id),
                                                     reason=reason, client_address=_client(request)))
+    _activity(context)
     return _no_content(*((SESSION_COOKIE,) if operator_id == context["operator_id"] else ()))
 
 
@@ -488,9 +481,9 @@ def operator_audit(
     offset: int = Query(0, ge=0, le=1_000_000),
     operator_id: str | None = Query(None, pattern=_OPERATOR_ID),
 ) -> dict[str, Any]:
-    _admin_read(request, "audit.read")
+    context = _admin_read(request, "audit.read")
     response.headers.update(_NO_STORE)
-    return _call(lambda: _store().list_events(limit=limit, offset=offset, operator_id=operator_id))
+    return _done(context, _call(lambda: _store().list_events(limit=limit, offset=offset, operator_id=operator_id)))
 
 
 __all__ = ["router", "operator_access_error_response", "OperatorAccessError", "PasswordPolicyError"]

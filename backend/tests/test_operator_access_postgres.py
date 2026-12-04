@@ -15,8 +15,10 @@ import os
 import re
 import threading
 import unittest
+from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Iterator
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -398,6 +400,226 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         limited = browser.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD})
         self.assertRefused(limited, 429, "rate_limited")
         self.assertIsNotNone(limited.header("Retry-After"))
+
+    # ----- concurrency: credential rotation --------------------------------------
+
+    @contextmanager
+    def stalled_first_session_read(self, arrived: threading.Event, release: threading.Event) -> Iterator[None]:
+        """Hold the first request to read its session until ``release``, after it has read it."""
+
+        original = SqlOperatorAccessStore.resolve_session
+        seen: list[int] = []
+        guard = threading.Lock()
+
+        def resolve(store: SqlOperatorAccessStore, token: str, **kwargs: Any) -> Any:
+            result = original(store, token, **kwargs)
+            with guard:
+                first = not seen
+                seen.append(1)
+            if first:
+                arrived.set()
+                release.wait(20)
+            return result
+
+        with patch.object(SqlOperatorAccessStore, "resolve_session", resolve):
+            yield
+
+    def stale_against(self, browser: Browser, stale_path: str, stale_body: dict[str, Any],
+                      fresh: Any) -> tuple[Reply, Reply]:
+        """Run a request on ``browser``'s session that read the session before ``fresh`` ran and finished."""
+
+        twin = self.browser()
+        twin.cookies, twin.csrf = dict(browser.cookies), browser.csrf
+        arrived, release = threading.Event(), threading.Event()
+        result: dict[str, Reply] = {}
+        with self.stalled_first_session_read(arrived, release):
+            thread = threading.Thread(target=lambda: result.update(stale=twin.call("POST", stale_path, stale_body)))
+            thread.start()
+            self.assertTrue(arrived.wait(20))
+            newer = fresh()
+            release.set()
+            thread.join(30)
+        return result["stale"], newer
+
+    def assertOnlySessionIs(self, browser: Browser) -> None:
+        live = self.rows("SELECT token_digest FROM operator_sessions WHERE revoked_at IS NULL")
+        self.assertEqual(live, [{"token_digest": oa.token_digest(browser.session_cookie)}])
+        self.assertEqual(browser.call("GET", "/auth/session").status, 200)
+
+    def test_a_stale_reauthentication_cannot_replace_a_newer_rotation(self) -> None:
+        browser = self.admin()
+        stale, newer = self.stale_against(
+            browser, "/auth/reauthenticate", {"password": ADMIN_PASSWORD},
+            lambda: browser.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD}))
+        self.assertEqual(newer.status, 200, newer.body)
+        self.assertRefused(stale, 401, "session_expired")
+        self.assertOnlySessionIs(browser)
+        self.assertEqual(len(self.events("reauthentication-succeeded")), 1)
+
+    def test_a_reauthentication_verified_before_a_password_change_cannot_rotate_after_it(self) -> None:
+        browser = self.admin()
+        stale, newer = self.stale_against(
+            browser, "/auth/reauthenticate", {"password": ADMIN_PASSWORD},
+            lambda: browser.call("POST", "/auth/password",
+                                 {"current_password": ADMIN_PASSWORD, "new_password": CHOSEN}))
+        self.assertEqual(newer.status, 200, newer.body)
+        self.assertRefused(stale, 401, "session_expired")
+        self.assertOnlySessionIs(browser)
+        self.assertEqual(len(self.events("reauthentication-succeeded")), 0)
+        self.assertRefused(self.browser().login("admin", ADMIN_PASSWORD), 401, "invalid_credentials")
+        self.assertEqual(self.browser().login("admin", CHOSEN).status, 200)
+
+    def test_a_stale_password_change_cannot_replace_a_newer_rotation(self) -> None:
+        browser = self.admin()
+        stale, newer = self.stale_against(
+            browser, "/auth/password", {"current_password": ADMIN_PASSWORD, "new_password": CHOSEN},
+            lambda: browser.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD}))
+        self.assertEqual(newer.status, 200, newer.body)
+        self.assertRefused(stale, 401, "session_expired")
+        self.assertOnlySessionIs(browser)
+        self.assertEqual(len(self.events("password-changed")), 0)
+        self.assertEqual(self.browser().login("admin", ADMIN_PASSWORD).status, 200)
+
+    # ----- concurrency: failure limits ------------------------------------------
+
+    @contextmanager
+    def wide_hash_gate(self) -> Iterator[None]:
+        """Let every concurrent request hash at once, so only the database can enforce the limits."""
+
+        with patch("app.operator_access_api.HASH_GATE", oa.HashGate(64)):
+            yield
+
+    @staticmethod
+    def at_once(calls: list[Any]) -> list[Reply]:
+        barrier = threading.Barrier(len(calls))
+        replies: list[Any] = [None] * len(calls)
+
+        def run(index: int) -> None:
+            barrier.wait()
+            replies[index] = calls[index]()
+
+        threads = [threading.Thread(target=run, args=(index,)) for index in range(len(calls))]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(120)
+        return replies
+
+    def logins_at_once(self, attempts: list[tuple[str, str]]) -> list[Reply]:
+        browsers = [self.browser() for _ in attempts]
+        tokens = [browser.call("GET", "/auth/login-challenge").body["login_token"] for browser in browsers]
+        return self.at_once([
+            (lambda browser=browser, token=token, username=username, password=password: browser.call(
+                "POST", "/auth/login", {"username": username, "password": password}, csrf=token))
+            for browser, token, (username, password) in zip(browsers, tokens, attempts)
+        ])
+
+    def assertLimited(self, replies: list[Reply], allowed: int) -> None:
+        outcomes = Counter((reply.status, reply.code) for reply in replies)
+        self.assertEqual(outcomes, Counter({(401, "invalid_credentials"): allowed,
+                                            (429, "rate_limited"): len(replies) - allowed}), outcomes)
+        for reply in replies:
+            if reply.status == 429:
+                self.assertTrue(1 <= int(reply.header("Retry-After")) <= 15 * 60 + 1, reply.header("Retry-After"))
+
+    def test_concurrent_refusals_for_one_username_stop_at_the_limit(self) -> None:
+        with self.wide_hash_gate():
+            replies = self.logins_at_once([("admin", "wrong passphrase!")] * 12)
+        self.assertLimited(replies, 5)
+        self.assertEqual(len(self.events("login-failed")), 5)
+        self.assertRefused(self.browser().login("admin", ADMIN_PASSWORD), 429, "rate_limited")
+        self.offset = timedelta(minutes=16)
+        self.assertEqual(self.browser().login("admin", ADMIN_PASSWORD).status, 200)
+
+    def test_concurrent_refusals_from_one_client_address_stop_at_the_limit(self) -> None:
+        with self.wide_hash_gate():
+            replies = self.logins_at_once([(f"user{index:02d}", "wrong passphrase!") for index in range(26)])
+        self.assertLimited(replies, 20)
+        self.assertEqual(len(self.events("login-failed")), 20)
+        self.assertRefused(self.browser().login("admin", ADMIN_PASSWORD), 429, "rate_limited")
+        self.offset = timedelta(minutes=16)
+        self.assertEqual(self.browser().login("admin", ADMIN_PASSWORD).status, 200)
+
+    def test_concurrent_reauthentication_refusals_stop_at_the_limit(self) -> None:
+        browser = self.admin()
+        with self.wide_hash_gate():
+            replies = self.at_once([
+                lambda: browser.call("POST", "/auth/reauthenticate", {"password": "wrong passphrase!"})
+                for _ in range(9)])
+        self.assertLimited(replies, 5)
+        self.assertEqual(len(self.events("reauthentication-failed")), 5)
+        self.assertRefused(browser.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD}),
+                           429, "rate_limited")
+        self.offset = timedelta(minutes=16)
+        self.assertEqual(browser.call("POST", "/auth/reauthenticate", {"password": ADMIN_PASSWORD}).status, 200)
+
+    # ----- password hash cost ------------------------------------------------------
+
+    def test_a_password_hashed_at_the_earlier_cost_signs_in_and_is_rehashed(self) -> None:
+        salt = b"\x02" * 16
+        digest = oa.hashlib.scrypt(ADMIN_PASSWORD.encode("utf-8"), salt=salt, n=1 << 15, r=8, p=1,
+                                   maxmem=64 << 20, dklen=32)
+        legacy = "$".join(("scrypt", "v1", "n=32768,r=8,p=1", oa._b64(salt), oa._b64(digest)))
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE operator_accounts SET password_hash = :h WHERE operator_id = :id"),
+                               {"h": legacy, "id": self.admin_id})
+        before = self.rows("SELECT revision, password_changed_at FROM operator_accounts")
+        self.assertEqual(self.browser().login("admin", ADMIN_PASSWORD).status, 200)
+        stored = self.rows("SELECT password_hash FROM operator_accounts")[0]["password_hash"]
+        self.assertTrue(stored.startswith("scrypt$v1$n=32768,r=8,p=3$"), stored[:30])
+        self.assertTrue(oa.verify_password(ADMIN_PASSWORD, stored))
+        # Rehashing is not a password change.
+        self.assertEqual(self.rows("SELECT revision, password_changed_at FROM operator_accounts"), before)
+        self.assertEqual(self.browser().login("admin", ADMIN_PASSWORD).status, 200)
+        self.assertRefused(self.browser().login("admin", "wrong passphrase!"), 401, "invalid_credentials")
+
+    # ----- idle expiry ---------------------------------------------------------------
+
+    def idle_expiry(self, browser: Browser) -> datetime:
+        rows = self.rows("SELECT idle_expires_at FROM operator_sessions WHERE token_digest = :d",
+                         d=oa.token_digest(browser.session_cookie))
+        return rows[0]["idle_expires_at"]
+
+    def test_only_successful_activity_extends_the_idle_expiry(self) -> None:
+        admin = self.admin()
+        summary, viewer = self.ready_operator(admin, "vera")
+        self.offset = timedelta(minutes=10)
+        unknown_operator = "/admin/operators/opr_" + "0" * 32
+        unknown_session = "/auth/sessions/ses_" + "0" * 32 + "/revoke"
+        refused = [
+            ("passive session read", viewer, lambda: viewer.call("GET", "/auth/session"), 200),
+            ("missing CSRF token", viewer, lambda: viewer.call("POST", "/auth/logout", csrf=False), 403),
+            ("stale CSRF token", viewer, lambda: viewer.call("POST", "/auth/sessions/" + "x" * 3 + "/revoke",
+                                                              csrf="0" * 64), 403),
+            ("untrusted origin", viewer, lambda: viewer.call("POST", "/auth/logout", origin="https://evil.test"),
+             403),
+            ("unauthorized administration read", viewer, lambda: viewer.call("GET", "/admin/operators"), 403),
+            ("unauthorized administration write", viewer, lambda: viewer.call(
+                "POST", f"/admin/operators/{summary['operator_id']}/disable",
+                {"expected_revision": summary["revision"], "reason": "x"}), 403),
+            ("administration without recent authentication", admin, lambda: admin.call(
+                "POST", f"/admin/operators/{summary['operator_id']}/disable",
+                {"expected_revision": summary["revision"], "reason": "x"}), 403),
+            ("unknown operator", admin, lambda: admin.call("GET", unknown_operator), 404),
+            ("unknown session", viewer, lambda: viewer.call("POST", unknown_session), 404),
+            ("malformed body", viewer, lambda: viewer.call("POST", "/auth/reauthenticate", {"pw": 1}), 422),
+        ] + [
+            (f"wrong password {index}", viewer,
+             lambda: viewer.call("POST", "/auth/reauthenticate", {"password": "wrong passphrase!"}), 401)
+            for index in range(5)
+        ] + [
+            ("rate limited", viewer, lambda: viewer.call("POST", "/auth/reauthenticate", {"password": CHOSEN}), 429),
+        ]
+        for name, browser, request, status in refused:
+            with self.subTest(name):
+                before = self.idle_expiry(browser)
+                reply = request()
+                self.assertEqual(reply.status, status, reply.body)
+                self.assertEqual(self.idle_expiry(browser), before)
+        for browser in (viewer, admin):
+            before = self.idle_expiry(browser)
+            self.assertEqual(browser.call("GET", "/auth/sessions").status, 200)
+            self.assertGreater(self.idle_expiry(browser), before)
 
     def test_a_password_change_checks_policy_and_the_current_password_and_ends_other_sessions(self) -> None:
         browser = self.admin()

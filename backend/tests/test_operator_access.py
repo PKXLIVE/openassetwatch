@@ -59,8 +59,33 @@ class PasswordHashTests(unittest.TestCase):
 
     def test_the_hash_names_its_fixed_parameters(self) -> None:
         encoded = oa.hash_password("x" * 12)
-        self.assertTrue(encoded.startswith("scrypt$v1$n=32768,r=8,p=1$"), encoded)
+        self.assertTrue(encoded.startswith("scrypt$v1$n=32768,r=8,p=3$"), encoded)
         self.assertLessEqual(len(encoded), 255)
+        self.assertFalse(oa.needs_rehash(encoded))
+
+    @staticmethod
+    def _legacy_hash(password: str) -> str:
+        """A hash at the cost checkpoint 1 first shipped: N=2^15, r=8, p=1."""
+
+        salt = b"\x01" * 16
+        digest = oa.hashlib.scrypt(password.encode("utf-8"), salt=salt, n=1 << 15, r=8, p=1,
+                                   maxmem=64 << 20, dklen=32)
+        return "$".join(("scrypt", "v1", "n=32768,r=8,p=1", oa._b64(salt), oa._b64(digest)))
+
+    def test_a_hash_at_the_earlier_cost_still_verifies_and_needs_rehashing(self) -> None:
+        legacy = self._legacy_hash("x" * 12)
+        self.assertTrue(oa.verify_password("x" * 12, legacy))
+        self.assertFalse(oa.verify_password("y" * 12, legacy))
+        self.assertTrue(oa.needs_rehash(legacy))
+
+    def test_only_the_current_and_earlier_costs_are_computed(self) -> None:
+        legacy = self._legacy_hash("x" * 12)
+        _, _, _, salt, digest = legacy.split("$")
+        for params in ("n=32768,r=8,p=2", "n=65536,r=8,p=3", "n=32768,r=16,p=3", "n=32768,r=8,p=30"):
+            with self.subTest(params=params):
+                encoded = "$".join(("scrypt", "v1", params, salt, digest))
+                with patch.object(oa.hashlib, "scrypt", side_effect=AssertionError("computed")):
+                    self.assertFalse(oa.verify_password("x" * 12, encoded))
 
     def test_damaged_or_foreign_hashes_never_verify(self) -> None:
         good = oa.hash_password("x" * 12)
@@ -89,6 +114,8 @@ class PasswordHashTests(unittest.TestCase):
 
     def test_the_unknown_account_hash_verifies_nothing(self) -> None:
         self.assertFalse(oa.verify_password("x" * 12, oa.unknown_account_hash()))
+        # Unknown usernames cost the same as current hashes.
+        self.assertTrue(oa.unknown_account_hash().startswith("scrypt$v1$n=32768,r=8,p=3$"))
 
 
 class UsernameTests(unittest.TestCase):
