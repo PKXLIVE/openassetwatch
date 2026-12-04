@@ -86,6 +86,9 @@ every authentication and access-administration event.
     - a rate limit.
   - Reading `GET /auth/session` is not activity either, so a page that polls
     its timer does not keep an idle session alive.
+  - The extension locks the session row first and then reads the database
+    clock. A session that reached either expiry while the request waited is
+    not extended.
 - **Validity:** a session is valid only while it is unrevoked, inside both
   expiries and its account is active. A revocation, a disabled account or a
   lost administrator flag takes effect on the next request.
@@ -96,6 +99,12 @@ every authentication and access-administration event.
     - The password is verified against the locked account.
     - The rotation applies only if the session still has the cookie the
       request presented.
+    - The session must be inside both expiries at the database time read
+      after the rows are locked, and again after the passwords are verified
+      and hashed. That later time is the one recorded.
+  - A session that reached either expiry by then is refused with
+    `401 session_expired`. The account, the session and the audit are left
+    unchanged.
   - A request that read the session before another request rotated it is
     refused with `401 session_expired`. It never replaces the newer cookie.
   - Both restart the 5-minute recent-authentication clock.
@@ -225,8 +234,8 @@ Migration `0011_operator_access` adds four tables:
 ## Validation
 
 - **Unit tests:** `backend/tests/test_operator_access.py` covers password
-  policy and hashing, tokens, the login challenge, trusted origins,
-  permissions and the hashing gate.
+  policy and hashing, tokens, the session expiry boundary, the login
+  challenge, trusted origins, permissions and the hashing gate.
 - **PostgreSQL tests:** `backend/tests/test_operator_access_postgres.py` covers
   every route over real HTTP, with cookie attributes checked on the wire.
   - Concurrency tests release many requests at once with the per-process
@@ -234,5 +243,9 @@ Migration `0011_operator_access` adds four tables:
     request uses its own database connection, as separate backend processes
     would. Other tests hold one request after it has read its session and
     rotate the session meanwhile.
+  - Expiry tests advance the test clock past a session's idle or absolute
+    expiry while a credential change or an activity extension waits for the
+    locked session row, or while the password is verified. They check that
+    the request is refused, or not extended, and that nothing changed.
   - It runs with `OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST=1`.
   - See [development validation](DEVELOPMENT_VALIDATION.md).

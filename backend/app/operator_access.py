@@ -96,6 +96,15 @@ class PasswordPolicyError(OperatorAccessError):
         )
 
 
+def session_current(idle_expires_at: datetime, expires_at: datetime, now: datetime) -> bool:
+    """Whether a session is inside both its idle and its absolute expiry at ``now``.
+
+    Each expiry is the first instant at which the session is no longer valid.
+    """
+
+    return idle_expires_at > now and expires_at > now
+
+
 def _compose(password: str) -> str:
     return unicodedata.normalize("NFC", password)
 

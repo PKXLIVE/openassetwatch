@@ -19,6 +19,9 @@ the operator. Concurrent attempts, from any number of processes, therefore see
 each other's failures and cannot pass a limit together. Reauthentication and
 password change also lock the account and the presented session, so a
 rotation applies only to the credential the request presented and verified.
+They, and the extension of the idle expiry after activity, read the database
+clock only once the session row is locked and the password work is done, and
+refuse, changing nothing, a session that has reached either expiry by then.
 """
 
 from __future__ import annotations
@@ -40,6 +43,7 @@ from .operator_access import (
     new_operator_id,
     new_session_id,
     new_session_token,
+    session_current,
     token_digest,
     unknown_account_hash,
     verify_password,
@@ -161,12 +165,26 @@ class SqlOperatorAccessStore:
         if wait is not None:
             raise OperatorAccessError(429, "rate_limited", "too many attempts; wait and retry", retry_after=wait)
 
-    def _secret_attempt(self, connection: Any, context: dict[str, Any]) -> tuple[datetime, dict[str, Any] | None]:
+    def _current_time(self, connection: Any, session: dict[str, Any]) -> datetime | None:
+        """The database time now, or None if the locked ``session`` has reached either expiry.
+
+        The caller holds the session row, so its expiries cannot change; only
+        time can. Read the clock after any waiting or hashing, and use the time
+        returned for every write that follows.
+        """
+
+        now = self._clock(connection)
+        return now if session_current(session["idle_expires_at"], session["expires_at"], now) else None
+
+    def _secret_attempt(self, connection: Any, context: dict[str, Any]
+                        ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
         """Serialize, enforce the per-operator limit, and lock the account and the presented session.
 
-        Returns the locked account, or None when the session is no longer the
-        one presented: it was rotated, revoked or expired, or its account is no
-        longer active.
+        Returns the locked account and session, or ``(None, None)`` when the
+        session is no longer the one presented: it was rotated or revoked, it
+        reached its idle or absolute expiry by the time both rows were locked,
+        or its account is no longer active. The caller checks the expiry again,
+        with ``_current_time``, after verifying the password.
         """
 
         operator_id = context["operator_id"]
@@ -182,14 +200,13 @@ class SqlOperatorAccessStore:
             {"id": operator_id},
         ).mappings().first()
         session = connection.execute(
-            text(f"SELECT s.session_id FROM operator_sessions s WHERE s.session_id = :id AND s.operator_id = :operator "
-                 f"AND s.token_digest = :digest AND {_ACTIVE_SESSION} FOR UPDATE"),
-            {"id": context["session_id"], "operator": operator_id, "digest": token_digest(context["token"]),
-             "now": now},
-        ).first()
-        if account is None or session is None:
-            return now, None
-        return now, dict(account)
+            text("SELECT s.idle_expires_at, s.expires_at FROM operator_sessions s WHERE s.session_id = :id "
+                 "AND s.operator_id = :operator AND s.token_digest = :digest AND s.revoked_at IS NULL FOR UPDATE"),
+            {"id": context["session_id"], "operator": operator_id, "digest": token_digest(context["token"])},
+        ).mappings().first()
+        if account is None or session is None or self._current_time(connection, session) is None:
+            return None, None
+        return dict(account), dict(session)
 
     @staticmethod
     def _rotate(connection: Any, session_id: str, now: datetime) -> str:
@@ -298,16 +315,25 @@ class SqlOperatorAccessStore:
     def record_activity(self, session_id: str, token: str) -> None:
         """Extend the idle expiry after a request that succeeded, never past the absolute expiry.
 
-        Only the session presented is extended, and only while it is still active.
+        Only the session presented is extended, and only if it is still inside
+        both expiries at the database time read after its row is locked, so a
+        wait for the row cannot extend it from an earlier time.
         """
 
         with self._transaction() as connection:
-            now = self._clock(connection)
+            session = connection.execute(
+                text("SELECT s.idle_expires_at, s.expires_at FROM operator_sessions s WHERE s.session_id = :id "
+                     "AND s.token_digest = :digest AND s.revoked_at IS NULL FOR UPDATE"),
+                {"id": session_id, "digest": token_digest(token)},
+            ).mappings().first()
+            now = self._current_time(connection, session) if session is not None else None
+            if now is None:
+                return
             connection.execute(
-                text(f"UPDATE operator_sessions s SET last_seen_at = :now, "
-                     f"idle_expires_at = LEAST(CAST(:now AS TIMESTAMPTZ) + :idle, s.expires_at) "
-                     f"WHERE s.session_id = :id AND s.token_digest = :digest AND {_ACTIVE_SESSION}"),
-                {"now": now, "idle": IDLE_TIMEOUT, "id": session_id, "digest": token_digest(token)},
+                text("UPDATE operator_sessions s SET last_seen_at = :now, "
+                     "idle_expires_at = LEAST(CAST(:now AS TIMESTAMPTZ) + :idle, s.expires_at) "
+                     "WHERE s.session_id = :id"),
+                {"now": now, "idle": IDLE_TIMEOUT, "id": session_id},
             )
 
     def view_sites(self, operator_id: str, administrator: bool) -> list[dict[str, Any]]:
@@ -341,16 +367,22 @@ class SqlOperatorAccessStore:
 
         The password is verified against the account row and the rotation
         applies to the session row, both locked, and only if the session still
-        has the credential the request presented. Returns the new cookie token,
-        or None if the session was rotated, revoked or expired meanwhile.
-        Raises ``invalid_credentials`` after recording the refusal.
+        has the credential the request presented and is inside both expiries
+        at the database time read after verification. Returns the new cookie
+        token, or None, changing nothing, if the session was rotated, revoked
+        or expired meanwhile. Raises ``invalid_credentials`` after recording
+        the refusal.
         """
 
         with self._transaction() as connection:
-            now, account = self._secret_attempt(connection, context)
+            account, session = self._secret_attempt(connection, context)
             if account is None:
                 return None
-            if not verify_password(password, account["password_hash"]):
+            verified = verify_password(password, account["password_hash"])
+            now = self._current_time(connection, session)
+            if now is None:
+                return None
+            if not verified:
                 self._event(connection, at=now, event_type="reauthentication-failed", outcome="refused",
                             operator_id=context["operator_id"], client_address=client_address)
                 token = None
@@ -368,27 +400,35 @@ class SqlOperatorAccessStore:
 
         All of it happens in one transaction on the locked account and session
         rows, and only if the session still has the credential the request
-        presented. Returns the new cookie token, or None if the session was
-        rotated, revoked or expired meanwhile.
+        presented and is inside both expiries at the database time read after
+        the passwords are verified and hashed. Returns the new cookie token, or
+        None, changing nothing, if the session was rotated, revoked or expired
+        meanwhile.
         """
 
         with self._transaction() as connection:
-            now, account = self._secret_attempt(connection, context)
+            account, session = self._secret_attempt(connection, context)
             if account is None:
                 return None
-            if not verify_password(current_password, account["password_hash"]):
+            verified = verify_password(current_password, account["password_hash"])
+            reused = verified and verify_password(new_password, account["password_hash"])
+            new_hash = hash_password(new_password) if verified and not reused else None
+            now = self._current_time(connection, session)
+            if now is None:
+                return None
+            if not verified:
                 self._event(connection, at=now, event_type="password-change-failed", outcome="refused",
                             operator_id=context["operator_id"], client_address=client_address)
                 token = None
             else:
-                if verify_password(new_password, account["password_hash"]):
+                if reused:
                     raise OperatorAccessError(400, "password_policy",
                                               "the new password must differ from the current one")
                 connection.execute(
                     text("UPDATE operator_accounts SET password_hash = :hash, must_change_password = FALSE, "
                          "password_changed_at = :now, updated_at = :now, revision = revision + 1 "
                          "WHERE operator_id = :id"),
-                    {"hash": hash_password(new_password), "now": now, "id": context["operator_id"]},
+                    {"hash": new_hash, "now": now, "id": context["operator_id"]},
                 )
                 connection.execute(
                     text("UPDATE operator_sessions SET revoked_at = :now, revocation_reason = 'password-changed' "

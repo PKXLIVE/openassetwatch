@@ -14,6 +14,7 @@ import json
 import os
 import re
 import threading
+import time
 import unittest
 from collections import Counter
 from contextlib import contextmanager
@@ -28,6 +29,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.pool import NullPool
 
 from app import operator_access as oa
+from app import operator_access_store as store_module
 from app.operator_access_store import SqlOperatorAccessStore, database_clock
 from app.operator_bootstrap import main as bootstrap_main
 from app.schema_migrations import migrate_database_schema
@@ -643,6 +645,141 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                            id=self.admin_id)[0]
         self.assertTrue(oa.verify_password(CHOSEN, stored["password_hash"]))
         self.assertEqual(stored["revision"], 2)
+
+    # ----- expiry at the credential-change boundary ------------------------------------
+
+    CREDENTIAL_CHANGES = {
+        "reauthentication": ("/auth/reauthenticate", {"password": ADMIN_PASSWORD}),
+        "password change": ("/auth/password", {"current_password": ADMIN_PASSWORD, "new_password": CHOSEN}),
+    }
+
+    def boundary_state(self) -> dict[str, Any]:
+        """Accounts, sessions and audit rows, to show a refused request changed nothing."""
+
+        return {"accounts": self.rows("SELECT * FROM operator_accounts ORDER BY operator_id"),
+                "sessions": self.rows("SELECT * FROM operator_sessions ORDER BY session_id"),
+                "events": self.rows("SELECT event_id, event_type FROM operator_auth_events ORDER BY event_id")}
+
+    def expiring(self, browser: Browser, expiry: str, within: timedelta = timedelta(seconds=5)) -> None:
+        """Make the browser's session reach its idle expiry, or its absolute one, ``within`` from now.
+
+        At the absolute expiry the idle expiry is capped to it, as continuous activity leaves it.
+        """
+
+        assignments = {"idle": "idle_expires_at = :at",
+                       "absolute": "idle_expires_at = :at, expires_at = :at"}[expiry]
+        with self.database_engine.begin() as connection:
+            at = self._clock(connection) + within
+            connection.execute(text(f"UPDATE operator_sessions SET {assignments} WHERE token_digest = :d"),
+                               {"at": at, "d": oa.token_digest(browser.session_cookie)})
+
+    def while_session_row_locked(self, browser: Browser, request: Any) -> Reply:
+        """Run ``request`` while another transaction holds the session row; the clock passes its expiry meanwhile.
+
+        The lock is released only after the request is waiting for it and the
+        test clock has moved 10 seconds on.
+        """
+
+        result: dict[str, Reply] = {}
+        holder = self.database_engine.connect()
+        try:
+            transaction = holder.begin()
+            holder.execute(text("SELECT 1 FROM operator_sessions WHERE token_digest = :d FOR UPDATE"),
+                           {"d": oa.token_digest(browser.session_cookie)})
+            thread = threading.Thread(target=lambda: result.update(reply=request()))
+            thread.start()
+            for _ in range(400):
+                waiting = self.rows("SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database() "
+                                    "AND wait_event_type = 'Lock'")[0]["n"]
+                if waiting:
+                    break
+                time.sleep(0.05)
+            else:
+                self.fail("the request never waited for the locked session row")
+            self.offset += timedelta(seconds=10)
+            transaction.commit()
+        finally:
+            holder.close()
+        thread.join(60)
+        return result["reply"]
+
+    @contextmanager
+    def time_passes_during_verification(self, step: timedelta = timedelta(seconds=10)) -> Iterator[None]:
+        original = store_module.verify_password
+
+        def verify(password: str, encoded: str) -> bool:
+            verified = original(password, encoded)
+            self.offset += step
+            return verified
+
+        with patch.object(store_module, "verify_password", verify):
+            yield
+
+    def assertExpiredCredentialChangeRefused(self, change: str, expiry: str, *, locked: bool) -> None:
+        path, body = self.CREDENTIAL_CHANGES[change]
+        browser = self.admin()
+        self.expiring(browser, expiry)
+        before = self.boundary_state()
+        if locked:
+            reply = self.while_session_row_locked(browser, lambda: browser.call("POST", path, body))
+        else:
+            with self.time_passes_during_verification():
+                reply = browser.call("POST", path, body)
+        self.assertRefused(reply, 401, "session_expired")
+        self.assertEqual(self.boundary_state(), before)
+        self.assertRefused(browser.call("GET", "/auth/session"), 401, "session_expired")
+        self.assertEqual(self.browser().login("admin", ADMIN_PASSWORD).status, 200)
+
+    def test_reauthentication_refuses_a_session_idle_expired_while_its_row_was_locked(self) -> None:
+        self.assertExpiredCredentialChangeRefused("reauthentication", "idle", locked=True)
+
+    def test_reauthentication_refuses_a_session_absolutely_expired_while_its_row_was_locked(self) -> None:
+        self.assertExpiredCredentialChangeRefused("reauthentication", "absolute", locked=True)
+
+    def test_a_password_change_refuses_a_session_idle_expired_while_its_row_was_locked(self) -> None:
+        self.assertExpiredCredentialChangeRefused("password change", "idle", locked=True)
+
+    def test_a_password_change_refuses_a_session_absolutely_expired_while_its_row_was_locked(self) -> None:
+        self.assertExpiredCredentialChangeRefused("password change", "absolute", locked=True)
+
+    def test_reauthentication_refuses_a_session_idle_expired_during_verification(self) -> None:
+        self.assertExpiredCredentialChangeRefused("reauthentication", "idle", locked=False)
+
+    def test_reauthentication_refuses_a_session_absolutely_expired_during_verification(self) -> None:
+        self.assertExpiredCredentialChangeRefused("reauthentication", "absolute", locked=False)
+
+    def test_a_password_change_refuses_a_session_idle_expired_during_verification(self) -> None:
+        self.assertExpiredCredentialChangeRefused("password change", "idle", locked=False)
+
+    def test_a_password_change_refuses_a_session_absolutely_expired_during_verification(self) -> None:
+        self.assertExpiredCredentialChangeRefused("password change", "absolute", locked=False)
+
+    def assertExpiredActivityNotExtended(self, expiry: str) -> None:
+        browser = self.admin()
+        self.expiring(browser, expiry)
+        before = self.boundary_state()["sessions"]
+        reply = self.while_session_row_locked(browser, lambda: browser.call("GET", "/auth/sessions"))
+        # The request did its work while the session was current; only the extension is withheld.
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual(self.boundary_state()["sessions"], before)
+        self.assertRefused(browser.call("GET", "/auth/session"), 401, "session_expired")
+
+    def test_activity_does_not_extend_a_session_idle_expired_while_its_row_was_locked(self) -> None:
+        self.assertExpiredActivityNotExtended("idle")
+
+    def test_activity_does_not_extend_a_session_absolutely_expired_while_its_row_was_locked(self) -> None:
+        self.assertExpiredActivityNotExtended("absolute")
+
+    def test_a_credential_change_just_inside_the_idle_expiry_succeeds_and_restarts_it(self) -> None:
+        for change in self.CREDENTIAL_CHANGES:
+            with self.subTest(change):
+                path, body = self.CREDENTIAL_CHANGES[change]
+                browser = self.admin()
+                self.expiring(browser, "idle", timedelta(seconds=30))
+                reply = browser.call("POST", path, body)
+                self.assertEqual(reply.status, 200, reply.body)
+                self.assertGreater(datetime.fromisoformat(reply.body["idle_expires_at"]),
+                                   datetime.fromisoformat(reply.body["authenticated_at"]) + timedelta(minutes=29))
 
     def test_a_temporary_password_allows_only_the_session_password_and_logout_routes(self) -> None:
         admin = self.admin()

@@ -154,6 +154,22 @@ class TokenTests(unittest.TestCase):
             self.assertFalse(oa.csrf_matches(token, nonce, wrong))  # type: ignore[arg-type]
 
 
+class SessionExpiryTests(unittest.TestCase):
+    def test_a_session_is_current_only_strictly_before_both_expiries(self) -> None:
+        idle, absolute = T + oa.IDLE_TIMEOUT, T + oa.ABSOLUTE_TIMEOUT
+        self.assertTrue(oa.session_current(idle, absolute, T))
+        self.assertTrue(oa.session_current(idle, absolute, idle - timedelta(microseconds=1)))
+        for now in (idle, idle + timedelta(microseconds=1), absolute + timedelta(seconds=1)):
+            with self.subTest(now=now):
+                self.assertFalse(oa.session_current(idle, absolute, now))
+
+    def test_the_absolute_expiry_ends_a_session_whose_idle_expiry_is_later(self) -> None:
+        absolute = T + timedelta(minutes=5)
+        idle = T + oa.IDLE_TIMEOUT
+        self.assertTrue(oa.session_current(idle, absolute, absolute - timedelta(microseconds=1)))
+        self.assertFalse(oa.session_current(idle, absolute, absolute))
+
+
 class LoginChallengeTests(unittest.TestCase):
     def test_a_fresh_challenge_verifies_until_it_expires(self) -> None:
         cookie, login_token, expires_at = oa.issue_login_challenge(T)
