@@ -226,6 +226,8 @@ docker compose down -v --remove-orphans
 | `OAW_POSTGRES_PASSWORD` | Local PostgreSQL password placeholder for Compose. |
 | `OPENASSETWATCH_COLLECTOR_TOKEN` | Optional local collector token. Empty disables token enforcement. |
 | `OPENASSETWATCH_ADMIN_TOKEN` | Optional local admin token for hub/AI read endpoints. Empty disables token enforcement. |
+| `OPENASSETWATCH_TRUSTED_ORIGINS` | Comma-separated exact origins (`scheme://host[:port]`) allowed to send operator access POSTs. Unset refuses every such POST. See [Operator Access](OPERATOR_ACCESS.md). |
+| `OPENASSETWATCH_PASSWORD_HASH_CONCURRENCY` | Concurrent password hashes per backend process, 1 to 16; default 2. Beyond it, logins get `429 authentication_busy`. Each concurrent hash needs 32 MiB, so budget up to workers × this value × 32 MiB ([Operator Access](OPERATOR_ACCESS.md#abuse-controls)). |
 | `OPENASSETWATCH_AI_PROVIDER` | `demo` by default; `openai-compatible` selects the generic compatible interface. |
 | `OPENASSETWATCH_AI_EXTERNAL_ENABLED` | Keep `false` for an approved local model; hosted providers require `true`. |
 | `OPENASSETWATCH_AI_BASE_URL` | Local or hosted API base. Local HTTP is allowlisted; hosted providers require HTTPS. |
