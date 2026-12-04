@@ -73,7 +73,7 @@ async function operatorFixture(request, path, response) {
 async function startFixtureApi() {
   const observed = new Date().toISOString();
   const server = createServer((request, response) => {
-    const path = new URL(request.url, "http://127.0.0.1").pathname;
+    const { pathname: path, searchParams } = new URL(request.url, "http://127.0.0.1");
     if (operatorFixtureEnabled && path.startsWith("/api/v1/auth/")) {
       void operatorFixture(request, path, response).catch(() => { response.writeHead(502); response.end(); });
       return;
@@ -87,6 +87,10 @@ async function startFixtureApi() {
         { agent_id: "collector-fixture-3", site_id: "another-fixture-site", display_name: "Other fixture collector" },
       ] },
       "/api/v1/control-tower/assets": { assets: [] },
+      "/api/v1/components": { items: [{
+        site_id: searchParams.get("site_id"), component_id: "fixture-component",
+        name: `Fixture ${searchParams.get("component_type") ?? "unfiltered"} software`,
+      }], total: 1 },
     };
     const fixture = request.method === "GET" && Object.hasOwn(sources, path) ? sources[path] : undefined;
     response.writeHead(fixture ? 200 : path === "/api/v1/finding-work-items" ? 403 : 401, { "Content-Type": "application/json" });
@@ -474,11 +478,73 @@ try {
       await waitFor(() => evaluate('document.querySelector(".operator-settings")?.textContent.includes("Signed out.")'), "fixture cleanup");
       operatorFixtureEnabled = false;
     }
+    if (useFixtures) {
+      const views = ".workspace-inventory-views";
+      const scopedInventory = `/workspaces/inventory?${new URLSearchParams({ site, range: "7d", asOf, tab: "software" })}`;
+      const inventoryUrl = suffix => `${origin}${scopedInventory}${suffix}`;
+      const notices = message => waitFor(() => evaluate(
+        `document.querySelector("${views} [role=status]")?.textContent === ${JSON.stringify(message)}`), message);
+      const editName = async name => {
+        await evaluate(`document.querySelector("${views} input").select()`);
+        await call("Input.insertText", { text: name });
+      };
+      await call("Page.navigate", { url: inventoryUrl("&component_type=application") });
+      await hasRecord("Fixture application software");
+      await activate(`${views} summary`);
+      await editName("Applications");
+      await activate(`${views} button[type=submit]`);
+      await notices("View saved.");
+      await activate(`${views} button[type=submit]`);
+      await notices("A view with that name already exists.");
+      const storageKey = `openassetwatch:inventory-views:v1:${JSON.stringify([site, "software"])}`;
+      assert.deepEqual(await evaluate(`JSON.parse(localStorage.getItem(${JSON.stringify(storageKey)}))`),
+        [{ name: "Applications", filters: "component_type=application" }]);
+      await editName("Installed applications");
+      await activate(`${views} form button[type=button]`);
+      await notices("View renamed.");
+      await call("Page.navigate", { url: inventoryUrl("") });
+      await hasRecord("Fixture unfiltered software");
+      await activate(`${views} summary`);
+      await waitFor(() => evaluate(`document.querySelector("${views} select").options.length === 2`), "saved view after navigation");
+      await evaluate(`(() => {
+        const select = document.querySelector("${views} select");
+        select.value = "Installed applications";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await activate(`${views} .workspace-controls > button:first-of-type`);
+      await hasRecord("Fixture application software");
+      assert.equal(await evaluate("location.pathname + location.search"), `${scopedInventory}&component_type=application`);
+      await capture("inventory-saved-views", width);
+      const otherSite = new URL(inventoryUrl(""));
+      otherSite.searchParams.set("site", "another-fixture-site");
+      await call("Page.navigate", { url: otherSite.href });
+      await hasRecord("Fixture unfiltered software");
+      await activate(`${views} summary`);
+      await waitFor(() => evaluate(`document.querySelector("${views}").textContent.includes("No saved views for this site scope.")`),
+        "other site has no saved views");
+      await call("Page.navigate", { url: inventoryUrl("") });
+      await hasRecord("Fixture unfiltered software");
+      await activate(`${views} summary`);
+      await waitFor(() => evaluate(`document.querySelector("${views} select").options.length === 2`), "original site's view survives");
+      await evaluate(`(() => {
+        const select = document.querySelector("${views} select");
+        select.value = "Installed applications";
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      await activate(`${views} .workspace-controls > button:nth-of-type(2)`);
+      await notices("View removed.");
+      await evaluate(`localStorage.setItem(${JSON.stringify(storageKey)}, "{")`);
+      await call("Page.reload");
+      await hasRecord("Fixture unfiltered software");
+      await activate(`${views} summary`);
+      await waitFor(() => evaluate(`document.querySelector("${views}").textContent.includes("No saved views for this site scope.")`),
+        "invalid storage shows an empty list");
+    }
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access, and fixture auth/denial/readiness" }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access", fixtureOnly: useFixtures ? "auth/denial/readiness and local Inventory views" : undefined }));
 } finally {
   ws?.close();
   chrome?.kill();

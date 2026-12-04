@@ -13,6 +13,7 @@ import { DetailDrawer } from "../detail-drawer";
 import { useSource } from "../data";
 import { ThemeToggle } from "../theme-toggle";
 import { DraftForm } from "./draft-form";
+import { InventoryViews } from "./inventory-views";
 import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
@@ -100,7 +101,9 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
   </section>;
 }
 
-function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: WorkspacePage; scope: Scope; baseHref: string; filterQuery: string }) {
+function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
+  page: WorkspacePage; scope: Scope; baseHref: string; filterQuery: string; inventory: boolean;
+}) {
   const site = scope.site;
   const router = useRouter();
   const [loaded, setLoaded] = useState<Loaded>();
@@ -247,6 +250,13 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: { page: Worksp
           if (filterQuery) router.push(baseHref, { scroll: false });
         }}>Reset</button>
     </div>
+    {inventory && filterFields.length > 0 && <InventoryViews site={site} source={read.source} filterQuery={filterQuery}
+      restore={filters => {
+        setQuery("");
+        setOpenedRecord(undefined);
+        paginate(0);
+        router.push(workspaceViewHref(baseHref, filters), { scroll: false });
+      }} />}
     {!result && <p className="message" role="status">Loading records…</p>}
     {result && "error" in result && <OperatorReadFailure status={result.error} scope={scope}
       fallback={`Records are unavailable (HTTP ${result.error}). Use Refresh to retry.`} />}
@@ -343,7 +353,7 @@ export function Workbench({ section }: { section: string }) {
       : <UnavailableAction blocked={page.blocked} />)}
     {page.read && page.id !== "metrics" && scope.asOf !== null && <p className="muted">This table shows current records for the selected site scope.</p>}
     {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])}
-      page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} />}
+      page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} inventory={section === "inventory"} />}
     {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
     {operatorTab && <OperatorSettings tab={operatorTab} scope={scope} />}
   </AppShell>;
