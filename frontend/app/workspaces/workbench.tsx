@@ -7,13 +7,14 @@ import type { Site } from "../../lib/contracts";
 import { dashboardUrl, hour, ranges, readScope, timestamp, type Scope } from "../../lib/dashboard";
 import { browseRows, exportRows, inventoryPage, maxWorkspaceOffset, metricResult, workspaceHref, workspaceLimit, workspaceSections, type WorkbenchField, type WorkspacePage, type WorkspaceReview, type WorkspaceRow } from "../../lib/workspaces";
 import { workspaceFilterQuery, workspaceFilters, workspaceQuickViews, workspaceViewHref } from "../../lib/workspace-filters";
+import { supportsSavedViews } from "../../lib/saved-views";
 import { workflowDrafts } from "../../lib/workflow-drafts";
 import { AppShell } from "../app-shell";
 import { DetailDrawer } from "../detail-drawer";
 import { useSource } from "../data";
 import { ThemeToggle } from "../theme-toggle";
 import { DraftForm } from "./draft-form";
-import { InventoryViews } from "./inventory-views";
+import { SavedViews } from "./saved-views";
 import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
@@ -101,8 +102,8 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
   </section>;
 }
 
-function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
-  page: WorkspacePage; scope: Scope; baseHref: string; filterQuery: string; inventory: boolean;
+function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
+  page: WorkspacePage; scope: Scope; baseHref: string; filterQuery: string;
 }) {
   const site = scope.site;
   const router = useRouter();
@@ -112,7 +113,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState({ field: "title", direction: "asc" as "asc" | "desc" });
   const [localStatus, setLocalStatus] = useState("");
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [selection, setSelection] = useState<{ requestKey: string; ids: Set<string> }>();
   const [openedRecord, setOpenedRecord] = useState<{ requestKey: string; id: string }>();
   const [notice, setNotice] = useState("");
   const read = page.read;
@@ -125,6 +126,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
   useEffect(() => {
     if (!read || required) return;
     setOpenedRecord(undefined);
+    setSelection(undefined);
     const controller = new AbortController();
     const params = new URLSearchParams(filterQuery);
     if (site && read.site) params.set("site", site);
@@ -155,14 +157,15 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
   const rows = browseRows(visibleFilter && status ? records.filter(row => row.cells[status.key] === visibleFilter) : records, query, sort.field, sort.direction);
   const visible = read.paged ? rows : rows.slice(offset, offset + workspaceLimit);
   const total = available ? (read.paged ? available.total : rows.length) : 0;
-  const selectedRows = visible.filter(row => selected.has(row.id));
+  const selected = selection?.requestKey === requestKey ? selection.ids : undefined;
+  const selectedRows = visible.filter(row => selected?.has(row.id));
 
   function setOffset(next: number) {
     setPagination({ filters: filterQuery, offset: next });
   }
 
   function resetSelection() {
-    setSelected(new Set());
+    setSelection(undefined);
     setNotice("");
   }
 
@@ -202,11 +205,11 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
   }
 
   function toggleRow(id: string) {
-    setSelected(previous => {
-      const next = new Set(previous);
+    setSelection(previous => {
+      const next = new Set(previous?.requestKey === requestKey ? previous.ids : undefined);
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      return next;
+      return { requestKey, ids: next };
     });
   }
 
@@ -250,7 +253,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
           if (filterQuery) router.push(baseHref, { scroll: false });
         }}>Reset</button>
     </div>
-    {inventory && filterFields.length > 0 && <InventoryViews site={site} source={read.source} filterQuery={filterQuery}
+    {supportsSavedViews(read.source) && <SavedViews site={site} source={read.source} filterQuery={filterQuery}
       restore={filters => {
         setQuery("");
         setOpenedRecord(undefined);
@@ -275,7 +278,8 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
         <table className="workspace-table"><thead><tr>
           <th scope="col"><input type="checkbox" aria-label="Select all shown records" checked={selectedRows.length === visible.length}
             ref={element => { if (element) element.indeterminate = selectedRows.length > 0 && selectedRows.length < visible.length; }}
-            onChange={() => setSelected(selectedRows.length === visible.length ? new Set() : new Set(visible.map(({ id }) => id)))} /></th>
+            onChange={() => setSelection(selectedRows.length === visible.length ? undefined
+              : { requestKey, ids: new Set(visible.map(({ id }) => id)) })} /></th>
           {[{key: "title", label: "Record"}, ...columns].map(({key, label}) => <th key={key} scope="col"
             aria-sort={sort.field === key ? sort.direction === "asc" ? "ascending" : "descending" : undefined}>
             <button type="button" className="workspace-sort" onClick={() => sortBy(key)}>
@@ -283,7 +287,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, inventory }: {
             </button>
           </th>)}
         </tr></thead><tbody>{visible.map(row => <tr key={row.id}>
-          <td><input type="checkbox" aria-label={`Select ${row.title}`} checked={selected.has(row.id)} onChange={() => toggleRow(row.id)} /></td>
+          <td><input type="checkbox" aria-label={`Select ${row.title}`} checked={selected?.has(row.id) ?? false} onChange={() => toggleRow(row.id)} /></td>
           <td><button className="quiet-button workspace-record-link" type="button" onClick={() => setOpenedRecord({ requestKey, id: row.id })}>{row.title}</button></td>
           {columns.map(field => <td key={field.key}>{display(field, row.cells[field.key])}</td>)}
         </tr>)}</tbody></table>
@@ -353,7 +357,7 @@ export function Workbench({ section }: { section: string }) {
       : <UnavailableAction blocked={page.blocked} />)}
     {page.read && page.id !== "metrics" && scope.asOf !== null && <p className="muted">This table shows current records for the selected site scope.</p>}
     {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])}
-      page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} inventory={section === "inventory"} />}
+      page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} />}
     {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
     {operatorTab && <OperatorSettings tab={operatorTab} scope={scope} />}
   </AppShell>;

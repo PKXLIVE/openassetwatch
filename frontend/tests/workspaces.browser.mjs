@@ -114,7 +114,7 @@ function findingsFixture(query) {
   const offset = Number(query.get("offset"));
   const status = query.get("status") ?? "active";
   const title = `Browser fixture ${status} ${offset}`;
-  return { items: [{ finding_id: title, site_id: site, title, status }], total: status === "resolved" ? 1 : 51 };
+  return { items: [{ finding_id: `fixture-finding-${offset}`, site_id: site, title, status }], total: status === "resolved" ? 1 : 51 };
 }
 
 function metricFixture(query) {
@@ -177,6 +177,7 @@ try {
   let nextId = 0;
   const pending = new Map();
   const fixtureQueries = [];
+  let savedViewFixtureActive = false;
   ws.addEventListener("message", ({ data }) => {
     const message = JSON.parse(data);
     if (message.id) {
@@ -203,6 +204,14 @@ try {
       if (source === "findings-list") {
         fixtureQueries.push(Object.fromEntries(searchParams));
         body = findingsFixture(searchParams);
+      } else if (source === "vulnerabilities") {
+        if (!savedViewFixtureActive) {
+          void call("Fetch.continueRequest", { requestId }).catch(() => failures.push("Could not continue operator fixture request"));
+          return;
+        }
+        const match = searchParams.get("match_status") ?? "all";
+        body = { items: [{ match_id: "fixture-match", advisory_id: `Fixture ${match} matches`,
+          site_id: searchParams.get("site"), match_status: match }], total: 1 };
       } else if (source === "metric-catalog") {
         body = { metrics: [{ metric_id: "work.verified", display_name: "Browser metric fixture", time_semantics: "window" }] };
       } else if (source === "unverified") {
@@ -247,7 +256,8 @@ try {
   };
   for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
   await call("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
-  await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result", "unverified"].map(
+  await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result", "unverified",
+    ...(useFixtures ? ["vulnerabilities"] : [])].map(
     source => ({ urlPattern: `${origin}/api/dashboard/${source}*` }),
   ) });
   const completed = [];
@@ -342,6 +352,17 @@ try {
     await activate('.workspace-quick-views a[href*="status=active"]');
     await hasRecord("Browser fixture active 0");
     assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0", status: "active" });
+    await evaluate('document.querySelector(".workspace-table tbody input[type=checkbox]").click()');
+    await waitFor(() => evaluate('document.querySelector(".workspace-actions").textContent.includes("Export selection")'), "selected row");
+    await evaluate("history.back()");
+    await hasRecord("Browser fixture resolved 0");
+    assert.equal(await evaluate('document.querySelector(".workspace-table tbody input[type=checkbox]").checked'), false);
+    assert.ok(await evaluate('document.querySelector(".workspace-actions").textContent.includes("Export shown")'));
+    await evaluate('document.querySelector(".workspace-table tbody input[type=checkbox]").click()');
+    await waitFor(() => evaluate('document.querySelector(".workspace-actions").textContent.includes("Export selection")'), "selected row before Forward");
+    await evaluate("history.forward()");
+    await hasRecord("Browser fixture active 0");
+    assert.equal(await evaluate('document.querySelector(".workspace-table tbody input[type=checkbox]").checked'), false);
     await evaluate("history.back()");
     await hasRecord("Browser fixture resolved 0");
     await activate(".workspace-controls button:nth-last-child(3)");
@@ -479,7 +500,8 @@ try {
       operatorFixtureEnabled = false;
     }
     if (useFixtures) {
-      const views = ".workspace-inventory-views";
+      const views = ".workspace-saved-views";
+      savedViewFixtureActive = true;
       const scopedInventory = `/workspaces/inventory?${new URLSearchParams({ site, range: "7d", asOf, tab: "software" })}`;
       const inventoryUrl = suffix => `${origin}${scopedInventory}${suffix}`;
       const notices = message => waitFor(() => evaluate(
@@ -539,12 +561,48 @@ try {
       await activate(`${views} summary`);
       await waitFor(() => evaluate(`document.querySelector("${views}").textContent.includes("No saved views for this site scope.")`),
         "invalid storage shows an empty list");
+      for (const [tab, filter, filtered, unfiltered] of [
+        ["findings", "status=resolved", "Browser fixture resolved 0", "Browser fixture active 0"],
+        ["vulnerabilities", "match_status=affected", "Fixture affected matches", "Fixture all matches"],
+      ]) {
+        const url = `${origin}/workspaces/findings?${new URLSearchParams({ site, range: "7d", asOf, tab })}`;
+        await call("Page.navigate", { url: `${url}&${filter}` });
+        await hasRecord(filtered);
+        await activate(`${views} summary`);
+        await waitFor(() => evaluate(`document.querySelector("${views}").textContent.includes("No saved views for this site scope.")`),
+          "saved views are isolated by source");
+        await editName("Review");
+        await activate(`${views} button[type=submit]`);
+        await notices("View saved.");
+        await editName("Priority review");
+        await activate(`${views} form button[type=button]`);
+        await notices("View renamed.");
+        await call("Page.navigate", { url });
+        await hasRecord(unfiltered);
+        await activate(`${views} summary`);
+        await waitFor(() => evaluate(`document.querySelector("${views} select").options.length === 2`), "view available after navigation");
+        await evaluate(`(() => {
+          const select = document.querySelector("${views} select");
+          select.value = "Priority review";
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        })()`);
+        await evaluate('document.querySelector(".workspace-table tbody input[type=checkbox]").click()');
+        await waitFor(() => evaluate('document.querySelector(".workspace-actions").textContent.includes("Export selection")'),
+          "selected overlapping row before saved view restore");
+        await activate(`${views} .workspace-controls > button:first-of-type`);
+        await hasRecord(filtered);
+        assert.equal(await evaluate("location.href"), `${url}&${filter}`);
+        assert.equal(await evaluate('document.querySelector(".workspace-table tbody input[type=checkbox]").checked'), false);
+        await activate(`${views} .workspace-controls > button:nth-of-type(2)`);
+        await notices("View removed.");
+      }
+      savedViewFixtureActive = false;
     }
     completed.push(width);
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access", fixtureOnly: useFixtures ? "auth/denial/readiness and local Inventory views" : undefined }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access", fixtureOnly: useFixtures ? "auth/denial/readiness and local Software, Findings and Vulnerabilities views" : undefined }));
 } finally {
   ws?.close();
   chrome?.kill();

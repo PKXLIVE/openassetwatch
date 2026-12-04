@@ -1,17 +1,17 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { inventoryViewLimit, inventoryViewName, inventoryViewNameLimit, inventoryViewStorageKey, readInventoryViews, type InventoryView } from "../../lib/inventory-views";
+import { viewLimit, viewName, viewNameLimit, viewStorageKey, readSavedViews, type SavedView } from "../../lib/saved-views";
 import { workspaceFilterQuery } from "../../lib/workspace-filters";
 
-export function InventoryViews({ site, source, filterQuery, restore }: {
+export function SavedViews({ site, source, filterQuery, restore }: {
   site: string;
   source: string;
   filterQuery: string;
   restore: (filters: string) => void;
 }) {
-  const storageKey = inventoryViewStorageKey(site, source);
-  const [views, setViews] = useState<InventoryView[]>();
+  const storageKey = viewStorageKey(site, source);
+  const [views, setViews] = useState<SavedView[]>();
   const [storageUnavailable, setStorageUnavailable] = useState(false);
   const [selected, setSelected] = useState("");
   const [name, setName] = useState("");
@@ -21,7 +21,7 @@ export function InventoryViews({ site, source, filterQuery, restore }: {
   useEffect(() => {
     const load = () => {
       try {
-        setViews(readInventoryViews(window.localStorage.getItem(storageKey), source));
+        setViews(readSavedViews(window.localStorage.getItem(storageKey), source));
         setStorageUnavailable(false);
       } catch {
         setViews([]);
@@ -37,14 +37,14 @@ export function InventoryViews({ site, source, filterQuery, restore }: {
   }, [source, storageKey]);
 
   function updateView(action: "save" | "rename" | "remove") {
-    const nextName = inventoryViewName(name);
+    const nextName = viewName(name);
     if (action !== "remove" && !nextName) {
       setFeedback("Enter a view name.");
       return;
     }
     try {
       // Read again before writing so changes already made in another tab are kept.
-      const current = readInventoryViews(window.localStorage.getItem(storageKey), source);
+      const current = readSavedViews(window.localStorage.getItem(storageKey), source);
       const existing = current.find(view => view.name === selected);
       if (action !== "save" && !existing) {
         setViews(current);
@@ -56,7 +56,7 @@ export function InventoryViews({ site, source, filterQuery, restore }: {
         setFeedback("A view with that name already exists.");
         return;
       }
-      if (action === "save" && current.length >= inventoryViewLimit) {
+      if (action === "save" && current.length >= viewLimit) {
         setFeedback("Remove a saved view before adding another.");
         return;
       }
@@ -75,7 +75,7 @@ export function InventoryViews({ site, source, filterQuery, restore }: {
     }
   }
 
-  return <details className="workspace-inventory-views">
+  return <details className="workspace-saved-views">
     <summary>Saved views</summary>
     {storageUnavailable ? <p className="muted" role="status">Saved views are unavailable in this browser.</p> : <>
       {views?.length === 0 && <p className="muted">No saved views for this site scope.</p>}
@@ -99,7 +99,7 @@ export function InventoryViews({ site, source, filterQuery, restore }: {
       </div>
       <form className="workspace-controls" onSubmit={event => { event.preventDefault(); updateView("save"); }}>
         <label><span>View name</span>
-          <input maxLength={inventoryViewNameLimit} value={name} onChange={event => setName(event.currentTarget.value)} />
+          <input maxLength={viewNameLimit} value={name} onChange={event => setName(event.currentTarget.value)} />
         </label>
         <button className="shell-control workspace-button" type="submit" disabled={!views}>Save current filters</button>
         <button className="shell-control workspace-button" type="button" disabled={!selectedView}
