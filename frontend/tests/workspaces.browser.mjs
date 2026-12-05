@@ -12,12 +12,14 @@ import { fileURLToPath } from "node:url";
 const frontend = fileURLToPath(new URL("../", import.meta.url));
 const useFixtures = process.env.OAW_TEST_FIXTURE_API === "1";
 const site = process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
+const assetKey = "fixture asset & #key";
 const screenshots = process.env.OAW_TEST_SCREENSHOTS;
 const chromePath = process.env.CHROME_PATH ?? join(process.env.ProgramFiles ?? "", "Google", "Chrome", "Application", "chrome.exe");
 assert.ok(existsSync(chromePath), "Set CHROME_PATH to the installed Chrome executable.");
 assert.ok(existsSync(join(frontend, ".next/BUILD_ID")), "Run the production build first.");
 
 let operatorFixtureEnabled = false;
+let denyFixtureAssetRead = false;
 let operatorFixtureExpired = false;
 let rejectNextFixtureLogin = false;
 let temporaryPassword = true;
@@ -86,14 +88,18 @@ async function startFixtureApi() {
         { agent_id: "collector-fixture-2", site_id: site, display_name: "Fixture endpoint agent", agent_type: "endpoint-agent", identity_status: "authenticated", last_seen_at: observed },
         { agent_id: "collector-fixture-3", site_id: "another-fixture-site", display_name: "Other fixture collector" },
       ] },
-      "/api/v1/control-tower/assets": { assets: [] },
+      "/api/v1/control-tower/assets": { assets: [
+        { asset_key: assetKey, asset_id: "fixture-asset", site_id: site, hostname: "Fixture inventory asset", platform: "Linux", last_seen_at: observed },
+        { asset_key: assetKey, asset_id: "other-asset", site_id: "another-fixture-site", hostname: "Other site asset", last_seen_at: observed },
+      ] },
       "/api/v1/components": { items: [{
         site_id: searchParams.get("site_id"), component_id: "fixture-component",
         name: `Fixture ${searchParams.get("component_type") ?? "unfiltered"} software`,
       }], total: 1 },
     };
-    const fixture = request.method === "GET" && Object.hasOwn(sources, path) ? sources[path] : undefined;
-    response.writeHead(fixture ? 200 : path === "/api/v1/finding-work-items" ? 403 : 401, { "Content-Type": "application/json" });
+    const denied = denyFixtureAssetRead && path === "/api/v1/control-tower/assets";
+    const fixture = !denied && request.method === "GET" && Object.hasOwn(sources, path) ? sources[path] : undefined;
+    response.writeHead(fixture ? 200 : denied || path === "/api/v1/finding-work-items" ? 403 : 401, { "Content-Type": "application/json" });
     response.end(JSON.stringify(fixture ?? { detail: "Fixture denies protected reads" }));
   });
   server.listen(0, "127.0.0.1");
@@ -326,6 +332,58 @@ try {
     await waitFor(() => evaluate('!document.querySelector("dialog.drawer")'), "Escape dismissal");
     assert.equal(await evaluate('document.activeElement.matches(".workspace-record-link")'), true);
     assert.equal(await evaluate("Boolean(document.querySelector('[data-nextjs-dialog]'))"), false);
+    if (useFixtures) {
+      const inventory = new URL(`/workspaces/inventory?${scope}&tab=assets`, origin);
+      await call("Page.navigate", { url: inventory.href });
+      await activate(".workspace-record-link");
+      await waitFor(() => evaluate('document.querySelector("dialog.drawer h2")?.textContent === "Fixture inventory asset"'), "Inventory asset detail");
+      const detail = new URL(await evaluate("location.href"));
+      assert.equal(detail.searchParams.get("asset"), assetKey, "Opening a scoped asset should put its identity in the URL.");
+      assert.equal(detail.searchParams.get("site"), site);
+      assert.equal(detail.searchParams.get("range"), "7d");
+      assert.equal(detail.searchParams.get("asOf"), asOf);
+      assert.ok(await evaluate('document.querySelector("dialog.drawer").textContent.includes("Last seen")'));
+      assert.equal(await evaluate('document.querySelector("dialog.drawer").textContent.includes("Other site asset")'), false);
+      const assetLink = 'dialog.drawer button[data-copy-asset-link]';
+      await activate(assetLink);
+      await waitFor(() => evaluate('document.querySelector("dialog.drawer [role=status]")?.textContent === "Asset link copied."'), "asset link copy");
+      const clipboard = await call("Runtime.evaluate", { expression: "navigator.clipboard.readText()", awaitPromise: true, returnByValue: true });
+      assert.equal(clipboard.result.value, detail.href);
+      await evaluate("history.back()");
+      await waitFor(() => evaluate('!document.querySelector("dialog.drawer")'), "Back to asset list");
+      assert.equal(await evaluate('document.activeElement.matches(".workspace-record-link")'), true);
+      await evaluate("history.forward()");
+      await waitFor(() => evaluate('document.querySelector("dialog.drawer h2")?.textContent === "Fixture inventory asset"'), "Forward to asset detail");
+      await call("Page.reload");
+      await waitFor(() => evaluate('document.querySelector("dialog.drawer h2")?.textContent === "Fixture inventory asset"'), "reload asset detail");
+      assert.equal(await evaluate('document.querySelector("dialog.drawer").getBoundingClientRect().width <= innerWidth'), true);
+      await capture("asset-details", width);
+      await activate('dialog.drawer a[data-return-to-inventory]');
+      await waitFor(() => evaluate('!document.querySelector("dialog.drawer") && !new URL(location.href).searchParams.has("asset")'), "asset detail return link");
+      assert.equal(await evaluate("location.href"), inventory.href);
+      const missing = new URL(detail);
+      missing.searchParams.set("asset", "not-in-inventory");
+      const unscoped = new URL(detail);
+      unscoped.searchParams.delete("site");
+      const ambiguous = new URL(detail);
+      ambiguous.searchParams.append("site", "another-fixture-site");
+      for (const invalid of [missing, unscoped, ambiguous]) {
+        await call("Page.navigate", { url: invalid.href });
+        await waitFor(() => evaluate('document.querySelector(".workspace-records")?.textContent.includes("Asset details are unavailable for this site.")'), "unavailable asset detail");
+        assert.equal(await evaluate('Boolean(document.querySelector("dialog.drawer"))'), false);
+        if (invalid !== missing) assert.equal(await evaluate('Boolean(document.querySelector(".workspace-table"))'), false);
+      }
+      denyFixtureAssetRead = true;
+      try {
+        await call("Page.navigate", { url: detail.href });
+        await waitFor(() => evaluate('document.querySelector(".workspace-records")?.textContent.includes("Access denied for this operation.")'), "asset detail denial");
+        assert.equal(await evaluate('Boolean(document.querySelector("dialog.drawer"))'), false);
+        assert.equal(await evaluate('document.querySelector("a[data-return-to-inventory]")?.href'), inventory.href,
+          "A denied direct asset link should let the operator return to the same Inventory scope.");
+      } finally {
+        denyFixtureAssetRead = false;
+      }
+    }
     await call("Page.navigate", { url: `${origin}/workspaces/insights?${new URLSearchParams({ site, tab: "reports" })}` });
     await activate(".workspace-draft summary");
     await activate('.workspace-draft button[type="submit"]');
@@ -602,7 +660,7 @@ try {
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access", fixtureOnly: useFixtures ? "auth/denial/readiness and local Software, Findings and Vulnerabilities views" : undefined }));
+  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, operator account and access", fixtureOnly: useFixtures ? "auth/denial/readiness, shareable site-scoped Asset details, and local Software, Findings and Vulnerabilities views" : undefined }));
 } finally {
   ws?.close();
   chrome?.kill();

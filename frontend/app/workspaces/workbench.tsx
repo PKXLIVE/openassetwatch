@@ -102,8 +102,12 @@ function MetricReading({ row, scope }: { row: WorkspaceRow; scope: Scope }) {
   </section>;
 }
 
-function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
-  page: WorkspacePage; scope: Scope; baseHref: string; filterQuery: string;
+function assetDetailsHref(scope: Scope, site: string, asset: string) {
+  return workspaceViewHref(workspaceHref({ ...scope, site }, "inventory", "assets"), new URLSearchParams({ asset }).toString());
+}
+
+function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }: {
+  page: WorkspacePage; scope: Scope; baseHref: string; filterQuery: string; assetSelection?: string | null;
 }) {
   const site = scope.site;
   const router = useRouter();
@@ -115,16 +119,18 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
   const [localStatus, setLocalStatus] = useState("");
   const [selection, setSelection] = useState<{ requestKey: string; ids: Set<string> }>();
   const [openedRecord, setOpenedRecord] = useState<{ requestKey: string; id: string }>();
+  const [assetLinkStatus, setAssetLinkStatus] = useState<"copied" | "unavailable">();
   const [notice, setNotice] = useState("");
   const read = page.read;
   const required = read?.site === "required" && !site;
+  const invalidAssetLink = assetSelection === null;
   const offset = pagination.filters === filterQuery ? pagination.offset : 0;
   const remoteOffset = read?.paged ? offset : 0;
   const remoteFilters = new URLSearchParams(filterQuery);
   const requestKey = JSON.stringify([page.id, site, remoteOffset, filterQuery, revision]);
 
   useEffect(() => {
-    if (!read || required) return;
+    if (!read || required || invalidAssetLink) return;
     setOpenedRecord(undefined);
     setSelection(undefined);
     const controller = new AbortController();
@@ -141,8 +147,11 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
       else apply({ error: response.status });
     }).catch(() => apply({ error: 502 }));
     return () => controller.abort();
-  }, [page, read, required, site, remoteOffset, filterQuery, requestKey]);
+  }, [page, read, required, invalidAssetLink, site, remoteOffset, filterQuery, requestKey]);
 
+  const inventoryLink = <Link className="text-link" href={baseHref} replace scroll={false} data-return-to-inventory="">Back to Inventory</Link>;
+  const unavailableAsset = <p className="message" role="status">Asset details are unavailable for this site. {inventoryLink}</p>;
+  if (invalidAssetLink) return <section className="panel panel-pad workspace-records" aria-label={page.label}>{unavailableAsset}</section>;
   if (!read || required) return <p className="message">Select a site to review external scope.</p>;
   const quickViews = workspaceQuickViews(read.source);
   const filterFields = workspaceFilters(read.source);
@@ -151,7 +160,13 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
   const status = read.paged ? undefined : columns.find(field => field.format === "status");
   const available = result && "rows" in result ? result : undefined;
   const records = available?.rows ?? [];
-  const detail = openedRecord?.requestKey === requestKey ? records.find(row => row.id === openedRecord.id) : undefined;
+  let detail: WorkspaceRow | undefined;
+  if (assetSelection !== undefined) detail = records.find(row => row.key === assetSelection && row.cells.site_id === site);
+  else if (openedRecord?.requestKey === requestKey) detail = records.find(row => row.id === openedRecord.id);
+  const assetSite = detail?.cells.site_id;
+  const assetLink = page.id === "assets" && detail && typeof assetSite === "string" && assetSite
+    ? assetDetailsHref(scope, assetSite, detail.key)
+    : undefined;
   const options = status ? [...new Set(records.map(row => row.cells[status.key]).filter(value => typeof value === "string"))].sort() : [];
   const visibleFilter = options.includes(localStatus) ? localStatus : "";
   const rows = browseRows(visibleFilter && status ? records.filter(row => row.cells[status.key] === visibleFilter) : records, query, sort.field, sort.direction);
@@ -195,6 +210,30 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
       setNotice("Filtered view link copied.");
     } catch {
       setNotice("Clipboard unavailable. Copy the view URL from the address bar.");
+    }
+  }
+
+  function openRecord(row: WorkspaceRow) {
+    setAssetLinkStatus(undefined);
+    if (page.id === "assets" && site && row.cells.site_id === site) {
+      router.push(assetDetailsHref(scope, site, row.key), { scroll: false });
+      return;
+    }
+    setOpenedRecord({ requestKey, id: row.id });
+  }
+
+  function closeRecord() {
+    setOpenedRecord(undefined);
+    setAssetLinkStatus(undefined);
+    if (assetSelection !== undefined) router.replace(baseHref, { scroll: false });
+  }
+
+  async function copyAssetLink(href: string) {
+    try {
+      await navigator.clipboard.writeText(new URL(href, window.location.origin).href);
+      setAssetLinkStatus("copied");
+    } catch {
+      setAssetLinkStatus("unavailable");
     }
   }
 
@@ -261,8 +300,12 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
         router.push(workspaceViewHref(baseHref, filters), { scroll: false });
       }} />}
     {!result && <p className="message" role="status">Loading records…</p>}
-    {result && "error" in result && <OperatorReadFailure status={result.error} scope={scope}
-      fallback={`Records are unavailable (HTTP ${result.error}). Use Refresh to retry.`} />}
+    {result && "error" in result && <>
+      <OperatorReadFailure status={result.error} scope={scope}
+        fallback={`Records are unavailable (HTTP ${result.error}). Use Refresh to retry.`} />
+      {assetSelection !== undefined && <p className="muted">{inventoryLink}</p>}
+    </>}
+    {available && assetSelection !== undefined && !detail && unavailableAsset}
     {available && <>
       <div className="workspace-controls workspace-actions">
         <p className="muted" role="status">
@@ -288,7 +331,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
           </th>)}
         </tr></thead><tbody>{visible.map(row => <tr key={row.id}>
           <td><input type="checkbox" aria-label={`Select ${row.title}`} checked={selected?.has(row.id) ?? false} onChange={() => toggleRow(row.id)} /></td>
-          <td><button className="quiet-button workspace-record-link" type="button" onClick={() => setOpenedRecord({ requestKey, id: row.id })}>{row.title}</button></td>
+          <td><button className="quiet-button workspace-record-link" type="button" onClick={() => openRecord(row)}>{row.title}</button></td>
           {columns.map(field => <td key={field.key}>{display(field, row.cells[field.key])}</td>)}
         </tr>)}</tbody></table>
       </div> : <p className="message">{query || visibleFilter || filterQuery ? "No records match this filter." : "No records are available on this page."}</p>}
@@ -302,12 +345,21 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery }: {
       </div>
     </>}
     {notice && <p className="muted" role="status">{notice}</p>}
-    {detail && <DetailDrawer title={detail.title} subtitle={page.label} eyebrow="Record details" close={() => setOpenedRecord(undefined)}>
+    {detail && <DetailDrawer title={detail.title} subtitle={page.label} eyebrow={page.id === "assets" ? "Asset details" : "Record details"} close={closeRecord}>
+      {page.id === "assets" && scope.asOf !== null && <p className="muted">This detail shows current inventory observations.</p>}
       <dl className="details-list">
         {page.fields.map(field => <div className="workspace-detail" key={field.key}>
           <dt>{field.label}</dt><dd>{display(field, detail.cells[field.key])}</dd>
         </div>)}
       </dl>
+      {assetLink && <div className="workspace-controls">
+        <button className="shell-control workspace-button" type="button" data-copy-asset-link="" onClick={() => copyAssetLink(assetLink)}>Copy asset link</button>
+        {assetSelection !== undefined && inventoryLink}
+        {assetLinkStatus === "copied" && <p className="muted" role="status">Asset link copied.</p>}
+        {assetLinkStatus === "unavailable" && <p className="muted" role="status">Clipboard unavailable. {assetSelection === undefined
+          ? <Link className="text-link" href={assetLink} scroll={false}>Open shareable details</Link>
+          : "Copy the asset URL from the address bar."}</p>}
+      </div>}
       {detail.review && <EvidenceReview review={detail.review} />}
       {page.id === "metrics" && <MetricReading row={detail} scope={scope} />}
       {["findings", "prioritization", "work-items", "verification"].includes(page.id) &&
@@ -336,6 +388,13 @@ export function Workbench({ section }: { section: string }) {
   const title = `${group.label} / ${page.label}`;
   const baseHref = workspaceHref(scope, section, page.id);
   const filterQuery = workspaceFilterQuery(page.read?.source, params);
+  let assetSelection: string | null | undefined;
+  if (page.id === "assets" && params.has("asset")) {
+    const assets = params.getAll("asset");
+    assetSelection = scope.site.trim() && params.getAll("site").length === 1 && assets.length === 1 && assets[0].trim()
+      ? assets[0]
+      : null;
+  }
   const operatorTab = page.id === "account" || page.id === "access" ? page.id : undefined;
 
   return <AppShell view="overview" site={site} snapshot="" search={{ scope }} workspace={{ section, tab: page.id, title }}>
@@ -357,7 +416,7 @@ export function Workbench({ section }: { section: string }) {
       : <UnavailableAction blocked={page.blocked} />)}
     {page.read && page.id !== "metrics" && scope.asOf !== null && <p className="muted">This table shows current records for the selected site scope.</p>}
     {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])}
-      page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} />}
+      page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} assetSelection={assetSelection} />}
     {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
     {operatorTab && <OperatorSettings tab={operatorTab} scope={scope} />}
   </AppShell>;
