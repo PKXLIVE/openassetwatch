@@ -89,11 +89,21 @@ def check_output_directory(repo: Path, output: Path) -> Path:
     return output
 
 
-def _extract(repo: Path, tree_spec: str, destination: Path) -> str:
-    archive = _git(repo, "archive", "--format=tar", tree_spec)
+def _extract(repo: Path, commit: str, path: str, destination: Path) -> str:
+    # Archiving the commit (not a bare tree) stamps entries with the commit
+    # time, so the same revision always gives the same archive digest.
+    archive = _git(repo, "archive", "--format=tar", commit, "--", path)
+    prefix = f"{path}/"
     destination.mkdir(parents=True, exist_ok=True)
     with tarfile.open(fileobj=io.BytesIO(archive)) as bundle:
-        bundle.extractall(destination, filter="data")
+        members = []
+        for member in bundle.getmembers():
+            if not member.name.startswith(prefix):
+                continue
+            member.name = member.name[len(prefix):]
+            if member.name:
+                members.append(member)
+        bundle.extractall(destination, members=members, filter="data")
     return _sha256(archive)
 
 
@@ -129,14 +139,14 @@ def stage(repo: Path, *, backend_commit: str, frontend_commit: str, packaging_co
             "subtree": _tree(repo, f"{backend_commit}:backend"),
             "app_subtree": _tree(repo, f"{backend_commit}:backend/app"),
             "database_subtree": _tree(repo, f"{backend_commit}:database"),
-            "archive_sha256": _extract(repo, f"{backend_commit}:backend", backend_dir),
-            "database_archive_sha256": _extract(repo, f"{backend_commit}:database", backend_dir / "database"),
+            "archive_sha256": _extract(repo, backend_commit, "backend", backend_dir),
+            "database_archive_sha256": _extract(repo, backend_commit, "database", backend_dir / "database"),
         },
         "frontend": {
             "commit": frontend_commit,
             "root_tree": _tree(repo, f"{frontend_commit}^{{tree}}"),
             "subtree": frontend_subtree,
-            "archive_sha256": _extract(repo, f"{frontend_commit}:frontend", frontend_dir),
+            "archive_sha256": _extract(repo, frontend_commit, "frontend", frontend_dir),
         },
         "packaging": {"source": "commit" if packaging_commit else "worktree",
                       "commit": packaging_commit, "files": {}},

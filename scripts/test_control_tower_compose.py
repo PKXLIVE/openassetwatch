@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -427,6 +428,25 @@ class ControlTowerStageTests(unittest.TestCase):
             provenance = json.loads((output / "provenance.json").read_text(encoding="utf-8"))
             self.assertRegex(provenance["frontend"]["archive_sha256"], r"^[0-9a-f]{64}$")
             self.assertRegex(provenance["backend"]["app_subtree"], r"^[0-9a-f]{40}$")
+
+    def test_archive_digests_are_reproducible(self) -> None:
+        try:
+            self.stage.resolve_commit(REPO_ROOT, ACCEPTED_FRONTEND)
+        except self.stage.StageError:
+            self.skipTest("accepted frontend revision is not present in this clone")
+        records = []
+        with tempfile.TemporaryDirectory() as temporary:
+            for name in ("first", "second"):
+                records.append(self.stage.stage(
+                    REPO_ROOT, backend_commit=ACCEPTED_BACKEND, frontend_commit=ACCEPTED_FRONTEND,
+                    packaging_commit=None, expected_frontend_tree=ACCEPTED_FRONTEND_SUBTREE,
+                    output=Path(temporary) / name))
+                if name == "first":
+                    time.sleep(1.1)
+        for part, key in (("backend", "archive_sha256"), ("backend", "database_archive_sha256"),
+                          ("frontend", "archive_sha256")):
+            with self.subTest(part=part, key=key):
+                self.assertEqual(records[0][part][key], records[1][part][key])
 
     def test_wrong_frontend_subtree_is_refused(self) -> None:
         try:
