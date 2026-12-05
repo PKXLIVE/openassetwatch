@@ -32,6 +32,8 @@ const hooks = registerHooks({
   },
 });
 const panels = await import("../app/panel-families.tsx");
+const tableSkeleton = await import("../app/table-skeleton.tsx");
+const themeSelector = await import("../app/theme-toggle.tsx");
 hooks.deregister();
 
 const scope = readScope(new URLSearchParams("view=findings&site=site-a&range=7d&asOf=2026-11-27T12:00:00Z&severity=high"));
@@ -115,4 +117,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   server.once("listening", () => console.log(`Synthetic fixture at http://127.0.0.1:${server.address().port}`));
 }
 
-export { findings, h, panels, renderToStaticMarkup, scope, startFixture };
+export { findings, h, panels, renderToStaticMarkup, scope, startFixture, tableSkeleton, themeSelector };

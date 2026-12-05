@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { searchWorkspace, type SearchSource } from "../lib/search";
 import { workspaceHref } from "../lib/workspaces";
-import { ThemeToggle } from "./theme-toggle";
+import { ThemeSelector } from "./theme-toggle";
 
 const noticeExamples = [
   { id: "inventory", category: "Discovery", title: "Inventory refresh example", message: "New observations appear in Assets." },
@@ -103,7 +103,7 @@ export function HeaderControls({ source, overviewUrl }: { source: SearchSource; 
       aria-controls="header-notifications" aria-expanded={panel === "notifications"} onClick={() => setPanel(panel === "notifications" ? null : "notifications")}>
       <Icon name="bell" />{unread > 0 && <span className="header-badge" aria-hidden="true" title="Unread demonstration notifications">{unread}</span>}
     </button>
-    <ThemeToggle />
+    <ThemeSelector />
     <button className="shell-control account-control" ref={account} type="button" aria-controls="header-account" aria-expanded={panel === "account"}
       onClick={() => setPanel(panel === "account" ? null : "account")}>
       <span className="account-avatar"><Icon name="account" /></span>Account <span className="account-chevron" aria-hidden="true">⌄</span>

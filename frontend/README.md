@@ -36,8 +36,12 @@ permission is denied. The [operator integration guide](OPERATOR_INTEGRATION.md)
 summarizes the accepted contracts and checkpoint boundaries. The [deployment readiness guide](DEPLOYMENT_READINESS.md)
 describes the frontend readiness probe and the protected lab refresh sequence.
 
-The header theme toggle saves your choice in this browser. The dashboard follows
-your system color scheme until you choose a theme. The sidebar and favicon share
+The header theme selector offers Light, Dark and System, and Settings >
+Preferences offers the same choice. The choice is saved in this browser. System
+is the default and follows the device color scheme as it changes. If browser
+storage is unavailable, the choice applies to the open page only. Elevated
+surfaces use a translucent treatment and fall back to opaque surfaces where blur
+or transparency is unavailable or reduced. The sidebar and favicon share
 the official PNG in `public/brand/`.
 
 Expand a section in the desktop sidebar to reach its operational workspaces.
