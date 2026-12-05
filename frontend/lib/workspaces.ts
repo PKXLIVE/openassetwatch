@@ -2,7 +2,7 @@ import { dashboardUrl, timestamp, type Scope } from "./dashboard.ts";
 
 type Cell = string | number | boolean | null;
 export type WorkbenchField = { key: string; label: string; format?: "date" | "status"; detail?: true };
-type ReadSource = { source: string; envelope: string; idKey: string; titleKey?: string; paged?: true; site?: "row" | "required" };
+type ReadSource = { source: string; envelope: string; idKey: string; titleKey?: string; paged?: true; site?: "row" | "required" | "query" };
 export type WorkspacePage = {
   id: string;
   label: string;
@@ -87,7 +87,7 @@ export const workspaceSections = [
   {
     id: "insights", label: "Insights", pages: [
       { id: "metrics", label: "Outcome metrics", description: "Browse the versioned definitions used to measure program outcomes.",
-        read: { source: "metric-catalog", envelope: "metrics", idKey: "metric_id", titleKey: "display_name" },
+        read: { source: "metric-catalog", envelope: "metrics", idKey: "metric_id", titleKey: "display_name", site: "query" },
         fields: [{ key: "version", label: "Version" }, { key: "unit", label: "Unit" }, { key: "counting_grain", label: "Counts" }, { key: "time_semantics", label: "Time scope", detail: true }, { key: "description", label: "Definition", detail: true }] },
       { id: "reports", label: "Reports", description: "Program reports and export history.",
         fields: [], blocked: { action: "Generate report", reason: "A scoped report generation API is required. Inventory views can export their visible records." } },
@@ -191,10 +191,11 @@ export function inventoryPage(body: unknown, page: WorkspacePage, site: string) 
     if (!record(item)) throw new Error("Invalid workspace row");
     const key = item[def.idKey];
     const rowSite = item.site_id;
-    if (typeof key !== "string" || !key || (def.site && typeof rowSite !== "string")) {
+    const siteBound = def.site === "row" || def.site === "required";
+    if (typeof key !== "string" || !key || (siteBound && typeof rowSite !== "string")) {
       throw new Error("Invalid row identity");
     }
-    if ((def.site && site && rowSite !== site) || (page.id === "agents" && item.agent_type !== "endpoint-agent")) continue;
+    if ((siteBound && site && rowSite !== site) || (page.id === "agents" && item.agent_type !== "endpoint-agent")) continue;
     const id = JSON.stringify([rowSite ?? null, key]);
     if (rows.has(id)) continue;
     const title = item[def.titleKey ?? def.idKey];

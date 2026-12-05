@@ -23,6 +23,15 @@ server owns authentication, the `__Host-oaw_login` and `__Host-oaw_session`
 cookies, session revocation, and permission enforcement. An unavailable or
 unrecognized service leaves the authentication controls unavailable.
 
+The dashboard data bridge (`/api/dashboard/[source]`) forwards only the
+`__Host-oaw_session` cookie to its allowlisted backend reads. Every other
+cookie and header stays behind: the login cookie, administrative token,
+Authorization and forwarding headers. A request with no session, a
+duplicate session or a malformed value is sent upstream without a
+credential, and the backend decides. The metric catalog sends the one
+selected site as `site_id`. With no site, the backend applies its own rule:
+administrators read all sites, and others must name a site.
+
 When an operator opens Account from a workspace that returned 401, the
 frontend checks the session endpoint before capturing a return route. A
 confirmed expired session can resume its internal workspace URL after

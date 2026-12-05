@@ -162,3 +162,10 @@ test("workflow drafts validate local input without claiming a backend operation"
   assert.equal(checkWorkflowDraft(report, { start: "2026-12-01", end: "2026-12-10", format: "csv" }), undefined);
   assert.equal(checkWorkflowDraft(workflowDrafts.advisor, { question: "  x " }), "Enter at least 3 characters for Question.");
 });
+
+test("the metric catalog carries the selected site and accepts unbound catalog rows", () => {
+  const metrics = workspacePages("insights").find(page => page.id === "metrics");
+  assert.equal(metrics.read.site, "query", "the catalog read forwards the selected site");
+  const rows = inventoryPage({ metrics: [{ metric_id: "work.verified", display_name: "Verified work", version: "1" }] }, metrics, "site-a").rows;
+  assert.deepEqual(rows.map(row => row.key), ["work.verified"]);
+});
