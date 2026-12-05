@@ -254,7 +254,14 @@ from .vulnerability_service import (
 from .vulnerability_store import SqlVulnerabilityStore
 from .kev_store import SqlKevStore
 from .operator_access import OperatorAccessError
-from .operator_access_api import operator_access_error_response, router as operator_access_router
+from .operator_access_api import (
+    operator_access_error_response,
+    operator_admin_read,
+    operator_read_held,
+    operator_read_sites,
+    router as operator_access_router,
+    site_visible,
+)
 from .schema_migrations import (
     SchemaMigrationError,
     ensure_schema_ready,
@@ -1151,9 +1158,10 @@ def control_tower_ui():
 
 
 @app.get("/api/v1/sites", response_model=SiteListResponse)
-def api_list_sites():
+def api_list_sites(request: Request):
     try:
-        return {"sites": list_sites()}
+        with operator_read_sites(request, "inventory.read") as site_ids:
+            return {"sites": list_sites(authorized_sites=site_ids)}
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load sites") from exc
 
@@ -1171,9 +1179,10 @@ def api_create_site(payload: SiteRequest):
 
 
 @app.get("/api/v1/agents", response_model=AgentListResponse)
-def api_list_agents():
+def api_list_agents(request: Request):
     try:
-        return {"agents": list_agent_enrollments()}
+        with operator_read_sites(request, "inventory.read") as site_ids:
+            return {"agents": list_agent_enrollments(authorized_sites=site_ids)}
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load agents") from exc
 
@@ -1231,13 +1240,14 @@ def admin_create_bound_agent_enrollment(
 )
 def admin_list_bound_agent_enrollments(
     limit: int = Query(default=100, ge=1, le=500),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="endpoint-agent identity administration")
-    try:
-        return {"enrollments": list_bound_agent_enrollments(limit=limit)}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load endpoint-agent enrollments") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return {"enrollments": list_bound_agent_enrollments(limit=limit)}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load endpoint-agent enrollments") from exc
 
 
 @app.get(
@@ -1247,15 +1257,16 @@ def admin_list_bound_agent_enrollments(
 )
 def admin_get_bound_agent_enrollment(
     enrollment_id: str = ApiPath(..., pattern=r"^aenr_[0-9a-f]{32}$"),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="endpoint-agent identity administration")
-    try:
-        return get_bound_agent_enrollment(enrollment_id)
-    except (EndpointAgentIdentityNotFound, EndpointAgentIdentityConflict) as exc:
-        _raise_endpoint_agent_admin_error(exc)
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load endpoint-agent enrollment") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return get_bound_agent_enrollment(enrollment_id)
+        except (EndpointAgentIdentityNotFound, EndpointAgentIdentityConflict) as exc:
+            _raise_endpoint_agent_admin_error(exc)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load endpoint-agent enrollment") from exc
 
 
 @app.post(
@@ -1279,13 +1290,14 @@ def admin_revoke_bound_agent_enrollment(
 @app.get("/api/v1/admin/agents", response_model=AgentCredentialListResponse)
 def admin_list_bound_agent_credentials(
     limit: int = Query(default=500, ge=1, le=500),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="endpoint-agent identity administration")
-    try:
-        return {"credentials": list_agent_credentials(limit=limit)}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load endpoint-agent credentials") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return {"credentials": list_agent_credentials(limit=limit)}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load endpoint-agent credentials") from exc
 
 
 @app.post(
@@ -1337,13 +1349,14 @@ def admin_revoke_bound_agent(
 @app.get("/api/v1/admin/agent-identity/audit")
 def admin_bound_agent_identity_audit(
     limit: int = Query(default=100, ge=1, le=500),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="endpoint-agent identity administration")
-    try:
-        return {"events": list_agent_identity_audit(limit=limit)}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load endpoint-agent identity audit") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return {"events": list_agent_identity_audit(limit=limit)}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load endpoint-agent identity audit") from exc
 
 
 @app.post("/api/v1/agents/enroll", response_model=AgentEnrollmentExchangeResponse)
@@ -1398,13 +1411,14 @@ def admin_create_sensor_enrollment(
 @app.get("/api/v1/admin/sensor-enrollments", response_model=SensorEnrollmentListResponse)
 def admin_list_sensor_enrollments(
     limit: int = Query(default=100, ge=1, le=500),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_sensor_admin_token(admin_token)
-    try:
-        return {"enrollments": list_sensor_enrollments(limit=limit)}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load sensor enrollments") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return {"enrollments": list_sensor_enrollments(limit=limit)}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load sensor enrollments") from exc
 
 
 @app.get(
@@ -1414,15 +1428,16 @@ def admin_list_sensor_enrollments(
 )
 def admin_get_sensor_enrollment(
     enrollment_id: str = ApiPath(..., pattern=r"^senr_[0-9a-f]{32}$"),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_sensor_admin_token(admin_token)
-    try:
-        return get_sensor_enrollment(enrollment_id)
-    except (SensorIdentityNotFound, SensorIdentityConflict) as exc:
-        _raise_sensor_admin_error(exc)
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load sensor enrollment") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return get_sensor_enrollment(enrollment_id)
+        except (SensorIdentityNotFound, SensorIdentityConflict) as exc:
+            _raise_sensor_admin_error(exc)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load sensor enrollment") from exc
 
 
 @app.post(
@@ -1446,13 +1461,14 @@ def admin_revoke_sensor_enrollment(
 @app.get("/api/v1/admin/sensors", response_model=SensorCredentialListResponse)
 def admin_list_sensor_credentials(
     limit: int = Query(default=500, ge=1, le=500),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_sensor_admin_token(admin_token)
-    try:
-        return {"credentials": list_sensor_credentials(limit=limit)}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load sensor credentials") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return {"credentials": list_sensor_credentials(limit=limit)}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load sensor credentials") from exc
 
 
 @app.post(
@@ -1504,13 +1520,14 @@ def admin_revoke_sensor(
 @app.get("/api/v1/admin/sensor-identity/audit")
 def admin_sensor_identity_audit(
     limit: int = Query(default=100, ge=1, le=500),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_sensor_admin_token(admin_token)
-    try:
-        return {"events": list_sensor_identity_audit(limit=limit)}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load sensor identity audit") from exc
+    with operator_admin_read(request, "identity.manage"):
+        try:
+            return {"events": list_sensor_identity_audit(limit=limit)}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load sensor identity audit") from exc
 
 
 @app.post("/api/v1/sensors/enroll", response_model=SensorEnrollmentExchangeResponse)
@@ -1579,26 +1596,29 @@ def sensor_check_in(
 
 
 @app.get("/api/v1/control-tower/summary", response_model=ControlTowerSummaryResponse)
-def api_control_tower_summary():
+def api_control_tower_summary(request: Request):
     try:
-        return control_tower_summary()
+        with operator_read_sites(request, "inventory.read") as site_ids:
+            return control_tower_summary(authorized_sites=site_ids)
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load control tower summary") from exc
 
 
 @app.get("/api/v1/control-tower/check-ins")
-def api_control_tower_checkins(limit: int = 25):
+def api_control_tower_checkins(request: Request, limit: int = 25):
     safe_limit = max(1, min(limit, 100))
     try:
-        return {"check_ins": list_agent_checkins(limit=safe_limit)}
+        with operator_read_sites(request, "inventory.read") as site_ids:
+            return {"check_ins": list_agent_checkins(limit=safe_limit, authorized_sites=site_ids)}
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load check-ins") from exc
 
 
 @app.get("/api/v1/control-tower/assets")
-def api_control_tower_assets():
+def api_control_tower_assets(request: Request):
     try:
-        return {"assets": list_control_tower_assets()}
+        with operator_read_sites(request, "inventory.read") as site_ids:
+            return {"assets": list_control_tower_assets(authorized_sites=site_ids)}
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load control tower assets") from exc
 
@@ -1606,9 +1626,10 @@ def api_control_tower_assets():
 @app.get("/api/v1/admin/ingestion/compatibility-status")
 def api_ingestion_compatibility_status(
     limit: int = Query(default=20, ge=1, le=100),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     try:
         return canonical_compatibility_status(limit=limit)
     except SQLAlchemyError as exc:
@@ -1668,6 +1689,30 @@ def api_retry_canonical_ingestion_evaluation(
 
 def _finding_store() -> SqlFindingStore:
     return SqlFindingStore()
+
+
+def _require_visible_finding(
+    site_ids: tuple[str, ...] | None,
+    finding_id: str,
+    *,
+    not_found: str,
+    failure: str,
+) -> None:
+    """Refuse a finding outside the operator's grants exactly as a missing one.
+
+    Records that hang off a finding (its work item, decision and verification)
+    belong to the finding's site. The check runs before the record is read, so
+    a hidden finding discloses nothing, not even whether it exists.
+    """
+
+    if site_ids is None:
+        return
+    try:
+        site_id = _finding_store().finding_site(finding_id)
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail=failure) from exc
+    if not site_visible(site_ids, site_id):
+        raise HTTPException(status_code=404, detail=not_found)
 
 
 def _finding_work_store() -> SqlFindingWorkStore:
@@ -1743,12 +1788,9 @@ def _temporal_deviation_service() -> TemporalDeviationService:
     response_model=TemporalMetricRegistryResponse,
 )
 def api_temporal_metrics(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_configured_admin_token(
-        admin_token,
-        capability="temporal signal access",
-    )
+    operator_read_held(request)
     return temporal_registry_public()
 
 
@@ -1763,12 +1805,10 @@ def api_temporal_signals(
     end: datetime = Query(...),
     granularity: str = Query(default="daily", min_length=1, max_length=16),
     asset_id: str | None = Query(default=None, min_length=1, max_length=160),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(
-        admin_token,
-        capability="temporal signal access",
-    )
+    operator_read_held(request)
     try:
         return _temporal_service().series(
             metric_key=metric_key,
@@ -1799,12 +1839,10 @@ def api_temporal_expectation(
     target_start: datetime = Query(...),
     granularity: str = Query(default="daily", min_length=1, max_length=16),
     asset_id: str | None = Query(default=None, min_length=1, max_length=160),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(
-        admin_token,
-        capability="temporal expectation access",
-    )
+    operator_read_held(request)
     try:
         return _temporal_expectation_service().expectation(
             metric_key=metric_key,
@@ -1834,12 +1872,10 @@ def api_temporal_deviation_assessment(
     target_start: datetime = Query(...),
     granularity: str = Query(default="daily", min_length=1, max_length=16),
     asset_id: str | None = Query(default=None, min_length=1, max_length=160),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(
-        admin_token,
-        capability="temporal deviation assessment access",
-    )
+    operator_read_held(request)
     try:
         return _temporal_deviation_service().assessment(
             metric_key=metric_key,
@@ -1871,43 +1907,45 @@ def api_components(
     active: bool | None = Query(default=True),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    supported_types = {
-        "application",
-        "operating-system-package",
-        "library",
-        "runtime",
-        "driver",
-        "firmware",
-        "operating-system",
-        "security-tool",
-        "unknown",
-    }
-    if component_type and component_type not in supported_types:
-        raise HTTPException(status_code=400, detail="unsupported component type")
-    if ecosystem and ecosystem not in SUPPORTED_ECOSYSTEMS:
-        raise HTTPException(status_code=400, detail="unsupported component ecosystem")
-    if freshness and freshness not in {"fresh", "aging", "stale", "unknown"}:
-        raise HTTPException(status_code=400, detail="unsupported component freshness")
-    try:
-        return _component_store().list_components(
-            site_id=site_id,
-            asset_id=asset_id,
-            component_type=component_type,
-            ecosystem=ecosystem,
-            vendor=vendor,
-            package=normalized_token(package) if package else None,
-            freshness=freshness,
-            active=active,
-            limit=limit,
-            offset=offset,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load component inventory") from exc
+    with operator_read_sites(request, "inventory.read") as site_ids:
+        supported_types = {
+            "application",
+            "operating-system-package",
+            "library",
+            "runtime",
+            "driver",
+            "firmware",
+            "operating-system",
+            "security-tool",
+            "unknown",
+        }
+        if component_type and component_type not in supported_types:
+            raise HTTPException(status_code=400, detail="unsupported component type")
+        if ecosystem and ecosystem not in SUPPORTED_ECOSYSTEMS:
+            raise HTTPException(status_code=400, detail="unsupported component ecosystem")
+        if freshness and freshness not in {"fresh", "aging", "stale", "unknown"}:
+            raise HTTPException(status_code=400, detail="unsupported component freshness")
+        try:
+            return _component_store().list_components(
+                site_id=site_id,
+                asset_id=asset_id,
+                component_type=component_type,
+                ecosystem=ecosystem,
+                vendor=vendor,
+                package=normalized_token(package) if package else None,
+                freshness=freshness,
+                active=active,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load component inventory") from exc
 
 
 @app.get(
@@ -1920,7 +1958,8 @@ def api_asset_components(
     active: bool | None = Query(default=True),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
     return api_components(
         site_id=site_id,
@@ -1933,7 +1972,7 @@ def api_asset_components(
         active=active,
         limit=limit,
         offset=offset,
-        admin_token=admin_token,
+        request=request,
     )
 
 
@@ -1952,47 +1991,49 @@ def api_vulnerabilities(
     freshness: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    statuses = {
-        "affected",
-        "not-affected",
-        "fixed",
-        "version-unknown",
-        "identity-uncertain",
-        "unsupported-comparison",
-        "insufficient-evidence",
-        "advisory-withdrawn",
-    }
-    if match_status and match_status not in statuses:
-        raise HTTPException(status_code=400, detail="unsupported vulnerability match status")
-    if severity and severity not in {"critical", "high", "medium", "low", "informational"}:
-        raise HTTPException(status_code=400, detail="unsupported vulnerability severity")
-    if ecosystem and ecosystem not in SUPPORTED_ECOSYSTEMS:
-        raise HTTPException(status_code=400, detail="unsupported component ecosystem")
-    if freshness and freshness not in {"fresh", "aging", "stale", "unknown"}:
-        raise HTTPException(status_code=400, detail="unsupported component freshness")
-    try:
-        return _vulnerability_store().list_matches(
-            site_id=site_id,
-            asset_id=asset_id,
-            severity=severity,
-            match_status=match_status,
-            known_exploited=known_exploited,
-            fixed_available=fixed_version_available,
-            freshness=freshness,
-            component_type=component_type,
-            ecosystem=ecosystem,
-            vendor=vendor,
-            package=normalized_token(package) if package else None,
-            limit=limit,
-            offset=offset,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load vulnerability intelligence") from exc
+    with operator_read_sites(request, "findings.read") as site_ids:
+        statuses = {
+            "affected",
+            "not-affected",
+            "fixed",
+            "version-unknown",
+            "identity-uncertain",
+            "unsupported-comparison",
+            "insufficient-evidence",
+            "advisory-withdrawn",
+        }
+        if match_status and match_status not in statuses:
+            raise HTTPException(status_code=400, detail="unsupported vulnerability match status")
+        if severity and severity not in {"critical", "high", "medium", "low", "informational"}:
+            raise HTTPException(status_code=400, detail="unsupported vulnerability severity")
+        if ecosystem and ecosystem not in SUPPORTED_ECOSYSTEMS:
+            raise HTTPException(status_code=400, detail="unsupported component ecosystem")
+        if freshness and freshness not in {"fresh", "aging", "stale", "unknown"}:
+            raise HTTPException(status_code=400, detail="unsupported component freshness")
+        try:
+            return _vulnerability_store().list_matches(
+                site_id=site_id,
+                asset_id=asset_id,
+                severity=severity,
+                match_status=match_status,
+                known_exploited=known_exploited,
+                fixed_available=fixed_version_available,
+                freshness=freshness,
+                component_type=component_type,
+                ecosystem=ecosystem,
+                vendor=vendor,
+                package=normalized_token(package) if package else None,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load vulnerability intelligence") from exc
 
 
 @app.get(
@@ -2004,7 +2045,8 @@ def api_asset_vulnerabilities(
     site_id: str = Query(..., min_length=1, max_length=128),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
     return api_vulnerabilities(
         site_id=site_id,
@@ -2020,7 +2062,7 @@ def api_asset_vulnerabilities(
         freshness=None,
         limit=limit,
         offset=offset,
-        admin_token=admin_token,
+        request=request,
     )
 
 
@@ -2032,17 +2074,19 @@ def api_advisory_vulnerabilities(
     advisory_id: str = ApiPath(..., pattern=r"^adv_[0-9a-f]{32}$"),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    try:
-        return _vulnerability_store().list_matches(
-            advisory_id=advisory_id,
-            limit=limit,
-            offset=offset,
-        )
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load advisory matches") from exc
+    with operator_read_sites(request, "findings.read") as site_ids:
+        try:
+            return _vulnerability_store().list_matches(
+                advisory_id=advisory_id,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+            )
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load advisory matches") from exc
 
 
 @app.get(
@@ -2050,9 +2094,9 @@ def api_advisory_vulnerabilities(
     response_model=CatalogStatusResponse,
 )
 def api_vulnerability_catalog_status(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     try:
         return _advisory_store().catalog_status()
     except SQLAlchemyError as exc:
@@ -2061,9 +2105,9 @@ def api_vulnerability_catalog_status(
 
 @app.get("/api/v1/kev/status")
 def api_kev_status(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="KEV intelligence")
+    operator_read_held(request)
     try:
         return _kev_store().status()
     except SQLAlchemyError as exc:
@@ -2083,9 +2127,10 @@ def api_kev_records(
     priority: str | None = Query(default=None, max_length=40),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=100_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="KEV intelligence")
+    operator_read_held(request)
     try:
         return _kev_store().list_records(
             cve_id=cve,
@@ -2109,9 +2154,10 @@ def api_kev_records(
 @app.get("/api/v1/kev/summary")
 def api_kev_summary(
     site_id: str | None = Query(default=None, min_length=1, max_length=128),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="KEV intelligence")
+    operator_read_held(request)
     try:
         return _kev_store().summary(site_id=site_id)
     except SQLAlchemyError as exc:
@@ -2123,9 +2169,10 @@ def api_asset_kev_records(
     asset_id: str = ApiPath(..., min_length=1, max_length=160),
     site_id: str = Query(..., min_length=1, max_length=128),
     limit: int = Query(default=100, ge=1, le=200),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="KEV intelligence")
+    operator_read_held(request)
     try:
         return _kev_store().asset_records(asset_id=asset_id, site_id=site_id, limit=limit)
     except SQLAlchemyError as exc:
@@ -2135,9 +2182,10 @@ def api_asset_kev_records(
 @app.get("/api/v1/kev/{cve_id}")
 def api_kev_record(
     cve_id: str = ApiPath(..., min_length=13, max_length=28),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="KEV intelligence")
+    operator_read_held(request)
     try:
         item = _kev_store().get_record(cve_id)
     except ValueError as exc:
@@ -2288,9 +2336,9 @@ def _rollback_advisory_background(
 
 @app.get("/api/v1/admin/advisory-feeds")
 def admin_advisory_feeds(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="advisory feed administration")
+    operator_read_held(request)
     try:
         return {"items": _advisory_sync_service().list_sources()}
     except (RegistryError, AdvisorySyncStoreError) as exc:
@@ -2302,9 +2350,10 @@ def admin_advisory_feeds(
 @app.get("/api/v1/admin/advisory-feeds/{source_id}")
 def admin_advisory_feed_status(
     source_id: str = ApiPath(..., pattern=r"^[a-z0-9][a-z0-9._-]{2,63}$"),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="advisory feed administration")
+    operator_read_held(request)
     try:
         return _advisory_sync_service().source_status(source_id)
     except (RegistryError, AdvisorySyncStoreError) as exc:
@@ -2338,9 +2387,10 @@ def admin_advisory_feed_runs(
     state: str | None = Query(default=None, min_length=3, max_length=40),
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="advisory feed administration")
+    operator_read_held(request)
     try:
         return _advisory_sync_store().list_runs(
             source_id=source_id,
@@ -2357,9 +2407,10 @@ def admin_advisory_feed_runs(
 @app.get("/api/v1/admin/advisory-feed-runs/{run_id}")
 def admin_advisory_feed_run(
     run_id: str = ApiPath(..., pattern=r"^afrun_[0-9a-f]{32}$"),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="advisory feed administration")
+    operator_read_held(request)
     try:
         return _advisory_sync_store().get_run(run_id)
     except AdvisorySyncStoreError as exc:
@@ -2371,9 +2422,10 @@ def admin_advisory_feed_run(
 @app.get("/api/v1/admin/advisory-feed-runs/{run_id}/preview")
 def admin_advisory_feed_preview(
     run_id: str = ApiPath(..., pattern=r"^afrun_[0-9a-f]{32}$"),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="advisory feed administration")
+    operator_read_held(request)
     try:
         run = _advisory_sync_store().get_run(run_id, include_preview=True)
         if run.get("preview") is None:
@@ -2475,9 +2527,10 @@ def admin_retry_advisory_reevaluation(
 def admin_advisory_catalogs(
     source_id: str = Query(..., min_length=3, max_length=64),
     limit: int = Query(default=50, ge=1, le=100),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_configured_admin_token(admin_token, capability="advisory feed administration")
+    operator_read_held(request)
     try:
         _advisory_sync_service().registry.source(source_id, require_enabled=False)
         return {"items": _advisory_sync_store().list_catalogs(source_id=source_id, limit=limit)}
@@ -2499,9 +2552,10 @@ def api_classifications(
     conflict_state: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     supported_categories = {
         "workstation",
         "server",
@@ -2558,9 +2612,10 @@ def api_classifications(
 )
 def api_classification_summary(
     site_id: str | None = Query(default=None, min_length=1, max_length=128),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     try:
         return _classification_store().site_summary(site_id=site_id)
     except SQLAlchemyError as exc:
@@ -2572,9 +2627,9 @@ def api_classification_summary(
     response_model=VendorCatalogStatusResponse,
 )
 def api_vendor_catalog_status(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     return configured_catalog_status()
 
 
@@ -2585,9 +2640,10 @@ def api_vendor_catalog_status(
 def api_asset_classification(
     asset_id: str = ApiPath(..., min_length=1, max_length=160),
     site_id: str = Query(..., min_length=1, max_length=128),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     try:
         classification = _classification_store().get_classification(
             site_id=site_id,
@@ -2612,9 +2668,10 @@ def api_asset_classification_evidence(
     site_id: str = Query(..., min_length=1, max_length=128),
     limit: int = Query(default=100, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     try:
         return _classification_store().list_evidence(
             site_id=site_id,
@@ -2660,9 +2717,9 @@ def admin_evaluate_classifications(
 
 @app.get("/api/v1/findings/rules", response_model=RuleRegistryResponse)
 def api_finding_rules(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     return {
         "ruleset_version": RULESET_VERSION,
         "rules": rule_registry_public(),
@@ -2685,47 +2742,53 @@ def api_findings(
     updated_before: datetime | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    for value in (updated_after, updated_before):
-        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
-            raise HTTPException(status_code=400, detail="finding time filters must include a timezone")
-    if updated_after is not None and updated_before is not None and updated_after > updated_before:
-        raise HTTPException(status_code=400, detail="updated_after must not exceed updated_before")
-    try:
-        return _finding_store().list_findings(
-            site_id=site_id,
-            asset_id=asset_id,
-            sensor_id=sensor_id,
-            status=status,
-            severity=severity,
-            rule_id=rule_id,
-            category=category,
-            updated_after=updated_after,
-            updated_before=updated_before,
-            limit=limit,
-            offset=offset,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load deterministic findings") from exc
+    with operator_read_sites(request, "findings.read") as site_ids:
+        for value in (updated_after, updated_before):
+            if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+                raise HTTPException(status_code=400, detail="finding time filters must include a timezone")
+        if updated_after is not None and updated_before is not None and updated_after > updated_before:
+            raise HTTPException(status_code=400, detail="updated_after must not exceed updated_before")
+        try:
+            return _finding_store().list_findings(
+                site_id=site_id,
+                asset_id=asset_id,
+                sensor_id=sensor_id,
+                status=status,
+                severity=severity,
+                rule_id=rule_id,
+                category=category,
+                updated_after=updated_after,
+                updated_before=updated_before,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load deterministic findings") from exc
 
 
 @app.get("/api/v1/findings/{finding_id}", response_model=FindingResponse)
 def api_finding(
     finding_id: str = ApiPath(..., pattern=r"^fnd_[0-9a-f]{32}$"),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    try:
-        finding = _finding_store().get_finding(finding_id)
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load deterministic finding") from exc
-    if finding is None:
-        raise HTTPException(status_code=404, detail="finding not found")
-    return finding
+    with operator_read_sites(request, "findings.read") as site_ids:
+        _require_visible_finding(
+            site_ids, finding_id, not_found="finding not found", failure="failed to load deterministic finding"
+        )
+        try:
+            finding = _finding_store().get_finding(finding_id)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load deterministic finding") from exc
+        if finding is None:
+            raise HTTPException(status_code=404, detail="finding not found")
+        return finding
 
 
 @app.post("/api/v1/admin/findings/evaluate", response_model=FindingEvaluationResponse)
@@ -2855,33 +2918,39 @@ def api_finding_work_items(
     work_status: str | None = Query(default=None, min_length=1, max_length=16),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    _require_finding_work_token(admin_token)
-    return _finding_work_call(
-        lambda: _finding_work_store().list_work_items(
-            site_id=site_id,
-            work_status=work_status,
-            limit=limit,
-            offset=offset,
-        ),
-        "failed to load finding work items",
-    )
+    with operator_read_sites(request, "work.read") as site_ids:
+        return _finding_work_call(
+            lambda: _finding_work_store().list_work_items(
+                site_id=site_id,
+                work_status=work_status,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+            ),
+            "failed to load finding work items",
+        )
 
 
 @app.get("/api/v1/findings/{finding_id}/work-item", response_model=FindingWorkItemResponse)
 def api_finding_work_item(
     finding_id: str = ApiPath(..., pattern=FINDING_ID_PATH_PATTERN),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    _require_finding_work_token(admin_token)
-    item = _finding_work_call(
-        lambda: _finding_work_store().get_work_item(finding_id),
-        "failed to load finding work item",
-    )
-    if item is None:
-        raise HTTPException(status_code=404, detail="work item not found")
-    return item
+    with operator_read_sites(request, "work.read") as site_ids:
+        _require_visible_finding(
+            site_ids, finding_id, not_found="work item not found", failure="failed to load finding work item"
+        )
+        item = _finding_work_call(
+            lambda: _finding_work_store().get_work_item(finding_id),
+            "failed to load finding work item",
+        )
+        if item is None:
+            raise HTTPException(status_code=404, detail="work item not found")
+        return item
 
 
 @app.get(
@@ -2892,16 +2961,20 @@ def api_finding_work_events(
     finding_id: str = ApiPath(..., pattern=FINDING_ID_PATH_PATTERN),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    _require_finding_work_token(admin_token)
-    events = _finding_work_call(
-        lambda: _finding_work_store().list_events(finding_id, limit=limit, offset=offset),
-        "failed to load finding work events",
-    )
-    if events is None:
-        raise HTTPException(status_code=404, detail="work item not found")
-    return events
+    with operator_read_sites(request, "work.read") as site_ids:
+        _require_visible_finding(
+            site_ids, finding_id, not_found="work item not found", failure="failed to load finding work events"
+        )
+        events = _finding_work_call(
+            lambda: _finding_work_store().list_events(finding_id, limit=limit, offset=offset),
+            "failed to load finding work events",
+        )
+        if events is None:
+            raise HTTPException(status_code=404, detail="work item not found")
+        return events
 
 
 @app.post(
@@ -3045,9 +3118,9 @@ def admin_add_finding_work_note(
 
 @app.get("/api/v1/decisions/rules", response_model=DecisionRulesetResponse)
 def api_decision_rules(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     return decision_ruleset_public()
 
 
@@ -3058,40 +3131,46 @@ def api_finding_decisions(
     decision_state: str | None = Query(default="current", min_length=1, max_length=16),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
     """Read-only. Decisions change only through deterministic finding evaluation."""
 
-    require_admin_token(admin_token)
-    try:
-        return _decision_store().list_decisions(
-            site_id=site_id,
-            action_band=action_band,
-            decision_state=decision_state,
-            limit=limit,
-            offset=offset,
-        )
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load finding decisions") from exc
+    with operator_read_sites(request, "decisions.read") as site_ids:
+        try:
+            return _decision_store().list_decisions(
+                site_id=site_id,
+                action_band=action_band,
+                decision_state=decision_state,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load finding decisions") from exc
 
 
 @app.get("/api/v1/decisions/findings/{finding_id}", response_model=FindingDecisionResponse)
 def api_finding_decision(
     finding_id: str = ApiPath(..., pattern=r"^fnd_[0-9a-f]{32}$"),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    try:
-        decision = _decision_store().get_decision(finding_id)
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load finding decision") from exc
-    if decision is None:
-        raise HTTPException(status_code=404, detail="decision not found; run deterministic evaluation")
-    return decision
+    with operator_read_sites(request, "decisions.read") as site_ids:
+        _require_visible_finding(
+            site_ids, finding_id, not_found="decision not found; run deterministic evaluation", failure="failed to load finding decision"
+        )
+        try:
+            decision = _decision_store().get_decision(finding_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load finding decision") from exc
+        if decision is None:
+            raise HTTPException(status_code=404, detail="decision not found; run deterministic evaluation")
+        return decision
 
 
 @app.get(
@@ -3102,16 +3181,20 @@ def api_finding_decision_history(
     finding_id: str = ApiPath(..., pattern=r"^fnd_[0-9a-f]{32}$"),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    try:
-        history = _decision_store().list_history(finding_id, limit=limit, offset=offset)
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load finding decision history") from exc
-    if history is None:
-        raise HTTPException(status_code=404, detail="decision not found; run deterministic evaluation")
-    return history
+    with operator_read_sites(request, "decisions.read") as site_ids:
+        _require_visible_finding(
+            site_ids, finding_id, not_found="decision not found; run deterministic evaluation", failure="failed to load finding decision history"
+        )
+        try:
+            history = _decision_store().list_history(finding_id, limit=limit, offset=offset)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load finding decision history") from exc
+        if history is None:
+            raise HTTPException(status_code=404, detail="decision not found; run deterministic evaluation")
+        return history
 
 
 ASSET_IMPORTANCE_CAPABILITY = "asset importance"
@@ -3167,21 +3250,23 @@ def api_asset_importance_list(
     importance: str | None = Query(default=None, min_length=1, max_length=16),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
     """Assets with an importance record. Every other asset is `unknown`."""
 
-    _require_asset_importance_token(admin_token)
-    return _asset_importance_call(
-        lambda: _asset_importance_store().list_importance(
-            site_id=site_id,
-            importance=importance,
-            limit=limit,
-            offset=offset,
-            now=datetime.now(timezone.utc),
-        ),
-        "failed to load asset importance",
-    )
+    with operator_read_sites(request, "importance.read") as site_ids:
+        return _asset_importance_call(
+            lambda: _asset_importance_store().list_importance(
+                site_id=site_id,
+                importance=importance,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+                now=datetime.now(timezone.utc),
+            ),
+            "failed to load asset importance",
+        )
 
 
 @app.get(
@@ -3191,18 +3276,21 @@ def api_asset_importance_list(
 def api_asset_importance(
     site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
     asset_id: str = ApiPath(..., pattern=ASSET_ID_PATH_PATTERN),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    _require_asset_importance_token(admin_token)
-    item = _asset_importance_call(
-        lambda: _asset_importance_store().get_importance(
-            site_id, asset_id, now=datetime.now(timezone.utc)
-        ),
-        "failed to load asset importance",
-    )
-    if item is None:
-        raise HTTPException(status_code=404, detail="asset not found in this site")
-    return item
+    with operator_read_sites(request, "importance.read") as site_ids:
+        if not site_visible(site_ids, site_id):
+            raise HTTPException(status_code=404, detail="asset not found in this site")
+        item = _asset_importance_call(
+            lambda: _asset_importance_store().get_importance(
+                site_id, asset_id, now=datetime.now(timezone.utc)
+            ),
+            "failed to load asset importance",
+        )
+        if item is None:
+            raise HTTPException(status_code=404, detail="asset not found in this site")
+        return item
 
 
 @app.get(
@@ -3214,16 +3302,19 @@ def api_asset_importance_history(
     asset_id: str = ApiPath(..., pattern=ASSET_ID_PATH_PATTERN),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    _require_asset_importance_token(admin_token)
-    history = _asset_importance_call(
-        lambda: _asset_importance_store().list_history(site_id, asset_id, limit=limit, offset=offset),
-        "failed to load asset importance history",
-    )
-    if history is None:
-        raise HTTPException(status_code=404, detail="asset not found in this site")
-    return history
+    with operator_read_sites(request, "importance.read") as site_ids:
+        if not site_visible(site_ids, site_id):
+            raise HTTPException(status_code=404, detail="asset not found in this site")
+        history = _asset_importance_call(
+            lambda: _asset_importance_store().list_history(site_id, asset_id, limit=limit, offset=offset),
+            "failed to load asset importance history",
+        )
+        if history is None:
+            raise HTTPException(status_code=404, detail="asset not found in this site")
+        return history
 
 
 @app.post(
@@ -3319,17 +3410,19 @@ def admin_external_scope_list(
     status: str | None = Query(default=None, min_length=1, max_length=16),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
     """Registered external scope of one site. `status` filters by effective status, including `expired`."""
 
-    _require_external_scope_token(admin_token)
-    return _external_scope_call(
-        lambda: _external_scope_store().list_scopes(
-            site_id=site_id, status=status, limit=limit, offset=offset, now=datetime.now(timezone.utc)
-        ),
-        "failed to load external scope",
-    )
+    with operator_read_sites(request, "scope.read") as site_ids:
+        return _external_scope_call(
+            lambda: _external_scope_store().list_scopes(
+                site_id=site_id, status=status, limit=limit, offset=offset, now=datetime.now(timezone.utc),
+                authorized_sites=site_ids,
+            ),
+            "failed to load external scope",
+        )
 
 
 @app.get(
@@ -3341,16 +3434,19 @@ def admin_external_scope_history(
     scope_id: str = ApiPath(..., pattern=SCOPE_ID_PATTERN),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    _require_external_scope_token(admin_token)
-    history = _external_scope_call(
-        lambda: _external_scope_store().list_history(site_id, scope_id, limit=limit, offset=offset),
-        "failed to load external scope history",
-    )
-    if history is None:
-        raise HTTPException(status_code=404, detail="scope not found in this site")
-    return history
+    with operator_read_sites(request, "scope.read") as site_ids:
+        if not site_visible(site_ids, site_id):
+            raise HTTPException(status_code=404, detail="scope not found in this site")
+        history = _external_scope_call(
+            lambda: _external_scope_store().list_history(site_id, scope_id, limit=limit, offset=offset),
+            "failed to load external scope history",
+        )
+        if history is None:
+            raise HTTPException(status_code=404, detail="scope not found in this site")
+        return history
 
 
 @app.post("/api/v1/admin/sites/{site_id}/external-scopes", response_model=ExternalScopeMutationResponse)
@@ -3483,7 +3579,6 @@ def admin_service_exposure(
     as_of: datetime | None = Query(default=None, description="Cutoff; evidence recorded at or after it is "
                                    "not known to the result. Defaults to the database clock; cannot be in "
                                    "the future."),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
 ):
     """Explainable exposure of one service on one asset, derived from reviewed evidence. Read-only.
 
@@ -3491,29 +3586,32 @@ def admin_service_exposure(
     or duplicated cutoff never silently selects another one.
     """
 
-    _require_exposure_evidence_token(admin_token)
-    unknown = sorted(set(request.query_params) - _SERVICE_EXPOSURE_QUERY_PARAMETERS)
-    if unknown:
-        raise HTTPException(status_code=400, detail=f"unsupported query parameter: {unknown[0][:40]}")
-    names = [name for name, _ in request.query_params.multi_items()]
-    repeated = sorted({name for name in names if names.count(name) > 1})
-    if repeated:
-        raise HTTPException(status_code=400, detail=f"repeated query parameter: {repeated[0]}")
-    # PostgreSQL alone decides whether a cutoff is in the future: the store
-    # reads its clock under the service's lock, uses it when no cutoff is
-    # given, and refuses a later one. The application clock is not consulted,
-    # so a default cutoff can always be replayed exactly.
-    if as_of is not None and (as_of.tzinfo is None or as_of.utcoffset() is None):
-        raise HTTPException(status_code=400, detail="as_of must include a timezone")
-    result = _exposure_evidence_call(
-        lambda: _exposure_evidence_store().service_exposure(
-            site_id, asset_id=asset_id, protocol=protocol, port=port, as_of=as_of
-        ),
-        "failed to derive service exposure",
-    )
-    if result is None:
-        raise HTTPException(status_code=404, detail="asset not found in this site")
-    return result
+    with operator_read_sites(request, "exposure.read") as site_ids:
+        unknown = sorted(set(request.query_params) - _SERVICE_EXPOSURE_QUERY_PARAMETERS)
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"unsupported query parameter: {unknown[0][:40]}")
+        names = [name for name, _ in request.query_params.multi_items()]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:
+            raise HTTPException(status_code=400, detail=f"repeated query parameter: {repeated[0]}")
+        # PostgreSQL alone decides whether a cutoff is in the future: the store
+        # reads its clock under the service's lock, uses it when no cutoff is
+        # given, and refuses a later one. The application clock is not consulted,
+        # so a default cutoff can always be replayed exactly.
+        if as_of is not None and (as_of.tzinfo is None or as_of.utcoffset() is None):
+            raise HTTPException(status_code=400, detail="as_of must include a timezone")
+        if not site_visible(site_ids, site_id):
+            # The same refusal as an asset that is not in the site.
+            raise HTTPException(status_code=404, detail="asset not found in this site")
+        result = _exposure_evidence_call(
+            lambda: _exposure_evidence_store().service_exposure(
+                site_id, asset_id=asset_id, protocol=protocol, port=port, as_of=as_of
+            ),
+            "failed to derive service exposure",
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="asset not found in this site")
+        return result
 
 
 @app.post("/api/v1/admin/sites/{site_id}/exposure-evidence", response_model=ExposureEvidenceMutationResponse)
@@ -3593,9 +3691,9 @@ def _verification_call(operation, failure_detail: str):
 
 @app.get("/api/v1/verification/rules", response_model=VerificationRulesetResponse)
 def api_verification_rules(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    _require_verification_token(admin_token)
+    operator_read_held(request)
     return verification_ruleset_public()
 
 
@@ -3605,37 +3703,43 @@ def api_unverified_work(
     verification_state: str | None = Query(default=None, min_length=1, max_length=32),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
     """Work marked done whose finding is not verified. Read-only."""
 
-    _require_verification_token(admin_token)
-    return _verification_call(
-        lambda: _verification_store().list_unverified(
-            site_id=site_id,
-            verification_state=verification_state,
-            limit=limit,
-            offset=offset,
-        ),
-        "failed to load unverified work",
-    )
+    with operator_read_sites(request, "verification.read") as site_ids:
+        return _verification_call(
+            lambda: _verification_store().list_unverified(
+                site_id=site_id,
+                verification_state=verification_state,
+                limit=limit,
+                offset=offset,
+                authorized_sites=site_ids,
+            ),
+            "failed to load unverified work",
+        )
 
 
 @app.get("/api/v1/findings/{finding_id}/verification", response_model=FindingVerificationResponse)
 def api_finding_verification(
     finding_id: str = ApiPath(..., pattern=FINDING_ID_PATH_PATTERN),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
     """Guidance, before-and-after evidence, and the deterministic outcome. Read-only."""
 
-    _require_verification_token(admin_token)
-    result = _verification_call(
-        lambda: _verification_store().get_verification(finding_id),
-        "failed to load finding verification",
-    )
-    if result is None:
-        raise HTTPException(status_code=404, detail="finding not found")
-    return result
+    with operator_read_sites(request, "verification.read") as site_ids:
+        _require_visible_finding(
+            site_ids, finding_id, not_found="finding not found", failure="failed to load finding verification"
+        )
+        result = _verification_call(
+            lambda: _verification_store().get_verification(finding_id),
+            "failed to load finding verification",
+        )
+        if result is None:
+            raise HTTPException(status_code=404, detail="finding not found")
+        return result
 
 
 @app.get(
@@ -3646,21 +3750,40 @@ def api_finding_verification_history(
     finding_id: str = ApiPath(..., pattern=FINDING_ID_PATH_PATTERN),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0, le=10_000),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    _require_verification_token(admin_token)
-    history = _verification_call(
-        lambda: _verification_store().list_history(finding_id, limit=limit, offset=offset),
-        "failed to load finding verification history",
-    )
-    if history is None:
-        raise HTTPException(status_code=404, detail="finding not found")
-    return history
+    with operator_read_sites(request, "verification.read") as site_ids:
+        _require_visible_finding(
+            site_ids, finding_id, not_found="finding not found", failure="failed to load finding verification history"
+        )
+        history = _verification_call(
+            lambda: _verification_store().list_history(finding_id, limit=limit, offset=offset),
+            "failed to load finding verification history",
+        )
+        if history is None:
+            raise HTTPException(status_code=404, detail="finding not found")
+        return history
 
 
 OUTCOME_METRICS_CAPABILITY = "outcome metrics"
 _ACTION_BAND_PATTERN = "^(" + "|".join(ACTION_BANDS) + ")$"
 _METRIC_QUERY_PARAMETERS = frozenset({"site_id", "start", "end", "action_band", "verification_state"})
+
+
+def _require_metric_site(site_ids: tuple[str, ...] | None, site_id: str | None) -> None:
+    """Outcome metrics need an explicit granted site unless the operator has global access.
+
+    A site outside the grants is refused like one that does not exist, so the
+    refusal discloses nothing about other sites.
+    """
+
+    if site_ids is None:
+        return
+    if site_id is None:
+        raise HTTPException(status_code=400, detail="site_id is required")
+    if not site_visible(site_ids, site_id):
+        raise HTTPException(status_code=404, detail="site not found")
 
 
 def _require_outcome_metrics_token(admin_token: str | None) -> None:
@@ -3671,12 +3794,19 @@ def _require_outcome_metrics_token(admin_token: str | None) -> None:
 
 @app.get("/api/v1/metrics/catalog", response_model=MetricCatalogResponse)
 def api_metric_catalog(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    site_id: str | None = Query(default=None, min_length=1, max_length=128),
+    *,
+    request: Request,
 ):
-    """Versioned outcome metric definitions. Read-only."""
+    """Versioned outcome metric definitions. Read-only.
 
-    _require_outcome_metrics_token(admin_token)
-    return outcome_metrics_catalog_public()
+    An operator without global access names one of their sites, as for a
+    metric result; the definitions themselves do not vary by site.
+    """
+
+    with operator_read_sites(request, "metrics.read") as site_ids:
+        _require_metric_site(site_ids, site_id)
+        return outcome_metrics_catalog_public()
 
 
 @app.get("/api/v1/metrics/{metric_id}", response_model=MetricResultResponse)
@@ -3688,7 +3818,6 @@ def api_metric(
     end: datetime | None = Query(default=None),
     action_band: str | None = Query(default=None, pattern=_ACTION_BAND_PATTERN),
     verification_state: str | None = Query(default=None, min_length=1, max_length=32),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
 ):
     """One outcome metric with its measurement state and coverage. Read-only.
 
@@ -3696,69 +3825,77 @@ def api_metric(
     rejected so that no filter is silently ignored.
     """
 
-    _require_outcome_metrics_token(admin_token)
-    unknown = sorted(set(request.query_params) - _METRIC_QUERY_PARAMETERS)
-    if unknown:
-        raise HTTPException(status_code=400, detail=f"unsupported query parameter: {unknown[0][:40]}")
-    try:
-        return _outcome_metrics_store().compute(
-            metric_id,
-            site_id=site_id,
-            start=start,
-            end=end,
-            action_band=action_band,
-            verification_state=verification_state,
-        )
-    except MetricNotFound as exc:
-        raise HTTPException(status_code=404, detail="metric not found") from exc
-    except ValueError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to compute metric") from exc
+    with operator_read_sites(request, "metrics.read") as site_ids:
+        unknown = sorted(set(request.query_params) - _METRIC_QUERY_PARAMETERS)
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"unsupported query parameter: {unknown[0][:40]}")
+        _require_metric_site(site_ids, site_id)
+        try:
+            return _outcome_metrics_store().compute(
+                metric_id,
+                site_id=site_id,
+                start=start,
+                end=end,
+                action_band=action_band,
+                verification_state=verification_state,
+            )
+        except MetricNotFound as exc:
+            raise HTTPException(status_code=404, detail="metric not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to compute metric") from exc
 
 
 @app.get("/api/v1/risk/summary", response_model=RiskSummaryResponse)
 def api_risk_summary(
     site_id: str | None = Query(default=None, min_length=1, max_length=128),
     limit: int = Query(default=100, ge=1, le=200),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    try:
-        return _finding_store().risk_summary(site_id=site_id, limit=limit)
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load deterministic risk summary") from exc
+    with operator_read_sites(request, "findings.read") as site_ids:
+        try:
+            return _finding_store().risk_summary(site_id=site_id, limit=limit, authorized_sites=site_ids)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load deterministic risk summary") from exc
 
 
 @app.get("/api/v1/risk/assets/{asset_id}", response_model=AssetRiskResponse)
 def api_asset_risk(
     asset_id: str = ApiPath(..., min_length=1, max_length=160),
     site_id: str = Query(..., min_length=1, max_length=128),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    try:
-        risk = _finding_store().get_asset_risk(site_id=site_id, asset_id=asset_id)
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load deterministic asset risk") from exc
-    if risk is None:
-        raise HTTPException(status_code=404, detail="asset risk not found; run deterministic evaluation")
-    return risk
+    with operator_read_sites(request, "findings.read") as site_ids:
+        if not site_visible(site_ids, site_id):
+            raise HTTPException(status_code=404, detail="asset risk not found; run deterministic evaluation")
+        try:
+            risk = _finding_store().get_asset_risk(site_id=site_id, asset_id=asset_id)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load deterministic asset risk") from exc
+        if risk is None:
+            raise HTTPException(status_code=404, detail="asset risk not found; run deterministic evaluation")
+        return risk
 
 
 @app.get("/api/v1/risk/sites/{site_id}", response_model=SiteRiskResponse)
 def api_site_risk(
     site_id: str = ApiPath(..., min_length=1, max_length=128),
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    *,
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    try:
-        risk = _finding_store().get_site_risk(site_id=site_id)
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load deterministic site risk") from exc
-    if risk is None:
-        raise HTTPException(status_code=404, detail="site risk not found; run deterministic evaluation")
-    return risk
+    with operator_read_sites(request, "findings.read") as site_ids:
+        if not site_visible(site_ids, site_id):
+            raise HTTPException(status_code=404, detail="site risk not found; run deterministic evaluation")
+        try:
+            risk = _finding_store().get_site_risk(site_id=site_id)
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load deterministic site risk") from exc
+        if risk is None:
+            raise HTTPException(status_code=404, detail="site risk not found; run deterministic evaluation")
+        return risk
 
 
 def build_read_only_hub_tools(*, include_advisory_feed_evidence: bool = False) -> ReadOnlyHubTools:
@@ -3792,9 +3929,9 @@ def build_read_only_hub_tools(*, include_advisory_feed_evidence: bool = False) -
 
 @app.get("/api/v1/hub/sites/summary", response_model=SiteIntelligenceSummaryResponse)
 def api_hub_site_summaries(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     try:
         tools = build_read_only_hub_tools()
         return {
@@ -3807,9 +3944,9 @@ def api_hub_site_summaries(
 
 @app.get("/api/v1/hub/sensors", response_model=SensorSummaryResponse)
 def api_hub_sensors(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     try:
         tools = build_read_only_hub_tools()
         return {"sensors": tools.run("sensor_health")["items"], "data_as_of": tools.data_as_of()}
@@ -3819,9 +3956,9 @@ def api_hub_sensors(
 
 @app.get("/api/v1/ai/status", response_model=ProviderStatusResponse)
 def api_ai_provider_status(
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
+    operator_read_held(request)
     return provider_status()
 
 
@@ -4170,12 +4307,13 @@ def collector_policy(
 
 
 @app.get("/api/v1/admin/policies")
-def admin_policies():
+def admin_policies(request: Request):
     # MVP/dev-only endpoint. Add authentication/authorization before production use.
-    try:
-        return {"policies": list_collector_policies()}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load policies") from exc
+    with operator_admin_read(request, "policies.manage"):
+        try:
+            return {"policies": list_collector_policies()}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load policies") from exc
 
 
 @app.post("/api/v1/admin/policies")
@@ -4197,12 +4335,13 @@ def admin_create_policy(payload: AdminPolicyRequest):
 
 
 @app.get("/api/v1/admin/policy-assignments")
-def admin_policy_assignments():
+def admin_policy_assignments(request: Request):
     # MVP/dev-only endpoint. Add authentication/authorization before production use.
-    try:
-        return {"policy_assignments": list_policy_assignments()}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load policy assignments") from exc
+    with operator_admin_read(request, "policies.manage"):
+        try:
+            return {"policy_assignments": list_policy_assignments()}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load policy assignments") from exc
 
 
 @app.post("/api/v1/admin/policy-assignments")
@@ -4787,28 +4926,36 @@ def collector_inventory(
     "/api/v1/collectors/inventory/latest",
     response_model=CollectorInventoryLatestResponse,
 )
-def latest_collector_inventory():
+def latest_collector_inventory(request: Request):
     try:
-        submission = latest_inventory_submission()
+        with operator_read_sites(request, "inventory.read") as site_ids:
+            submission = latest_inventory_submission(authorized_sites=site_ids)
+            if submission is None:
+                raise HTTPException(status_code=404, detail="no inventory submissions found")
+            return submission
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load latest inventory submission") from exc
 
-    if submission is None:
-        raise HTTPException(status_code=404, detail="no inventory submissions found")
-    return submission
 
 
 @app.get("/api/v1/assets")
-def assets():
-    try:
-        return {"assets": list_assets()}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load assets") from exc
+def assets(request: Request):
+    with operator_read_sites(request, "inventory.read") as site_ids:
+        if site_ids is not None:
+            # Legacy asset rows are keyed globally and merge every submission
+            # that named the same asset, so no row is demonstrably owned by one
+            # site. Site readers use the site-scoped Control Tower inventory.
+            return {"assets": []}
+        try:
+            return {"assets": list_assets()}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load assets") from exc
 
 
 @app.get("/api/v1/collectors")
-def collectors():
-    try:
-        return {"collectors": list_collectors()}
-    except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load collectors") from exc
+def collectors(request: Request):
+    with operator_read_sites(request, "inventory.read") as site_ids:
+        try:
+            return {"collectors": list_collectors(authorized_sites=site_ids)}
+        except SQLAlchemyError as exc:
+            raise HTTPException(status_code=500, detail="failed to load collectors") from exc

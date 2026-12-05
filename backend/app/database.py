@@ -481,7 +481,7 @@ def save_inventory_submission(
     return int(submission_id)
 
 
-def latest_inventory_submission() -> dict[str, Any] | None:
+def latest_inventory_submission(*, authorized_sites: tuple[str, ...] | None = None) -> dict[str, Any] | None:
     ensure_database_schema()
     statement = text(
         """
@@ -511,12 +511,14 @@ def latest_inventory_submission() -> dict[str, Any] | None:
           ON c.canonical_collection_id = m.canonical_collection_id
         LEFT JOIN canonical_ingestion_sources src
           ON src.source_id = c.source_id
+        WHERE CAST(:sites AS text[]) IS NULL
+           OR (m.mapping_status = 'mapped-on-ingest' AND c.site_id = ANY(CAST(:sites AS text[])))
         ORDER BY s.received_at DESC, s.id DESC
         LIMIT 1
         """
     )
     with get_engine().begin() as connection:
-        row = connection.execute(statement).mappings().first()
+        row = connection.execute(statement, {"sites": list(authorized_sites) if authorized_sites is not None else None}).mappings().first()
 
     if row is None:
         return None
@@ -1137,8 +1139,32 @@ def upsert_collector_metadata(
         )
 
 
-def list_collectors() -> list[dict[str, Any]]:
+def list_collectors(*, authorized_sites: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """Legacy collector rows. With ``authorized_sites``, only demonstrably owned ones.
+
+    A collector row merges every submission it sent, so it is shown to a site
+    reader only when it sent at least one submission and each of them was
+    mapped on ingest to one of the reader's sites.
+    """
+
     ensure_database_schema()
+    grant_clause = (
+        ""
+        if authorized_sites is None
+        else """
+        WHERE EXISTS (
+            SELECT 1 FROM collector_inventory_submissions s WHERE s.collector_id = collectors.collector_id
+        )
+        AND NOT EXISTS (
+            SELECT 1
+            FROM collector_inventory_submissions s
+            LEFT JOIN legacy_submission_mappings m ON m.legacy_submission_id = s.id
+            LEFT JOIN canonical_inventory_collections c ON c.canonical_collection_id = m.canonical_collection_id
+            WHERE s.collector_id = collectors.collector_id
+              AND (m.mapping_status IS DISTINCT FROM 'mapped-on-ingest'
+                   OR NOT COALESCE(c.site_id = ANY(CAST(:sites AS text[])), FALSE))
+        )"""
+    )
     statement = text(
         """
         SELECT
@@ -1157,12 +1183,15 @@ def list_collectors() -> list[dict[str, Any]]:
             last_submission_id,
             created_at,
             updated_at
-        FROM collectors
+        FROM collectors"""
+        + grant_clause
+        + """
         ORDER BY last_seen_at DESC NULLS LAST, id DESC
         """
     )
+    params = {} if authorized_sites is None else {"sites": list(authorized_sites)}
     with get_engine().begin() as connection:
-        rows = connection.execute(statement).mappings().all()
+        rows = connection.execute(statement, params).mappings().all()
 
     collectors: list[dict[str, Any]] = []
     for row in rows:
@@ -1618,19 +1647,29 @@ def list_sites(
     limit: int | None = None,
     *,
     site_id: str | None = None,
+    authorized_sites: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
+    if authorized_sites == ():
+        return []
     ensure_database_schema()
+    grant_clause = "" if authorized_sites is None else " AND site_id IN :authorized_sites"
     limit_clause = "\n        LIMIT :limit" if limit is not None else ""
     statement = text(
         """
         SELECT site_id, name, description, created_at, updated_at
         FROM sites
-        WHERE (:site_id IS NULL OR site_id = :site_id)
+        WHERE (CAST(:site_id AS TEXT) IS NULL OR site_id = :site_id)
+        """
+        + grant_clause
+        + """
         ORDER BY updated_at DESC, site_id ASC
         """
         + limit_clause
     )
     params: dict[str, Any] = {"site_id": site_id}
+    if authorized_sites is not None:
+        statement = statement.bindparams(bindparam("authorized_sites", expanding=True))
+        params["authorized_sites"] = authorized_sites
     if limit is not None:
         params["limit"] = max(1, int(limit))
     with get_engine().begin() as connection:
@@ -1734,8 +1773,12 @@ def list_agent_enrollments(
     limit: int | None = None,
     *,
     site_id: str | None = None,
+    authorized_sites: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
+    if authorized_sites == ():
+        return []
     ensure_database_schema()
+    grant_clause = "" if authorized_sites is None else " AND a.site_id IN :authorized_sites"
     limit_clause = "\n        LIMIT :limit" if limit is not None else ""
     statement = text(
         """
@@ -1819,12 +1862,18 @@ def list_agent_enrollments(
                   LIMIT 32
               ) bounded
           ) ss ON TRUE
-          WHERE (:site_id IS NULL OR a.site_id = :site_id)
+          WHERE (CAST(:site_id AS TEXT) IS NULL OR a.site_id = :site_id)
+        """
+        + grant_clause
+        + """
           ORDER BY a.last_seen_at DESC NULLS LAST, a.updated_at DESC, a.agent_id ASC
         """
         + limit_clause
     )
     params: dict[str, Any] = {"site_id": site_id}
+    if authorized_sites is not None:
+        statement = statement.bindparams(bindparam("authorized_sites", expanding=True))
+        params["authorized_sites"] = authorized_sites
     if limit is not None:
         params["limit"] = max(1, int(limit))
     with get_engine().begin() as connection:
@@ -2843,7 +2892,7 @@ def _refresh_authenticated_observation_agent(
             )
 
 
-def list_agent_checkins(limit: int = 25) -> list[dict[str, Any]]:
+def list_agent_checkins(limit: int = 25, *, authorized_sites: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
     ensure_database_schema()
     statement = text(
         """
@@ -2860,12 +2909,13 @@ def list_agent_checkins(limit: int = 25) -> list[dict[str, Any]]:
             received_at,
             created_at
         FROM agent_checkins
+        WHERE CAST(:sites AS text[]) IS NULL OR site_id = ANY(CAST(:sites AS text[]))
         ORDER BY received_at DESC, id DESC
         LIMIT :limit
         """
     )
     with get_engine().begin() as connection:
-        rows = connection.execute(statement, {"limit": limit}).mappings().all()
+        rows = connection.execute(statement, {"limit": limit, "sites": list(authorized_sites) if authorized_sites is not None else None}).mappings().all()
     return _row_dicts(rows)
 
 
@@ -2873,6 +2923,7 @@ def list_control_tower_assets(
     limit: int | None = None,
     *,
     site_id: str | None = None,
+    authorized_sites: tuple[str, ...] | None = None,
     asset_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     ensure_database_schema()
@@ -2947,7 +2998,8 @@ def list_control_tower_assets(
             ON caa.asset_key = cta.asset_key
           LEFT JOIN asset_classifications ac
             ON ac.site_id = cta.site_id AND ac.asset_id = cta.asset_id
-          WHERE (:site_id IS NULL OR cta.site_id = :site_id)
+          WHERE (CAST(:site_id AS TEXT) IS NULL OR cta.site_id = :site_id)
+            AND (CAST(:sites AS text[]) IS NULL OR cta.site_id = ANY(CAST(:sites AS text[])))
         """
         + asset_filter
         + """
@@ -2955,7 +3007,10 @@ def list_control_tower_assets(
         """
         + limit_clause
     )
-    params: dict[str, Any] = {"site_id": site_id}
+    params: dict[str, Any] = {
+        "site_id": site_id,
+        "sites": list(authorized_sites) if authorized_sites is not None else None,
+    }
     if asset_ids is not None:
         statement = statement.bindparams(bindparam("asset_ids", expanding=True))
         params["asset_ids"] = bounded_asset_ids
@@ -3094,18 +3149,19 @@ def record_ai_advisor_run(
         )
 
 
-def control_tower_summary() -> dict[str, int]:
+def control_tower_summary(*, authorized_sites: tuple[str, ...] | None = None) -> dict[str, int]:
     ensure_database_schema()
+    scope = " WHERE site_id = ANY(CAST(:sites AS text[]))" if authorized_sites is not None else ""
     statement = text(
-        """
+        f"""
         SELECT
-            (SELECT COUNT(*) FROM sites) AS site_count,
-            (SELECT COUNT(*) FROM agent_enrollments) AS agent_count,
-            (SELECT COUNT(*) FROM agent_checkins) AS checkin_count,
-            (SELECT COUNT(*) FROM control_tower_assets) AS asset_count,
-            (SELECT COALESCE(SUM(evidence_count), 0) FROM control_tower_assets) AS evidence_count
+            (SELECT COUNT(*) FROM sites{scope}) AS site_count,
+            (SELECT COUNT(*) FROM agent_enrollments{scope}) AS agent_count,
+            (SELECT COUNT(*) FROM agent_checkins{scope}) AS checkin_count,
+            (SELECT COUNT(*) FROM control_tower_assets{scope}) AS asset_count,
+            (SELECT COALESCE(SUM(evidence_count), 0) FROM control_tower_assets{scope}) AS evidence_count
         """
     )
     with get_engine().begin() as connection:
-        row = connection.execute(statement).mappings().one()
+        row = connection.execute(statement, {"sites": list(authorized_sites or ())}).mappings().one()
     return {key: int(value or 0) for key, value in dict(row).items()}

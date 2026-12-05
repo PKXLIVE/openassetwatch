@@ -18,7 +18,7 @@ import time
 import unittest
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 from unittest.mock import patch
 from uuid import uuid4
@@ -825,6 +825,312 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(view["global_permissions"], [])
         self.assertEqual(view["sites"], [{"site_id": "site-b", "name": "Site B", "role": "responder",
                                           "permissions": oa.site_permissions("responder")}])
+
+    def test_inventory_sites_and_counts_use_the_same_grants(self) -> None:
+        admin = self.admin()
+        _, viewer = self.ready_operator(admin, "site-reader", site="site-b")
+        _, no_grants = self.ready_operator(admin, "no-grants")
+        for principal, expected in ((admin, {"site-a", "site-b"}), (viewer, {"site-b"}), (no_grants, set())):
+            with self.subTest(expected=expected):
+                sites = principal.call("GET", "/sites")
+                self.assertEqual(sites.status, 200, sites.body)
+                self.assertEqual({row["site_id"] for row in sites.body["sites"]}, expected)
+                summary = principal.call("GET", "/control-tower/summary")
+                self.assertEqual(summary.status, 200, summary.body)
+                self.assertEqual(summary.body["site_count"], len(expected))
+
+    def test_inventory_reads_require_one_operator_session(self) -> None:
+        browser = self.browser()
+        admin = self.admin()
+        for path in ("/sites", "/agents", "/control-tower/assets", "/control-tower/check-ins",
+                     "/control-tower/summary", "/collectors/inventory/latest"):
+            with self.subTest(path=path):
+                self.assertRefused(browser.call("GET", path), 401, "authentication_required")
+                self.assertRefused(admin.call("GET", path, headers={"X-OpenAssetWatch-Admin-Token": "fixture"}),
+                                   400, "ambiguous_principal")
+
+    # ----- protected reads (checkpoint 2) ----------------------------------------
+
+    def principals(self) -> dict[str, Browser]:
+        """An administrator, one viewer for each site, and an operator with no grants."""
+
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        _, bob = self.ready_operator(admin, "bob", site="site-b", role="responder")
+        _, carol = self.ready_operator(admin, "carol")
+        return {"admin": admin, "alice": alice, "bob": bob, "carol": carol}
+
+    VISIBLE = {"admin": {"site-a", "site-b"}, "alice": {"site-a"}, "bob": {"site-b"}, "carol": set()}
+
+    def seed_findings(self) -> dict[str, str]:
+        """One open finding in each site; returns the finding ID by site."""
+
+        from app.finding_service import evaluate_findings
+        from app.finding_store import SqlFindingStore
+
+        now = datetime.now(timezone.utc)
+        sites = [{"site_id": site, "name": site} for site in ("site-a", "site-b")]
+        evaluate_findings(
+            trigger_type="test", requested_by="unit-test", now=now, store=SqlFindingStore(), sites=sites,
+            sensors=[], rule_ids=["unknown-asset"],
+            assets=[{"asset_id": f"asset-{site[-1]}", "site_id": site, "source_agent_id": None, "mac": None,
+                     "observed_at": now, "last_seen_at": now, "first_seen_at": now - timedelta(hours=1),
+                     "confidence": 0.9, "metadata": {"category": "unknown"}} for site in ("site-a", "site-b")],
+        )
+        found = {row["site_id"]: row["finding_id"] for row in self.rows("SELECT site_id, finding_id FROM findings")}
+        self.assertEqual(set(found), {"site-a", "site-b"})
+        return found
+
+    def seed_legacy_collectors(self) -> None:
+        """Legacy submissions: one per site, one collector spanning a mapped and an unmapped submission."""
+
+        with self.database_engine.begin() as connection:
+            for site in ("site-a", "site-b"):
+                connection.execute(text(
+                    "INSERT INTO canonical_ingestion_sources (source_id, site_id, source_identity, source_type, "
+                    "adapter_type, authentication_class, source_authority, trust_rank, compatibility_status, "
+                    "first_seen_at, last_seen_at) VALUES (:source, :site, :site, 'legacy-collector', "
+                    "'python-collector', 'legacy-shared', 'legacy-collector', 10, 'compatibility', NOW(), NOW())"),
+                    {"source": "src_" + site[-1] * 32, "site": site})
+            submissions = (("collector-a", "site-a"), ("collector-b", "site-b"), ("collector-mixed", "site-a"),
+                           ("collector-mixed", None), ("collector-unmapped", None))
+            for index, (collector, site) in enumerate(submissions):
+                submission = connection.execute(text(
+                    "INSERT INTO collector_inventory_submissions (collector_id, received_at, payload_json) "
+                    "VALUES (:collector, NOW() - make_interval(mins => :age), CAST(:payload AS jsonb)) RETURNING id"),
+                    {"collector": collector, "age": 10 - index,
+                     "payload": json.dumps({"collector_id": collector})}).scalar_one()
+                if site is not None:
+                    collection = f"col_{index:032x}"
+                    connection.execute(text(
+                        "INSERT INTO canonical_inventory_collections (canonical_collection_id, site_id, source_id, "
+                        "adapter_type, route_name, idempotency_key, payload_sha256, schema_version, observed_at, "
+                        "ingested_at, inventory_mode, observed_asset_count, canonical_asset_count, evidence_count, "
+                        "component_count) VALUES (:collection, :site, :source, 'python-collector', 'legacy', :key, "
+                        ":digest, 'legacy', NOW(), NOW(), 'legacy', 0, 0, 0, 0)"),
+                        {"collection": collection, "site": site, "source": "src_" + site[-1] * 32,
+                         "key": collection, "digest": f"{index:064x}"})
+                    connection.execute(text(
+                        "INSERT INTO legacy_submission_mappings (legacy_submission_id, canonical_collection_id, "
+                        "mapping_status) VALUES (:submission, :collection, 'mapped-on-ingest')"),
+                        {"submission": submission, "collection": collection})
+            for collector in ("collector-a", "collector-b", "collector-mixed", "collector-unmapped"):
+                connection.execute(text("INSERT INTO collectors (collector_id, last_seen_at) VALUES (:c, NOW())"),
+                                   {"c": collector})
+
+    def same_refusal(self, principal: Browser, path: str, missing: str) -> None:
+        """A foreign object is refused exactly like a missing one."""
+
+        foreign, absent = principal.call("GET", path), principal.call("GET", missing)
+        self.assertEqual(foreign.status, 404, foreign.body)
+        self.assertEqual((foreign.status, foreign.body), (absent.status, absent.body))
+
+    def test_finding_lists_and_details_agree_with_the_grants(self) -> None:
+        findings = self.seed_findings()
+        missing = "fnd_" + "0" * 32
+        for name, principal in self.principals().items():
+            visible = self.VISIBLE[name]
+            for path in ("/findings", "/decisions/findings", "/finding-work-items", "/verification/unverified-work"):
+                with self.subTest(principal=name, path=path):
+                    reply = principal.call("GET", path)
+                    self.assertEqual(reply.status, 200, reply.body)
+                    self.assertLessEqual({item["site_id"] if "site_id" in item else item["finding"]["site_id"]
+                                          for item in reply.body["items"]}, visible)
+            listed = {item["site_id"] for item in principal.call("GET", "/findings").body["items"]}
+            self.assertEqual(listed, visible)
+            for site, finding in findings.items():
+                with self.subTest(principal=name, site=site):
+                    detail = principal.call("GET", f"/findings/{finding}")
+                    if site in visible:
+                        self.assertEqual((detail.status, detail.body["site_id"]), (200, site))
+                    for suffix in ("", "/work-item", "/work-item/events", "/verification", "/verification/history"):
+                        if site not in visible:
+                            self.same_refusal(principal, f"/findings/{finding}{suffix}", f"/findings/{missing}{suffix}")
+                    if site not in visible:
+                        for prefix in ("/decisions/findings/{}", "/decisions/findings/{}/history"):
+                            self.same_refusal(principal, prefix.format(finding), prefix.format(missing))
+
+    def test_site_paths_outside_the_grants_are_refused_like_unknown_sites(self) -> None:
+        self.seed_findings()
+        principals = self.principals()
+        alice = principals["alice"]
+        for foreign, unknown in (
+            ("/risk/sites/site-b", "/risk/sites/nowhere"),
+            ("/risk/assets/asset-b?site_id=site-b", "/risk/assets/asset-b?site_id=nowhere"),
+            ("/sites/site-b/assets/asset-b/importance", "/sites/nowhere/assets/asset-b/importance"),
+            ("/sites/site-b/assets/asset-b/importance/history", "/sites/nowhere/assets/asset-b/importance/history"),
+            ("/admin/sites/site-b/external-scopes/scp_" + "1" * 32 + "/history",
+             "/admin/sites/nowhere/external-scopes/scp_" + "1" * 32 + "/history"),
+            ("/admin/sites/site-b/service-exposure?asset_id=asset-b&protocol=tcp&port=443",
+             "/admin/sites/nowhere/service-exposure?asset_id=asset-b&protocol=tcp&port=443"),
+        ):
+            with self.subTest(path=foreign):
+                self.same_refusal(alice, foreign, unknown)
+        self.assertEqual(alice.call("GET", "/risk/sites/site-a").status, 200)
+        self.assertEqual(principals["admin"].call("GET", "/risk/sites/site-b").status, 200)
+        scopes = alice.call("GET", "/admin/external-scopes?site_id=site-b")
+        self.assertEqual((scopes.status, scopes.body["items"]), (200, []))
+
+    def test_risk_summary_and_metrics_count_only_granted_sites(self) -> None:
+        self.seed_findings()
+        principals = self.principals()
+        for name, principal in principals.items():
+            with self.subTest(principal=name):
+                summary = principal.call("GET", "/risk/summary")
+                self.assertEqual(summary.status, 200, summary.body)
+                self.assertEqual({row["site_id"] for row in summary.body["sites"]}, self.VISIBLE[name])
+                self.assertLessEqual({row["site_id"] for row in summary.body["assets"]}, self.VISIBLE[name])
+                self.assertEqual(sum(summary.body["active_findings_by_severity"].values()), len(self.VISIBLE[name]))
+        catalog = principals["admin"].call("GET", "/metrics/catalog")
+        self.assertEqual(catalog.status, 200, catalog.body)
+        metric = catalog.body["metrics"][0]["metric_id"]
+        alice = principals["alice"]
+        self.assertEqual(alice.call("GET", f"/metrics/{metric}?site_id=site-a").status, 200)
+        self.same_refusal(alice, f"/metrics/{metric}?site_id=site-b", f"/metrics/{metric}?site_id=nowhere")
+        unnamed = alice.call("GET", f"/metrics/{metric}")
+        self.assertEqual((unnamed.status, unnamed.body), (400, {"detail": "site_id is required"}))
+        self.assertEqual(principals["admin"].call("GET", f"/metrics/{metric}").status, 200)
+
+    def test_legacy_collectors_and_the_latest_submission_follow_ingest_mappings(self) -> None:
+        self.seed_legacy_collectors()
+        expected = {"admin": {"collector-a", "collector-b", "collector-mixed", "collector-unmapped"},
+                    "alice": {"collector-a"}, "bob": {"collector-b"}, "carol": set()}
+        latest = {"admin": "collector-unmapped", "alice": "collector-mixed", "bob": "collector-b"}
+        for name, principal in self.principals().items():
+            with self.subTest(principal=name):
+                collectors = principal.call("GET", "/collectors")
+                self.assertEqual(collectors.status, 200, collectors.body)
+                self.assertEqual({row["collector_id"] for row in collectors.body["collectors"]}, expected[name])
+                assets = principal.call("GET", "/assets")
+                self.assertEqual(assets.status, 200, assets.body)
+                if name != "admin":
+                    self.assertEqual(assets.body, {"assets": []})
+                submission = principal.call("GET", "/collectors/inventory/latest")
+                if name in latest:
+                    self.assertEqual(submission.status, 200, submission.body)
+                    self.assertEqual(submission.body["collector_id"], latest[name])
+                else:
+                    self.assertEqual(submission.status, 404, submission.body)
+
+    def test_a_revoked_grant_hides_site_reads_within_the_same_session(self) -> None:
+        findings = self.seed_findings()
+        admin = self.admin()
+        summary, alice = self.ready_operator(admin, "alice", site="site-a")
+        self.assertEqual(alice.call("GET", f"/findings/{findings['site-a']}").status, 200)
+        revoked = admin.call("POST", f"/admin/operators/{summary['operator_id']}/site-grants/site-a/revoke",
+                             {"expected_revision": summary["revision"]})
+        self.assertEqual(revoked.status, 200, revoked.body)
+        self.assertEqual(alice.call("GET", "/findings").body["items"], [])
+        self.same_refusal(alice, f"/findings/{findings['site-a']}", "/findings/fnd_" + "0" * 32)
+        self.assertEqual(alice.call("GET", "/auth/session").status, 200)
+
+    def test_held_and_administrator_reads_with_real_sessions(self) -> None:
+        # The identity modules bind the engine at import, like their own gated suites patch them.
+        for module in ("app.endpoint_agent_identity", "app.sensor_identity"):
+            for patcher in (patch(f"{module}.get_engine", return_value=self.database_engine),
+                            patch(f"{module}.ensure_database_schema")):
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        principals = self.principals()
+        for path in ("/kev/status", "/classifications", "/temporal/metrics", "/ai/status", "/hub/sensors"):
+            for name in ("admin", "alice"):
+                with self.subTest(path=path, principal=name):
+                    self.assertRefused(principals[name].call("GET", path), 403, "permission_denied")
+        for path in ("/admin/policies", "/admin/policy-assignments", "/admin/agents", "/admin/sensors",
+                     "/admin/agent-enrollments", "/admin/sensor-enrollments", "/admin/agent-identity/audit",
+                     "/admin/sensor-identity/audit"):
+            with self.subTest(path=path):
+                self.assertEqual(principals["admin"].call("GET", path).status, 200)
+                for name in ("alice", "bob", "carol"):
+                    self.assertRefused(principals[name].call("GET", path), 403, "permission_denied")
+
+    def test_the_administrative_token_reads_nothing_and_still_authorizes_its_writes(self) -> None:
+        token = "fixture-administrative-token-value"
+        anonymous = self.browser()
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token}):
+            for path in ("/findings", "/sites", "/admin/policies", "/kev/status", "/collectors"):
+                with self.subTest(path=path):
+                    self.assertRefused(anonymous.call("GET", path, headers={"X-OpenAssetWatch-Admin-Token": token}),
+                                       401, "authentication_required")
+            evaluated = anonymous.call("POST", "/admin/findings/evaluate", {"site_id": "site-a"},
+                                       headers={"X-OpenAssetWatch-Admin-Token": token})
+            self.assertEqual(evaluated.status, 200, evaluated.body)
+
+    def protected_reads(self) -> list[tuple[str, str]]:
+        """Every protected read as (kind, request path), with inputs that pass validation."""
+
+        from tests import test_protected_reads as reads
+
+        routes = reads.get_routes()
+        kinds = ([("site", path) for path in reads.SITE_SCOPED] + [("administrator", path) for path in reads.ADMINISTRATOR]
+                 + [("held", path) for path in reads.HELD] + [("site", path) for path in reads.DELEGATING])
+        return [(kind, reads.url(routes[path]).removeprefix("/api/v1")) for kind, path in sorted(kinds)]
+
+    def sweep(self, principal: Browser, status: int, code: str, *,
+              headers: dict[str, str] | None = None) -> None:
+        for kind, path in self.protected_reads():
+            with self.subTest(path=path, kind=kind, code=code):
+                self.assertRefused(principal.call("GET", path, headers=headers), status, code)
+
+    def test_every_protected_read_refuses_ended_and_unfinished_sessions(self) -> None:
+        admin = self.admin()
+        summary, revoked = self.ready_operator(admin, "revoked-reader", site="site-a")
+        self.assertEqual(admin.call("POST", f"/admin/operators/{summary['operator_id']}/sessions/revoke",
+                                    {"reason": "test"}).status, 204)
+        self.sweep(revoked, 401, "session_expired")
+        for administrator in (False, True):
+            name = "temporary-admin" if administrator else "temporary-reader"
+            self.create(admin, name, administrator=administrator)
+            temporary = self.browser()
+            self.assertEqual(temporary.login(name, TEMPORARY).status, 200)
+            self.sweep(temporary, 403, "password_change_required")
+        expired = self.admin()
+        self.offset = timedelta(minutes=30, seconds=1)
+        self.sweep(expired, 401, "session_expired")
+
+    def test_every_protected_read_refuses_machine_credentials_and_mixed_principals(self) -> None:
+        from app.endpoint_agent_identity import create_agent_enrollment, exchange_agent_enrollment
+
+        for patcher in (patch("app.endpoint_agent_identity.get_engine", return_value=self.database_engine),
+                        patch("app.endpoint_agent_identity.ensure_database_schema")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        enrollment = create_agent_enrollment(site_id="site-a", requested_deployment_id="deployment-a",
+                                             requested_display_name="Fixture Agent",
+                                             requested_agent_type="endpoint-agent", expires_in_minutes=60,
+                                             actor="api-admin-token")
+        issued = exchange_agent_enrollment(enrollment_token=enrollment["enrollment_token"],
+                                           installation_id="deployment-a", display_name="Fixture Agent",
+                                           agent_version="0.1.0", platform="linux", architecture="amd64",
+                                           agent_type="endpoint-agent")
+        token, collector = "fixture-administrative-token-value", "fixture-collector-token-value"
+        anonymous, admin = self.browser(), self.admin()
+        # A real endpoint-agent credential for site-a and the configured collector token, without a session.
+        machine = {"X-OpenAssetWatch-Agent-Credential": issued["agent_credential"],
+                   "X-OpenAssetWatch-Collector-Token": collector}
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token, "OPENASSETWATCH_COLLECTOR_TOKEN": collector}):
+            self.sweep(anonymous, 401, "authentication_required")
+            self.sweep(anonymous, 401, "authentication_required", headers=machine)
+            self.sweep(anonymous, 401, "authentication_required", headers={"X-OpenAssetWatch-Admin-Token": token})
+            self.sweep(admin, 400, "ambiguous_principal", headers={"X-OpenAssetWatch-Admin-Token": token})
+
+    def test_every_protected_read_answers_a_valid_administrator_session(self) -> None:
+        for module in ("app.endpoint_agent_identity", "app.sensor_identity"):
+            for patcher in (patch(f"{module}.get_engine", return_value=self.database_engine),
+                            patch(f"{module}.ensure_database_schema")):
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        admin = self.admin()
+        refusals = {"authentication_required", "session_expired", "ambiguous_principal", "password_change_required"}
+        for kind, path in self.protected_reads():
+            with self.subTest(path=path, kind=kind):
+                reply = admin.call("GET", path)
+                if kind == "held":
+                    self.assertRefused(reply, 403, "permission_denied")
+                else:
+                    # Valid sample inputs name objects that may not exist: 200, or the route's own 404.
+                    self.assertIn(reply.status, (200, 404), reply.body)
+                    self.assertNotIn(reply.code, refusals | {"permission_denied"})
 
     def test_logins_beyond_twenty_sessions_end_the_oldest(self) -> None:
         browsers = [self.admin() for _ in range(21)]

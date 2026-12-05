@@ -41,12 +41,18 @@ class LiveServer:
             raise RuntimeError("test HTTP server did not stop")
 
     def request(self, method: str, path: str, *, token: str | None = None, body: Any = None,
-                raw_body: bytes | None = None) -> tuple[int, Any]:
-        """Send one request; returns the status and the decoded JSON body."""
+                raw_body: bytes | None = None, session: bool = False) -> tuple[int, Any]:
+        """Send one request; returns the status and the decoded JSON body.
+
+        ``session`` sends a fixture operator session cookie; tests resolve it
+        with ``tests.operator_reads.operator_session``.
+        """
 
         headers = {"Content-Type": "application/json"}
         if token is not None:
             headers["X-OpenAssetWatch-Admin-Token"] = token
+        if session:
+            headers["Cookie"] = "__Host-oaw_session=fixture-session"
         data = raw_body if raw_body is not None else (json.dumps(body).encode() if body is not None else None)
         request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         try:

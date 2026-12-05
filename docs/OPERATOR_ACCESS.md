@@ -7,11 +7,12 @@ every authentication and access-administration event.
 
 - **Checkpoint 1 is implemented:** every route in the accepted Operator Access
   Contracts exists and is tested against PostgreSQL.
-- **Existing routes are not protected by sessions yet.**
-  - Checkpoint 2 will bind existing reads to the session and site grants.
+- **Checkpoint 2 binds existing reads to the session.** See
+  [Protected reads](#protected-reads).
+- **Existing writes are not protected by sessions yet.**
   - Checkpoint 3 will bind existing writes to the session, CSRF and
     permissions.
-  - Until then, existing routes keep their current administrative-token
+  - Until then, existing writes keep their current administrative-token
     behavior.
 - **Shared deployment stays disabled** until checkpoints 2 and 3 are merged and
   validated.
@@ -33,6 +34,44 @@ every authentication and access-administration event.
     `400 ambiguous_principal`.
 - **Unchanged credentials:** agent, sensor and collector credentials are
   untouched.
+
+## Protected reads
+
+Every versioned `GET` route is one of these kinds. `test_protected_reads`
+pins the list, so a new or moved read fails until it is reviewed.
+
+- **Site-scoped reads:** inventory, findings, risk, vulnerabilities,
+  decisions, work tracking, asset importance, external scope, service
+  exposure, verification and metrics.
+  - Need an operator session with the route's read permission.
+  - An administrator sees every site. Anyone else sees only the sites
+    granted to them with that permission; lists, counts and totals are
+    filtered in the database before paging.
+  - An object or site outside the grants gets the same `404` as one that
+    does not exist.
+  - Legacy collector rows are shown to a site reader only when every
+    submission they sent was mapped on ingest to one of the reader's sites.
+    Legacy asset rows are merged across sites, so only an administrator
+    reads them.
+- **Administrator reads:** endpoint-agent and sensor identity reads need
+  `identity.manage`; policy reads need `policies.manage`.
+- **Held reads:** classifications, KEV, temporal signals, advisory feeds
+  and catalogs, rule registries, hub summaries, ingestion compatibility
+  status and AI provider status. They have no accepted permission mapping
+  yet, so every session, administrators included, gets
+  `403 permission_denied`.
+- **Unchanged:** public routes, the operator routes above and the collector
+  policy read (collector credential).
+- **Public legacy metadata:** `GET /api/v1/releases/agent` stays public for
+  the legacy dashboard. It returns the same six fields to every caller, and
+  neither the administrative token nor a session changes the response.
+
+On every protected read:
+
+- **No session:** `401 authentication_required`.
+- **Administrative token:** not accepted. The token alone is treated as no
+  session; with a session cookie it is `400 ambiguous_principal`.
+- **Activity:** only a read that succeeds extends the idle expiry.
 
 ## Accounts and the first administrator
 

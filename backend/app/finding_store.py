@@ -814,6 +814,7 @@ class SqlFindingStore:
         updated_before: datetime | None = None,
         limit: int = 50,
         offset: int = 0,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
         if status is not None and status not in FINDING_STATUSES:
@@ -833,6 +834,10 @@ class SqlFindingStore:
             updated_after=updated_after,
             updated_before=updated_before,
         )
+        if authorized_sites is not None:
+            # Operator grants: applied before the count, ordering and page.
+            where += (" AND " if where else " WHERE ") + "site_id = ANY(CAST(:authorized_sites AS text[]))"
+            params["authorized_sites"] = list(authorized_sites)
         with self._engine().begin() as connection:
             total = int(
                 connection.execute(text("SELECT COUNT(*) FROM findings" + where), params).scalar_one()
@@ -880,6 +885,17 @@ class SqlFindingStore:
             by_finding.setdefault(finding_id, []).append(evidence)
         for item in items:
             item["evidence"] = by_finding.get(str(item["finding_id"]), [])
+
+    def finding_site(self, finding_id: str) -> str | None:
+        """The site that owns a finding, or None when there is no such finding."""
+
+        self.ensure_schema()
+        with self._engine().begin() as connection:
+            site_id = connection.execute(
+                text("SELECT site_id FROM findings WHERE finding_id = :finding_id"),
+                {"finding_id": finding_id},
+            ).scalar()
+        return None if site_id is None else str(site_id)
 
     def get_finding(self, finding_id: str) -> dict[str, Any] | None:
         self.ensure_schema()
@@ -1023,31 +1039,42 @@ class SqlFindingStore:
             )
             return item
 
-    def risk_summary(self, *, site_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def risk_summary(
+        self,
+        *,
+        site_id: str | None = None,
+        limit: int = 100,
+        authorized_sites: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
         self.ensure_schema()
         bounded_limit = max(1, min(limit, 200))
+        # Operator grants: ranks, limits and counts use only the visible sites.
+        sites = list(authorized_sites) if authorized_sites is not None else None
+        granted = "(CAST(:sites AS text[]) IS NULL OR site_id = ANY(CAST(:sites AS text[])))"
         with self._engine().begin() as connection:
             site_rows = connection.execute(
                 text(
                     """
                     SELECT * FROM site_risk_scores
                     WHERE (:site_id IS NULL OR site_id = :site_id)
+                      AND """ + granted + """
                     ORDER BY score DESC, site_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": bounded_limit},
+                {"site_id": site_id, "limit": bounded_limit, "sites": sites},
             ).mappings().all()
             asset_rows = connection.execute(
                 text(
                     """
                     SELECT * FROM asset_risk_scores
                     WHERE (:site_id IS NULL OR site_id = :site_id)
+                      AND """ + granted + """
                     ORDER BY score DESC, site_id, asset_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": bounded_limit},
+                {"site_id": site_id, "limit": bounded_limit, "sites": sites},
             ).mappings().all()
             severity_rows = connection.execute(
                 text(
@@ -1056,11 +1083,12 @@ class SqlFindingStore:
                     FROM findings
                     WHERE status IN ('active', 'acknowledged')
                       AND (:site_id IS NULL OR site_id = :site_id)
+                      AND """ + granted + """
                     GROUP BY severity
                     ORDER BY severity
                     """
                 ),
-                {"site_id": site_id},
+                {"site_id": site_id, "sites": sites},
             ).mappings().all()
             site_items = [dict(row) for row in site_rows]
             asset_items = [dict(row) for row in asset_rows]

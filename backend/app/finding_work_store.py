@@ -11,7 +11,7 @@ key), never taken from a request.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -157,6 +157,7 @@ class SqlFindingWorkStore:
         work_status: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
         if work_status is not None and work_status not in WORK_STATUSES:
@@ -170,6 +171,10 @@ class SqlFindingWorkStore:
         if work_status is not None:
             clauses.append("work.work_status = :work_status")
             params["work_status"] = work_status
+        if authorized_sites is not None:
+            # Operator grants: applied before the count, ordering and page.
+            clauses.append("work.site_id = ANY(CAST(:authorized_sites AS text[]))")
+            params["authorized_sites"] = list(authorized_sites)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._engine().begin() as connection:
             total = int(

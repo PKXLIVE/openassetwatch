@@ -1045,6 +1045,7 @@ class SqlComponentStore:
         active: bool | None = True,
         limit: int = 50,
         offset: int = 0,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
         if not 1 <= limit <= MAX_COMPONENT_PAGE:
@@ -1073,6 +1074,10 @@ class SqlComponentStore:
             "limit": limit,
             "offset": offset,
         }
+        if authorized_sites is not None:
+            # Operator grants: applied in SQL before the count, ordering and page.
+            where.append("ac.site_id = ANY(CAST(:authorized_sites AS text[]))")
+            params["authorized_sites"] = list(authorized_sites)
         base = " FROM asset_components ac WHERE " + " AND ".join(where)
         with self._engine().begin() as connection:
             rows = connection.execute(

@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -179,6 +180,53 @@ def _session_post(request: Request, *, during_password_change: bool = False) -> 
 def _administrator(context: dict[str, Any], permission: str) -> None:
     if permission not in global_permissions(bool(context["administrator"])):
         raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
+
+
+@contextmanager
+def operator_read_sites(request: Request, permission: str) -> Iterator[tuple[str, ...] | None]:
+    """Yield permitted site IDs. None is reserved for an authenticated administrator."""
+    _single_principal(request)
+    context = _session(request)
+    if context["administrator"]:
+        _administrator(context, permission)
+        yield None
+    else:
+        grants = _call(lambda: _store().view_sites(context["operator_id"], False))
+        yield tuple(site["site_id"] for site in grants if permission in site_permissions(site["role"]))
+    _activity(context)
+
+
+def site_visible(site_ids: tuple[str, ...] | None, site_id: str | None) -> bool:
+    """Whether a record in ``site_id`` is visible under ``operator_read_sites``.
+
+    A record with no site is visible only to an administrator.
+    """
+
+    return site_ids is None or (site_id is not None and site_id in site_ids)
+
+
+@contextmanager
+def operator_admin_read(request: Request, permission: str) -> Iterator[None]:
+    """An administrator-only read: the session must hold ``permission`` globally."""
+
+    _single_principal(request)
+    context = _session(request)
+    _administrator(context, permission)
+    yield
+    _activity(context)
+
+
+def operator_read_held(request: Request) -> None:
+    """Default deny for a read that has no accepted permission mapping yet.
+
+    The caller still authenticates first, so an absent or ended session gets
+    the usual 401. Every session, administrators included, is then refused,
+    and the shared administrative token grants nothing.
+    """
+
+    _single_principal(request)
+    _session(request)
+    raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
 
 
 def _admin_read(request: Request, permission: str = "operators.manage") -> dict[str, Any]:

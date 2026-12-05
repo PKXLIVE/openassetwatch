@@ -22,6 +22,8 @@ from app.main import (
     api_kev_records,
     api_kev_status,
 )
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import held_route_body, held_route_refusal, operator_request, operator_session
 
 
 NOW = datetime(2099, 1, 4, 12, 0, tzinfo=timezone.utc)
@@ -121,12 +123,25 @@ def kev_tools(*, ransomware_status: str = "Unknown") -> ReadOnlyHubTools:
     )
 
 
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+    # Held reads refuse every session; these tests exercise their retained bodies.
+    unittest.enterModuleContext(held_route_body())
+
+
 class KevApiTests(unittest.TestCase):
     def test_read_endpoints_require_configured_token_and_forward_bounded_filters(self) -> None:
         with patch.dict(os.environ, {ADMIN_TOKEN_ENV: "unit-test-admin"}, clear=True):
-            with self.assertRaises(HTTPException) as raised:
-                api_kev_status(admin_token=None)
-            self.assertEqual(raised.exception.status_code, 401)
+            # A held read: no session is unauthenticated, and every session is refused.
+            with held_route_refusal():
+                for request, refusal in ((operator_request(session=False), (401, "authentication_required")),
+                                         (operator_request(session=False, admin_token="unit-test-admin"),
+                                          (401, "authentication_required")),
+                                         (operator_request(), (403, "permission_denied"))):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        api_kev_status(request=request)
+                    self.assertEqual((raised.exception.status, raised.exception.code), refusal)
 
             store = Mock()
             store.list_records.return_value = {
@@ -145,7 +160,7 @@ class KevApiTests(unittest.TestCase):
                     priority="known_exploited",
                     limit=25,
                     offset=10,
-                    admin_token="unit-test-admin",
+                    request=operator_request(),
                 )
             self.assertEqual(response["limit"], 25)
             self.assertEqual(store.list_records.call_args.kwargs["site_id"], "site-kev")
@@ -155,14 +170,15 @@ class KevApiTests(unittest.TestCase):
         store = Mock()
         store.asset_records.return_value = {"items": [], "total": 0, "limit": 20, "offset": 0}
         with patch.dict(os.environ, {}, clear=True), patch("app.main._kev_store", return_value=store):
-            with self.assertRaises(HTTPException) as read_error:
+            # The read no longer depends on the administrative secret; it is held for every session.
+            with held_route_refusal(), self.assertRaises(OperatorAccessError) as read_error:
                 api_asset_kev_records(
                     asset_id="asset-kev",
                     site_id="site-kev",
                     limit=20,
-                    admin_token=None,
+                    request=operator_request(),
                 )
-            self.assertEqual(read_error.exception.status_code, 503)
+            self.assertEqual((read_error.exception.status, read_error.exception.code), (403, "permission_denied"))
             store.asset_records.assert_not_called()
             with self.assertRaises(HTTPException) as raised:
                 admin_evaluate_kev(admin_token=None)

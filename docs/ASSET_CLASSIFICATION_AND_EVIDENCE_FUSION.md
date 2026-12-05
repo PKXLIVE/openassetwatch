@@ -211,9 +211,9 @@ uses one bounded query rather than a per-asset query.
 
 ## API
 
-Read endpoints follow the existing optional local admin-token convention.
-When `OPENASSETWATCH_ADMIN_TOKEN` is configured,
-`X-OpenAssetWatch-Admin-Token` is required.
+Read endpoints are held: they need an operator session and are refused
+for every session until a permission mapping is accepted. See
+[Protected reads](OPERATOR_ACCESS.md#protected-reads).
 
 - `GET /api/v1/classifications`
 - `GET /api/v1/classifications/summary`

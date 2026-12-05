@@ -15,6 +15,7 @@ from app.finding_contracts import (
 )
 from app.finding_service import evaluate_site_best_effort
 from app.finding_store import SqlFindingStore
+from app.operator_access import OperatorAccessError
 from app.main import (
     admin_acknowledge_finding,
     admin_evaluate_findings,
@@ -27,6 +28,7 @@ from app.main import (
     api_site_risk,
     _queue_site_evaluation,
 )
+from tests.operator_reads import held_route_body, operator_request, operator_session
 
 
 NOW = datetime(2026, 7, 30, 12, 0, tzinfo=timezone.utc)
@@ -38,22 +40,26 @@ class FindingApiTests(unittest.TestCase):
         environment = patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": "test-admin-token"})
         environment.start()
         self.addCleanup(environment.stop)
+        self.enterContext(operator_session())
 
-    def test_read_endpoints_require_admin_authentication(self) -> None:
+    def test_read_endpoints_require_an_operator_session(self) -> None:
         calls = (
-            lambda: api_findings(admin_token=None),
-            lambda: api_finding(FINDING_ID, admin_token=None),
-            lambda: api_risk_summary(admin_token=None),
-            lambda: api_asset_risk("asset-a", site_id="site-a", admin_token=None),
-            lambda: api_site_risk("site-a", admin_token=None),
-            lambda: api_finding_rules(admin_token=None),
+            lambda request: api_findings(request=request),
+            lambda request: api_finding(FINDING_ID, request=request),
+            lambda request: api_risk_summary(request=request),
+            lambda request: api_asset_risk("asset-a", site_id="site-a", request=request),
+            lambda request: api_site_risk("site-a", request=request),
+            lambda request: api_finding_rules(request=request),
         )
 
         for call in calls:
             with self.subTest(call=call):
-                with self.assertRaises(HTTPException) as raised:
-                    call()
-                self.assertEqual(raised.exception.status_code, 401)
+                for request in (operator_request(session=False),
+                                operator_request(session=False, admin_token="test-admin-token")):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        call(request)
+                    self.assertEqual((raised.exception.status, raised.exception.code),
+                                     (401, "authentication_required"))
 
     def test_findings_filters_and_pagination_are_forwarded_to_bounded_store(self) -> None:
         store = Mock()
@@ -77,7 +83,7 @@ class FindingApiTests(unittest.TestCase):
                 updated_before=NOW,
                 limit=25,
                 offset=10,
-                admin_token="test-admin-token",
+                request=operator_request(),
             )
 
         self.assertEqual(response["items"], [])
@@ -97,7 +103,7 @@ class FindingApiTests(unittest.TestCase):
             "category": None,
             "limit": 25,
             "offset": 0,
-            "admin_token": "test-admin-token",
+            "request": operator_request(),
         }
         with self.assertRaises(HTTPException) as naive:
             api_findings(
@@ -226,7 +232,8 @@ class FindingApiTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 503)
 
     def test_rule_registry_explicitly_reports_vlan_movement_as_deferred(self) -> None:
-        response = api_finding_rules(admin_token="test-admin-token")
+        with held_route_body():
+            response = api_finding_rules(request=operator_request())
 
         self.assertEqual(len(response["rules"]), 10)
         self.assertTrue(any("VLAN movement" in value for value in response["deferred_rules"]))

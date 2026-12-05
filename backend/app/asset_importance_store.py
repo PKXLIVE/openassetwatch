@@ -15,7 +15,7 @@ Nothing is physically deleted except by the cascade that removes the asset.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from sqlalchemy import text
 
@@ -217,6 +217,7 @@ class SqlAssetImportanceStore:
         limit: int = 50,
         offset: int = 0,
         now: datetime,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Assets that have an assignment record. Assets with none are unknown."""
 
@@ -232,6 +233,10 @@ class SqlAssetImportanceStore:
         if importance is not None:
             clauses.append("a.importance = :importance")
             params["importance"] = importance
+        if authorized_sites is not None:
+            # Operator grants: applied before the count, ordering and page.
+            clauses.append("a.site_id = ANY(CAST(:authorized_sites AS text[]))")
+            params["authorized_sites"] = list(authorized_sites)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._engine().begin() as connection:
             total = int(
