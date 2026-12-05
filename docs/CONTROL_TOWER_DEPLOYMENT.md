@@ -428,6 +428,12 @@ $COMPOSE up -d --wait
 - Restart keeps the migration ledger, operators, grants, agent identity and
   inventory in the `oaw-local-operator_postgres_data` volume.
 - `backend-migrate` re-verifies the ledger and applies nothing new.
+- The edge reads `docker/control-tower/edge.conf` only when it starts, and
+  `up` does not recreate it when only that file changes. After updating to a
+  packaging commit that changes `edge.conf`, run
+  `$COMPOSE up -d --wait --force-recreate edge`. Then confirm that the
+  running configuration includes the change, for example that check-in
+  without a credential returns `401` at the agent ingress.
 - Never use `down -v`, `down --volumes` or `volume rm` on this project
   unless you intend to delete the database.
 
