@@ -11,11 +11,14 @@ execution, or self-update.
 
 ## Local Architecture
 
-The local Docker Compose stack runs:
+The local Docker Compose stack (`docker-compose.yml`, for development) runs:
 
 - `backend`: FastAPI Control Tower API on `http://localhost:8000`
 - `web`: static Control Tower dashboard on `http://localhost:8080`
 - `postgres`: PostgreSQL persistence, bound to `127.0.0.1:5432`
+
+For an authenticated, production-style local installation, use
+[Production-Style Local Operator Deployment](#production-style-local-operator-deployment).
 
 The hub-and-spoke AI showcase and future sensor contract are described in
 `docs/architecture/hub-spoke-ai-showcase.md`.
@@ -163,6 +166,202 @@ curl.exe http://127.0.0.1:8000/api/v1/sites
 curl.exe http://127.0.0.1:8000/api/v1/agents
 curl.exe http://127.0.0.1:8080
 ```
+
+## Production-Style Local Operator Deployment
+
+**Status: implemented for one host with loopback-only access.** Shared,
+multi-host and internet-facing deployments are not validated.
+`docker-compose.control-tower.yml` is the single entry point. It runs the
+complete production pair as the dedicated Compose project
+`oaw-local-operator`:
+
+| Service | Role | Reachable from |
+| --- | --- | --- |
+| `postgres` | PostgreSQL 16 with the named volume `postgres_data` | the internal `data` network only |
+| `backend-migrate` | One-shot reviewed schema migration (`app.schema_migrations migrate`) | runs, then exits |
+| `backend` | FastAPI without reload. HTTPS on `8443` serves the frontend. Plain HTTP on `8000` serves endpoint-agent ingestion and the health check. | HTTPS: private `app` network. HTTP: `127.0.0.1:${OAW_AGENT_PORT:-18000}` |
+| `frontend` | Next.js production server (`next start`) on `3000` | private `app` network |
+| `edge` | TLS entry point that forwards everything to `frontend:3000` | `https://localhost:${OAW_EDGE_PORT:-8443}` |
+
+Startup order uses the existing readiness paths:
+1. PostgreSQL passes `pg_isready`.
+2. Migrations complete.
+3. The backend's `/ready` returns `200`.
+4. The frontend's `/api/ready` returns `200`.
+5. The entry point starts.
+
+Nothing is bind-mounted from the source tree except the read-only proxy
+configuration. The images carry the application and its migration SQL. The
+backend image also carries `database/schema.sql`, the non-executable
+reference manifest. The development stack in `docker-compose.yml`, including
+its static `web` service, is unchanged. The entry point routes only to the
+Next.js application.
+
+### Security model
+
+- **Secrets:**
+  - Secrets live in files in a private directory outside the clone, mounted
+    as Compose secrets.
+  - Required: `postgres_password`, `admin_token`, `collector_token`,
+    `backend_tls_key` and `edge_tls_key`.
+  - The backend launcher (`docker/control-tower/backend_serve.py`) builds
+    `DATABASE_URL` and the service tokens in-process. No secret is in the
+    Compose file, an image layer, a command line or the container
+    configuration.
+  - The launcher refuses to start if a secret is missing, shorter than 24
+    characters or reused, or if `DATABASE_URL` is supplied directly.
+- **Browser origin:**
+  - `https://localhost:${OAW_EDGE_PORT}`, the exact value of
+    `OPENASSETWATCH_TRUSTED_ORIGINS`.
+  - The session and login cookies keep their `__Host-` prefix, `Secure`,
+    `HttpOnly` and `SameSite=Strict` attributes.
+- **Backend origin:**
+  - `OAW_API_ORIGIN=https://backend:8443` is fixed.
+  - The frontend trusts the lab certificate authority through
+    `NODE_EXTRA_CA_CERTS`, in its own process only.
+  - Certificate validation is never disabled.
+  - The frontend's operator and dashboard bridges are used unchanged.
+- **Lab certificate authority:**
+  - Its name constraints permit only `localhost`, `127.0.0.1` and `backend`.
+  - Its private key is deleted after the two server certificates are issued.
+  - It is never added to an operating-system trust store.
+- **Agent ingestion:** plain HTTP on host loopback, the transport the
+  endpoint agent accepts only for loopback. Every inventory submission still
+  requires a bound endpoint-agent credential.
+
+### Prerequisites
+
+- Docker Engine with Compose v2.24 or later (repeated `--env-file`).
+- A clone that contains the accepted backend and frontend commits. In a
+  clean clone, fetch the branches that contain them; `git cat-file -t <id>`
+  must print `commit` for both.
+- OpenSSL 3. Alternatively, use the pinned PostgreSQL image below, which
+  includes it, with networking disabled.
+- Go, for the endpoint-agent steps.
+
+### 1. Private directories, secrets and certificates
+
+Create the private directories outside the clone and restrict them to the
+operator account. Examples use `$OAW_PRIVATE`.
+
+```bash
+umask 077
+mkdir -p "$OAW_PRIVATE/secrets" "$OAW_PRIVATE/tls"
+python3 -I -c 'import secrets, sys; [open(f"{sys.argv[1]}/{n}", "x").write(secrets.token_urlsafe(32)) for n in ("postgres_password", "admin_token", "collector_token")]' "$OAW_PRIVATE/secrets"
+docker run --rm --network none \
+  -v "$OAW_PRIVATE/tls:/out" -v "$PWD/docker/control-tower/lab_tls.sh:/lab_tls.sh:ro" \
+  postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae sh /lab_tls.sh /out
+mv "$OAW_PRIVATE/tls/edge_tls_key" "$OAW_PRIVATE/tls/backend_tls_key" "$OAW_PRIVATE/secrets/"
+```
+
+The script prints the lab authority's SHA-256 fingerprint. Record it. On
+Linux, the backend runs as UID `10001` and must be able to read
+`backend_tls_key`, for example with `chown 10001 backend_tls_key`.
+
+**Browser trust.** Import `lab-ca.crt` only into the browser profile used for
+this lab. Use the browser's own certificate manager, as a trusted authority
+for websites. Compare the fingerprint before you import it. Never add it to
+the operating-system store, and never bypass a certificate warning. The
+browser can also reach the frontend without this step, but only by accepting
+an untrusted certificate. That path is not supported.
+
+Write a private, non-secret deployment file, `$OAW_PRIVATE/deploy.env`:
+
+```text
+OAW_SECRETS_DIR=<absolute path>/secrets
+OAW_TLS_DIR=<absolute path>/tls
+OAW_EDGE_PORT=8443
+OAW_AGENT_PORT=18000
+```
+
+### 2. Stage the exact sources
+
+Stage the contexts from the clone. This reads Git objects only.
+
+```bash
+python3 -I -B scripts/control_tower_stage.py \
+  --backend-commit <backend commit> --frontend-commit <frontend commit> \
+  --expected-frontend-tree <frontend subtree> --packaging-commit "$(git rev-parse HEAD)" \
+  --output "$OAW_PRIVATE/stage/<name>"
+```
+
+The script refuses:
+- abbreviated or unknown revisions;
+- a frontend whose `frontend/` tree differs from the expected one;
+- a context that is not the Next.js application;
+- an output directory inside the clone, or one that is not empty.
+
+It archives the trees without line-ending conversion. It then adds the
+reviewed packaging files from the packaging commit and writes `build.env`
+and `provenance.json`. Keep `provenance.json` with the deployment record.
+
+### 3. Build, start and check status
+
+```bash
+COMPOSE="docker compose -f docker-compose.control-tower.yml --env-file $OAW_PRIVATE/stage/<name>/build.env --env-file $OAW_PRIVATE/deploy.env"
+$COMPOSE config --quiet
+$COMPOSE build
+$COMPOSE up -d --wait
+$COMPOSE ps
+curl --cacert "$OAW_PRIVATE/tls/lab-ca.crt" https://localhost:8443/api/ready
+curl http://127.0.0.1:18000/ready
+```
+
+- `/api/ready` returns `{"status":"ready"}` through the trusted entry point.
+- The backend's `/ready` reports `schema_state`, `current_schema_version`
+  and `latest_schema_version`.
+- Image labels record the source revision and tree:
+  `org.opencontainers.image.revision` and `org.openassetwatch.source.tree`.
+
+### 4. First administrator and operators
+
+Create the first administrator once, using the existing bootstrap. The
+password is read without echo, or from piped standard input. It is never an
+argument or a variable.
+
+```bash
+$COMPOSE run --rm --no-deps backend bootstrap-admin --username <name> --display-name "<display name>"
+```
+
+A repeated bootstrap refuses while an administrator exists. Sign in at
+`https://localhost:8443`. Create further operators and site grants through
+the administrator access routes in [Operator Access](OPERATOR_ACCESS.md). New
+operators must replace their temporary password at first sign-in.
+
+### 5. Endpoint agent
+
+1. Create the site.
+2. Create a bound enrollment as the administrator. Send the admin token as
+   the `X-OpenAssetWatch-Admin-Token` header, read from the secret file
+   without echoing it, to
+   `POST http://127.0.0.1:18000/api/v1/admin/agent-enrollments`. Store the
+   returned one-time token in a protected file.
+3. Enroll the consented lab machine:
+
+   ```bash
+   go run ./cmd/oaw-agent enroll --server-url http://127.0.0.1:18000 \
+     --enrollment-token-file <token file> --identity-file <state>/identity.json --credential-file <state>/credential.json
+   ```
+
+4. Check in, collect and submit with the existing helper. The enrolled state
+   is used in place:
+
+   ```powershell
+   .\scripts\e2e\local_collect_submit.ps1 -ServerUrl http://127.0.0.1:18000 -IncludeCheckIn -IdentityFile <state>\identity.json -CredentialFile <state>\credential.json
+   ```
+
+### 6. Stop and restart
+
+```bash
+$COMPOSE stop            # or: $COMPOSE down   (keeps the named volume)
+$COMPOSE up -d --wait
+```
+
+- Restart keeps the migration ledger, operators, grants, agent identity and
+  inventory in the `oaw-local-operator_postgres_data` volume.
+- `backend-migrate` re-verifies the ledger and applies nothing new.
+- Never use `down -v`, `down --volumes` or `volume rm` on this project
+  unless you intend to delete the database.
 
 ## Optional Local Demo Seed Data
 

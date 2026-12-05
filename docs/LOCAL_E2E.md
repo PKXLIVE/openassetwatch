@@ -107,6 +107,15 @@ With `-IncludeCheckIn`, the helper creates a temporary `identity.json`, runs
 `--identity-file`, submits the inventory JSON, and deletes the temp files unless
 `-KeepTemp` is used.
 
+For an agent already enrolled with `oaw-agent enroll`, pass its identity and
+credential record. The helper uses them in place: it never copies, prints or
+deletes them. It sends them with check-in and submit, as a backend that
+requires a bound endpoint-agent credential expects:
+
+```powershell
+.\scripts\e2e\local_collect_submit.ps1 -ServerUrl http://127.0.0.1:18000 -IncludeCheckIn -IdentityFile <state>\identity.json -CredentialFile <state>\credential.json
+```
+
 With `-UseConfig`, the helper creates a temporary `config.json`, runs
 `oaw-agent config init`, collects inventory with `--config`, submits with
 `--config`, and deletes the temp files unless `-KeepTemp` is used.

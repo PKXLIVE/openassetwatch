@@ -8,7 +8,14 @@ param(
 
     [switch]$UseConfig,
 
-    [switch]$KeepTemp
+    [switch]$KeepTemp,
+
+    # An enrolled endpoint agent: its non-secret identity file and protected
+    # credential record from `oaw-agent enroll`. Both are used in place and
+    # never copied, printed or deleted.
+    [string]$IdentityFile,
+
+    [string]$CredentialFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -67,11 +74,26 @@ function Resolve-GoCommand {
 }
 
 $serverUri = Resolve-LocalServerUrl -Value $ServerUrl
+$enrolled = [bool]($IdentityFile -or $CredentialFile)
+if ($enrolled) {
+    if (-not ($IdentityFile -and $CredentialFile)) {
+        throw "IdentityFile and CredentialFile must be supplied together."
+    }
+    if ($UseConfig) {
+        throw "Use either an enrolled identity and credential or UseConfig, not both."
+    }
+    if (-not (Test-Path -LiteralPath $IdentityFile -PathType Leaf) -or -not (Test-Path -LiteralPath $CredentialFile -PathType Leaf)) {
+        throw "The enrolled identity and credential files must exist."
+    }
+    $IdentityFile = (Resolve-Path -LiteralPath $IdentityFile).Path
+    $CredentialFile = (Resolve-Path -LiteralPath $CredentialFile).Path
+}
 $goCommand = Resolve-GoCommand
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "oaw-e2e-$([System.Guid]::NewGuid().ToString('N'))"
 $configPath = Join-Path $tempDir "config.json"
-$identityPath = Join-Path $tempDir "identity.json"
+$identityPath = if ($enrolled) { $IdentityFile } else { Join-Path $tempDir "identity.json" }
+$credentialArgs = if ($enrolled) { @("--credential-file", $CredentialFile) } else { @() }
 $inventoryPath = Join-Path $tempDir "inventory.json"
 $pushedLocation = $false
 
@@ -101,20 +123,22 @@ try {
     }
 
     if ($IncludeCheckIn) {
-        $identityOutput = & $goCommand run ./cmd/oaw-agent identity init --site-id $SiteId --output $identityPath 2>&1
-        $identityExit = $LASTEXITCODE
-        if ($identityExit -ne 0) {
-            throw "Identity initialization failed. $identityOutput"
-        }
+        if (-not $enrolled) {
+            $identityOutput = & $goCommand run ./cmd/oaw-agent identity init --site-id $SiteId --output $identityPath 2>&1
+            $identityExit = $LASTEXITCODE
+            if ($identityExit -ne 0) {
+                throw "Identity initialization failed. $identityOutput"
+            }
 
-        if (-not (Test-Path $identityPath)) {
-            throw "Identity initialization did not create the expected identity JSON file."
+            if (-not (Test-Path $identityPath)) {
+                throw "Identity initialization did not create the expected identity JSON file."
+            }
         }
 
         if ($UseConfig) {
             $checkInOutput = & $goCommand run ./cmd/oaw-agent check-in --identity-file $identityPath --config $configPath 2>&1
         } else {
-            $checkInOutput = & $goCommand run ./cmd/oaw-agent check-in --identity-file $identityPath --server-url $ServerUrl 2>&1
+            $checkInOutput = & $goCommand run ./cmd/oaw-agent check-in --identity-file $identityPath --server-url $ServerUrl @credentialArgs 2>&1
         }
         $checkInExit = $LASTEXITCODE
         if ($checkInExit -ne 0) {
@@ -132,6 +156,8 @@ try {
         }
     } elseif ($UseConfig) {
         & $goCommand run ./cmd/oaw-agent collect --once --config $configPath --output $inventoryPath
+    } elseif ($enrolled) {
+        & $goCommand run ./cmd/oaw-agent collect --once --identity-file $identityPath --output $inventoryPath
     } else {
         & $goCommand run ./cmd/oaw-agent collect --once --site-id $SiteId --output $inventoryPath
     }
@@ -146,7 +172,7 @@ try {
     if ($UseConfig) {
         $submitOutput = & $goCommand run ./cmd/oaw-agent submit --file $inventoryPath --config $configPath 2>&1
     } else {
-        $submitOutput = & $goCommand run ./cmd/oaw-agent submit --file $inventoryPath --server-url $ServerUrl 2>&1
+        $submitOutput = & $goCommand run ./cmd/oaw-agent submit --file $inventoryPath --server-url $ServerUrl @credentialArgs 2>&1
     }
     $submitExit = $LASTEXITCODE
     if ($submitExit -ne 0) {

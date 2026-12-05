@@ -1,6 +1,12 @@
 from __future__ import annotations
 
+import importlib.util
+import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -84,7 +90,13 @@ class ControlTowerComposeReadinessTests(unittest.TestCase):
         self.assertIn("Redis is not part of the current Control Tower MVP stack", deployment_doc)
 
     def test_no_legacy_branding_or_disallowed_images(self) -> None:
-        checked_paths = [COMPOSE_FILE, *DOC_FILES, REPO_ROOT / "backend" / "Dockerfile"]
+        checked_paths = [
+            COMPOSE_FILE, *DOC_FILES, REPO_ROOT / "backend" / "Dockerfile",
+            REPO_ROOT / "docker-compose.control-tower.yml", REPO_ROOT / "frontend" / "Dockerfile",
+            REPO_ROOT / "docker" / "control-tower" / "edge.conf", REPO_ROOT / "docker" / "control-tower" / "lab_tls.sh",
+            REPO_ROOT / "docker" / "control-tower" / "backend_serve.py", REPO_ROOT / "scripts" / "control_tower_stage.py",
+            REPO_ROOT / ".env.example",
+        ]
         disallowed_markers = (
             "".join(chr(value) for value in (65, 105, 83, 79, 67)),
             "".join(chr(value) for value in (98, 101, 101, 110, 117, 97, 114)),
@@ -115,6 +127,314 @@ class ControlTowerComposeReadinessTests(unittest.TestCase):
                 content = path.read_text(encoding="utf-8")
                 for marker in disallowed_markers:
                     self.assertNotIn(marker, content)
+
+
+PRODUCTION_COMPOSE_FILE = REPO_ROOT / "docker-compose.control-tower.yml"
+FRONTEND_DOCKERFILE = REPO_ROOT / "frontend" / "Dockerfile"
+BACKEND_LAUNCHER = REPO_ROOT / "docker" / "control-tower" / "backend_serve.py"
+EDGE_CONFIG = REPO_ROOT / "docker" / "control-tower" / "edge.conf"
+LAB_TLS_SCRIPT = REPO_ROOT / "docker" / "control-tower" / "lab_tls.sh"
+STAGE_SCRIPT = REPO_ROOT / "scripts" / "control_tower_stage.py"
+ACCEPTED_BACKEND = "8000967897bced2b456e776027537cee4a3b764d"
+ACCEPTED_FRONTEND = "ffd5344982457d1d85337f5c213dd41443c22e95"
+ACCEPTED_FRONTEND_SUBTREE = "a6e51446e037cdb68da0320e363847f2b6642722"
+
+
+def _service_block(compose_text: str, name: str) -> str:
+    match = re.search(rf"(?ms)^  {re.escape(name)}:\n(.*?)(?=^  [a-z][a-z0-9-]*:\n|^[a-z]|\Z)", compose_text)
+    if match is None:
+        raise AssertionError(f"service {name} is not defined")
+    return match.group(1)
+
+
+def _load_module(path: Path, name: str):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+class ControlTowerProductionComposeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = PRODUCTION_COMPOSE_FILE.read_text(encoding="utf-8")
+
+    def test_single_entry_point_defines_the_complete_production_pair(self) -> None:
+        self.assertRegex(self.text, r"(?m)^name: oaw-local-operator$")
+        for service in ("postgres", "backend-migrate", "backend", "frontend", "edge"):
+            with self.subTest(service=service):
+                _service_block(self.text, service)
+        self.assertNotRegex(self.text, r"(?m)^  web:")
+        self.assertNotIn("container_name:", self.text)
+
+    def test_only_loopback_ports_are_published_and_database_is_private(self) -> None:
+        published = re.findall(r'(?m)^\s+-\s+"([^"]+)"\s*$', "\n".join(
+            block for block in (_service_block(self.text, s) for s in ("postgres", "backend", "frontend", "edge"))
+        ))
+        mappings = [item for item in published if re.search(r":\d+$", item)]
+        self.assertEqual(
+            sorted(mappings),
+            sorted(["127.0.0.1:${OAW_EDGE_PORT:-8443}:8443", "127.0.0.1:${OAW_AGENT_PORT:-18000}:8000"]),
+        )
+        self.assertNotIn("ports:", _service_block(self.text, "postgres"))
+        self.assertNotIn("ports:", _service_block(self.text, "frontend"))
+        self.assertNotIn("8443:8443", _service_block(self.text, "backend"))
+
+    def test_startup_waits_for_database_migrations_backend_and_nextjs(self) -> None:
+        self.assertRegex(_service_block(self.text, "backend-migrate"),
+                         r"(?s)depends_on:\s+postgres:\s+condition: service_healthy")
+        self.assertRegex(_service_block(self.text, "backend"),
+                         r"(?s)depends_on:\s+backend-migrate:\s+condition: service_completed_successfully")
+        self.assertRegex(_service_block(self.text, "frontend"),
+                         r"(?s)depends_on:\s+backend:\s+condition: service_healthy")
+        self.assertRegex(_service_block(self.text, "edge"),
+                         r"(?s)depends_on:\s+frontend:\s+condition: service_healthy")
+        self.assertIn("pg_isready -U openassetwatch -d openassetwatch", _service_block(self.text, "postgres"))
+        self.assertIn("http://127.0.0.1:8000/ready", _service_block(self.text, "backend"))
+        self.assertIn("http://127.0.0.1:3000/api/ready", _service_block(self.text, "frontend"))
+        self.assertIn('"migrate"', _service_block(self.text, "backend-migrate"))
+        self.assertIn('restart: "no"', _service_block(self.text, "backend-migrate"))
+
+    def test_production_runtime_has_no_reload_or_source_bind_mounts(self) -> None:
+        self.assertNotIn("--reload", self.text)
+        self.assertNotRegex(self.text, r"(?m)^\s+-\s+\./(?:backend|frontend|web)")
+        self.assertNotIn("/app:ro", self.text)
+        self.assertNotIn("backend/app/static", self.text)
+        for service in ("backend-migrate", "backend"):
+            block = _service_block(self.text, service)
+            self.assertIn("target: production", block)
+            self.assertIn("${OAW_BACKEND_CONTEXT:?", block)
+        self.assertIn("${OAW_FRONTEND_CONTEXT:?", _service_block(self.text, "frontend"))
+
+    def test_secrets_come_from_files_and_are_never_defaulted(self) -> None:
+        for name in ("postgres_password", "admin_token", "collector_token", "backend_tls_key", "edge_tls_key"):
+            with self.subTest(secret=name):
+                self.assertRegex(self.text, rf"(?m)^  {name}:\n    file: \$\{{OAW_SECRETS_DIR:\?[^}}]+\}}/{name}$")
+        self.assertIn("POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password", self.text)
+        self.assertNotRegex(self.text, r"(?m)POSTGRES_PASSWORD:")
+        self.assertNotRegex(self.text, r"(?i)(PASSWORD|TOKEN|API_KEY)\s*:\s*\$\{[^}]*:-")
+        self.assertNotIn("change_me", self.text)
+        self.assertNotIn("DATABASE_URL", self.text)
+
+    def test_tls_routing_uses_fixed_backend_origin_and_exact_browser_origin(self) -> None:
+        frontend = _service_block(self.text, "frontend")
+        self.assertIn("OAW_API_ORIGIN: https://backend:8443", frontend)
+        self.assertIn("NODE_EXTRA_CA_CERTS: /etc/openassetwatch/tls/lab-ca.crt", frontend)
+        self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", self.text)
+        backend = _service_block(self.text, "backend")
+        self.assertIn("OPENASSETWATCH_TRUSTED_ORIGINS: https://localhost:${OAW_EDGE_PORT:-8443}", backend)
+        self.assertNotIn("OPENASSETWATCH_CORS_ORIGINS", backend)
+        edge = _service_block(self.text, "edge")
+        self.assertIn("./docker/control-tower/edge.conf:/etc/nginx/conf.d/default.conf:ro", edge)
+
+    def test_database_volume_is_named_and_durable(self) -> None:
+        self.assertIn("postgres_data:/var/lib/postgresql/data", _service_block(self.text, "postgres"))
+        self.assertRegex(self.text, r"(?m)^volumes:\n  postgres_data:")
+
+    def test_rendered_configuration_matches_the_static_contract(self) -> None:
+        if shutil.which("docker") is None:
+            self.skipTest("docker is not available")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("backend", "frontend", "secrets", "tls"):
+                (root / name).mkdir()
+            env = dict(os.environ, OAW_BACKEND_CONTEXT=str(root / "backend"),
+                       OAW_FRONTEND_CONTEXT=str(root / "frontend"), OAW_SECRETS_DIR=str(root / "secrets"),
+                       OAW_TLS_DIR=str(root / "tls"), OAW_BACKEND_COMMIT=ACCEPTED_BACKEND,
+                       OAW_BACKEND_TREE="0" * 40, OAW_FRONTEND_COMMIT=ACCEPTED_FRONTEND,
+                       OAW_FRONTEND_TREE=ACCEPTED_FRONTEND_SUBTREE, OAW_PACKAGING_COMMIT="0" * 40)
+            result = subprocess.run(
+                ["docker", "compose", "-f", str(PRODUCTION_COMPOSE_FILE), "--env-file", os.devnull,
+                 "config", "--format", "json"],
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=60, check=False,
+            )
+        if result.returncode != 0 and "unknown flag" in result.stderr:
+            self.skipTest("docker compose does not support JSON output")
+        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
+        rendered = json.loads(result.stdout)
+        services = rendered["services"]
+        self.assertEqual(set(services), {"postgres", "backend-migrate", "backend", "frontend", "edge"})
+        published = {
+            (name, port.get("host_ip"), str(port.get("published")), int(port["target"]))
+            for name, service in services.items() for port in service.get("ports", [])
+        }
+        self.assertEqual(published, {("edge", "127.0.0.1", "8443", 8443), ("backend", "127.0.0.1", "18000", 8000)})
+        for name, service in services.items():
+            for mount in service.get("volumes", []):
+                with self.subTest(service=name, mount=mount.get("target")):
+                    if mount["type"] == "bind":
+                        self.assertTrue(mount.get("read_only"), mount)
+                        self.assertNotIn(mount["target"], {"/app", "/usr/share/nginx/html"})
+            command = " ".join(service.get("command") or [])
+            self.assertNotIn("--reload", command)
+        self.assertEqual(services["backend"]["build"]["target"], "production")
+        self.assertEqual(services["frontend"]["build"]["args"]["OAW_SOURCE_COMMIT"], ACCEPTED_FRONTEND)
+        self.assertEqual(services["backend"]["build"]["args"]["OAW_SOURCE_COMMIT"], ACCEPTED_BACKEND)
+
+
+class ControlTowerProductionImageTests(unittest.TestCase):
+    def test_backend_production_stage_is_packaged_without_reload(self) -> None:
+        dockerfile = BACKEND_DOCKERFILE.read_text(encoding="utf-8")
+        production = re.search(r"(?s)FROM base AS production\n(.*?)(?=\nFROM |\Z)", dockerfile)
+        self.assertIsNotNone(production, "backend/Dockerfile needs a production stage")
+        stage = production.group(1)
+        self.assertIn("COPY database ./database", stage)
+        self.assertIn("COPY packaging/backend_serve.py /opt/openassetwatch/backend_serve.py", stage)
+        self.assertRegex(stage, r"(?m)^USER 10001$")
+        self.assertNotIn("--reload", stage)
+        self.assertIn('LABEL org.opencontainers.image.revision="${OAW_SOURCE_COMMIT}"', stage)
+        development = re.search(r"(?s)FROM base AS development\n(.*)$", dockerfile)
+        self.assertIsNotNone(development, "the development stage must stay last for the existing compose file")
+        self.assertIn("--reload", development.group(1))
+
+    def test_frontend_image_builds_with_the_lockfile_and_runs_next_production_server(self) -> None:
+        dockerfile = FRONTEND_DOCKERFILE.read_text(encoding="utf-8")
+        self.assertRegex(dockerfile, r"(?m)^ARG NODE_IMAGE=node:24-bookworm-slim@sha256:[0-9a-f]{64}$")
+        self.assertIn("pnpm install --frozen-lockfile --ignore-scripts", dockerfile)
+        self.assertIn("pnpm build", dockerfile)
+        self.assertIn('CMD ["node_modules/.bin/next", "start", "--hostname", "0.0.0.0", "--port", "3000"]', dockerfile)
+        self.assertRegex(dockerfile, r"(?m)^USER node$")
+        self.assertIn("NODE_ENV=production", dockerfile)
+        self.assertNotIn("next dev", dockerfile)
+        self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", dockerfile)
+        self.assertIn('LABEL org.opencontainers.image.revision="${OAW_SOURCE_COMMIT}"', dockerfile)
+
+    def test_edge_terminates_tls_and_proxies_only_the_nextjs_service(self) -> None:
+        config = "\n".join(line.split("#", 1)[0] for line in EDGE_CONFIG.read_text(encoding="utf-8").splitlines())
+        self.assertIn("listen 8443 ssl;", config)
+        self.assertIn("ssl_protocols TLSv1.2 TLSv1.3;", config)
+        self.assertEqual(re.findall(r"proxy_pass\s+([^;]+);", config), ["http://frontend:3000"])
+        self.assertNotRegex(config, r"(?m)^\s*(root|alias)\s")
+        self.assertNotIn("backend", config)
+        self.assertIn("ssl_certificate_key /run/secrets/edge_tls_key;", config)
+
+    def test_lab_tls_issues_name_constrained_certificates_with_matching_sans(self) -> None:
+        script = LAB_TLS_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("nameConstraints=critical,permitted;DNS:localhost,permitted;DNS:backend", script)
+        self.assertIn("subjectAltName=DNS:localhost,IP:127.0.0.1", script)
+        self.assertIn("subjectAltName=DNS:backend", script)
+        self.assertIn("extendedKeyUsage=serverAuth", script)
+        self.assertIn("refusing to replace", script)
+        self.assertIn('rm -f "$work/lab-ca.key"', script)
+
+
+class ControlTowerBackendLauncherTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.launcher = _load_module(BACKEND_LAUNCHER, "oaw_backend_serve_under_test")
+
+    def _secrets(self, root: Path, **overrides: str) -> Path:
+        values = {"postgres_password": "p" * 32, "admin_token": "a" * 40, "collector_token": "c" * 40}
+        values.update(overrides)
+        for name, value in values.items():
+            (root / name).write_text(value + "\n", encoding="utf-8")
+        return root
+
+    def test_environment_is_built_from_secret_files_with_an_encoded_database_password(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self._secrets(Path(temporary), postgres_password="p@ss/word:" + "x" * 24)
+            environment = {"OPENASSETWATCH_TRUSTED_ORIGINS": "https://localhost:8443"}
+            self.launcher.configure_environment(environment, secrets_dir=root)
+        self.assertEqual(
+            environment["DATABASE_URL"],
+            "postgresql+psycopg2://openassetwatch:p%40ss%2Fword%3A" + "x" * 24 + "@postgres:5432/openassetwatch",
+        )
+        self.assertEqual(environment["OPENASSETWATCH_ADMIN_TOKEN"], "a" * 40)
+        self.assertEqual(environment["OPENASSETWATCH_COLLECTOR_TOKEN"], "c" * 40)
+
+    def test_missing_short_or_shared_secrets_are_refused_without_echoing_values(self) -> None:
+        cases = {
+            "missing": None,
+            "short": "short-value",
+            "shared": "p" * 32,
+        }
+        for label, admin in cases.items():
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as temporary:
+                root = self._secrets(Path(temporary))
+                if admin is None:
+                    (root / "admin_token").unlink()
+                else:
+                    (root / "admin_token").write_text(admin, encoding="utf-8")
+                with self.assertRaises(SystemExit) as raised:
+                    self.launcher.configure_environment(
+                        {"OPENASSETWATCH_TRUSTED_ORIGINS": "https://localhost:8443"}, secrets_dir=root)
+                self.assertNotIn("p" * 32, str(raised.exception.code))
+                self.assertIn("admin_token", str(raised.exception.code))
+
+    def test_trusted_origins_must_be_exact_https_origins(self) -> None:
+        for value in ("", "http://localhost:8443", "https://localhost:8443/", "https://*.example",
+                      "https://localhost:8443,http://127.0.0.1:8080"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as temporary:
+                root = self._secrets(Path(temporary))
+                with self.assertRaises(SystemExit):
+                    self.launcher.configure_environment({"OPENASSETWATCH_TRUSTED_ORIGINS": value},
+                                                        secrets_dir=root)
+
+    def test_database_url_supplied_by_environment_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = self._secrets(Path(temporary))
+            with self.assertRaises(SystemExit):
+                self.launcher.configure_environment(
+                    {"OPENASSETWATCH_TRUSTED_ORIGINS": "https://localhost:8443", "DATABASE_URL": "x"},
+                    secrets_dir=root)
+
+
+class ControlTowerStageTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.stage = _load_module(STAGE_SCRIPT, "oaw_control_tower_stage_under_test")
+
+    def test_rejects_abbreviated_or_unknown_revisions(self) -> None:
+        for value in ("8000967", "HEAD", "z" * 40, "1" * 40):
+            with self.subTest(value=value):
+                with self.assertRaises(self.stage.StageError):
+                    self.stage.resolve_commit(REPO_ROOT, value)
+
+    def test_output_directory_must_be_new_and_outside_the_repository(self) -> None:
+        with self.assertRaises(self.stage.StageError):
+            self.stage.check_output_directory(REPO_ROOT, REPO_ROOT / "stage")
+        with tempfile.TemporaryDirectory() as temporary:
+            (Path(temporary) / "existing").mkdir()
+            (Path(temporary) / "existing" / "file").write_text("x", encoding="utf-8")
+            with self.assertRaises(self.stage.StageError):
+                self.stage.check_output_directory(REPO_ROOT, Path(temporary) / "existing")
+
+    def test_stages_accepted_revisions_with_provenance_and_nextjs_guard(self) -> None:
+        try:
+            self.stage.resolve_commit(REPO_ROOT, ACCEPTED_FRONTEND)
+        except self.stage.StageError:
+            self.skipTest("accepted frontend revision is not present in this clone")
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary) / "stage"
+            record = self.stage.stage(REPO_ROOT, backend_commit=ACCEPTED_BACKEND,
+                                      frontend_commit=ACCEPTED_FRONTEND, packaging_commit=None,
+                                      expected_frontend_tree=ACCEPTED_FRONTEND_SUBTREE, output=output)
+            self.assertEqual(record["frontend"]["subtree"], ACCEPTED_FRONTEND_SUBTREE)
+            self.assertEqual(record["backend"]["commit"], ACCEPTED_BACKEND)
+            self.assertEqual(record["packaging"]["source"], "worktree")
+            self.assertTrue((output / "frontend" / "app" / "api" / "operator" / "[operation]" / "route.ts").is_file())
+            self.assertTrue((output / "backend" / "app" / "schema_migrations.py").is_file())
+            self.assertTrue((output / "backend" / "database" / "schema.sql").is_file())
+            self.assertTrue((output / "backend" / "packaging" / "backend_serve.py").is_file())
+            self.assertTrue((output / "frontend" / "Dockerfile").is_file())
+            self.assertFalse((output / "frontend" / "node_modules").exists())
+            build_env = (output / "build.env").read_text(encoding="utf-8")
+            self.assertIn(f"OAW_FRONTEND_COMMIT={ACCEPTED_FRONTEND}", build_env)
+            self.assertIn(f"OAW_FRONTEND_TREE={ACCEPTED_FRONTEND_SUBTREE}", build_env)
+            provenance = json.loads((output / "provenance.json").read_text(encoding="utf-8"))
+            self.assertRegex(provenance["frontend"]["archive_sha256"], r"^[0-9a-f]{64}$")
+            self.assertRegex(provenance["backend"]["app_subtree"], r"^[0-9a-f]{40}$")
+
+    def test_wrong_frontend_subtree_is_refused(self) -> None:
+        try:
+            self.stage.resolve_commit(REPO_ROOT, ACCEPTED_FRONTEND)
+        except self.stage.StageError:
+            self.skipTest("accepted frontend revision is not present in this clone")
+        with tempfile.TemporaryDirectory() as temporary, self.assertRaises(self.stage.StageError):
+            self.stage.stage(REPO_ROOT, backend_commit=ACCEPTED_BACKEND, frontend_commit=ACCEPTED_BACKEND,
+                             packaging_commit=ACCEPTED_BACKEND, expected_frontend_tree=ACCEPTED_FRONTEND_SUBTREE,
+                             output=Path(temporary) / "stage")
 
 
 if __name__ == "__main__":
