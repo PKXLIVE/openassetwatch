@@ -24,7 +24,7 @@ const { h, panels, renderToStaticMarkup } = await import(pathToFileURL(join(fron
 const { readScope } = await import(pathToFileURL(join(frontend, 'lib/dashboard.ts')));
 const cutoff = '2026-11-30T12:00:00.000Z';
 const openedAt = Date.parse('2026-11-30T12:10:00.000Z');
-const sites = ['later', 'empty', 'old', 'boundary'].map(id => ({ site_id: `site-${id}`, name: `Synthetic ${id} site` }));
+const sites = ['later', 'empty', 'old', 'boundary', 'clock'].map(id => ({ site_id: `site-${id}`, name: `Synthetic ${id} site` }));
 const collector = (name, site, seen) => ({ agent_id: name, display_name: name, site_id: `site-${site}`, agent_type: 'endpoint', last_seen_at: seen });
 const agents = [
   collector('Later-only check-in', 'later', '2026-11-30T12:05:00.000Z'),
@@ -34,6 +34,7 @@ const agents = [
   collector('Before boundary', 'boundary', '2026-11-30T11:44:59.999Z'),
   collector('Later-only check-in at boundary site', 'boundary', '2026-11-30T12:05:00.000Z'),
   collector('No recorded check-in', 'boundary', null),
+  collector('After live snapshot', 'clock', new Date(openedAt + 1).toISOString()),
 ];
 const report = { data: 'Synthetic read-only loopback fixtures; production Next build and adapter', clock: { cutoff, openedAt: new Date(openedAt).toISOString(), zone: 'UTC' }, widths: [], errors: [], warnings: [], requests: [], checks: [] };
 let origin;
@@ -158,6 +159,19 @@ try {
     assert.equal(await evaluate('document.activeElement?.matches(".notice a.text-link")'), true, 'Back restores live trigger');
     await shot('overview-after-back');
     report.checks.push({ width, check: 'Live Overview count preserved; keyboard collector health → Reporting → Back restores trigger' });
+
+    await navigate(`${origin}/?site=site-clock`);
+    await waitFor(() => evaluate('document.querySelector(".notice strong")?.textContent === "0 of 1 collectors reporting"'), 'future check-in omitted from Overview count');
+    assert.equal(await evaluate('document.querySelector(".notice span") === null'), true);
+    await focusByTab('.notice a.text-link');
+    await key('Enter', 13); await drawer();
+    assert.equal(await text('dialog.drawer tbody tr td:nth-child(3)'), 'After snapshot');
+    await layout(); await shot('after-snapshot-check-in');
+    await navigate(url('clock', 'reporting', false)); await drawer();
+    assert.equal(await text('dialog.drawer .message'), 'No collectors match this status.');
+    await navigate(url('clock', 'unknown', false)); await drawer();
+    assert.equal(await text('dialog.drawer tbody tr td:nth-child(3)'), 'After snapshot');
+    report.checks.push({ width, check: 'After-snapshot check-in excluded from Overview and Reporting, present in Unknown' });
     report.widths.push(width);
   }
   await delay(350);
