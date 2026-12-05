@@ -60,7 +60,16 @@ pins the list, so a new or moved read fails until it is reviewed.
     one rule for a site reader: a row counts only where the server proved its
     site, and the summary counts exactly what the lists show.
     - Agents: bound identities, active or since revoked, that completed
-      enrollment in that site.
+      enrollment in that site. Stored agent fields are not shown to a site
+      reader, because a shared development sensor check-in can rewrite them.
+      Name, host name, platform, architecture and version come from the
+      agent's latest proven check-in; the name falls back to the agent
+      identifier. Mode follows the agent type. Last seen is the latest proven
+      check-in or bound sensor credential use. Updated is the latest of
+      enrollment, last seen and credential issue, rotation or revocation.
+      Values with no proven source
+      are empty, so a sensor shows no host name or version. The list is
+      ordered by these values. Administrators see the stored fields.
     - Check-ins: those the server accepted with a bound endpoint credential,
       proven by the audit record written at that moment. They stay visible
       after the credential is rotated or the agent revoked.

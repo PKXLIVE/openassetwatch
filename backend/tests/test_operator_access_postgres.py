@@ -1513,6 +1513,99 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         total = self.rows("SELECT COUNT(*) AS n FROM agent_checkins")[0]["n"]
         self.assertEqual(self.body(admin, "/control-tower/summary")["checkin_count"], total)
 
+    def test_site_readers_see_only_proven_agent_fields(self) -> None:
+        """E06: a proven agent's displayed fields and order come only from proven evidence.
+
+        A shared-development sensor check-in may name a bound sensor and
+        rewrite its stored name, version, hostname and freshness; an old
+        stored row may hold anything. For a site reader every agent shows the
+        values of its latest proven check-in (none for a sensor, whose
+        check-ins are never proven), the mode its agent type fixes, its
+        identifier when no proven name exists, and freshness from proven
+        check-ins or its bound credential's last use. Administrators and the
+        machine routes are unchanged.
+        """
+
+        from app.endpoint_agent_identity import rotate_agent_credential
+        from app.sensor_identity import create_sensor_enrollment, exchange_sensor_enrollment
+
+        for patcher in (patch("app.sensor_identity.get_engine", return_value=self.database_engine),
+                        patch("app.sensor_identity.ensure_database_schema")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        seeded = self.seed_pipeline()
+        endpoint = seeded["agents"]["site-a"]
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        machine = self.browser(origin=None)
+        enrollment = create_sensor_enrollment(site_id="site-a", requested_sensor_id=None,
+                                              requested_sensor_name="Lobby sensor",
+                                              sensor_type="passive-network-sensor")
+        credential = exchange_sensor_enrollment(enrollment_token=enrollment["enrollment_token"], sensor_id="sensor-a1",
+                                                sensor_name="Lobby sensor", sensor_type="passive-network-sensor",
+                                                sensor_version="1.0.0", platform="linux")["sensor_credential"]
+
+        def sensor_check_in(token: str, name: str, version: str) -> int:
+            return machine.call("POST", "/sensors/check-in", {"site_id": "site-a", "sensor_id": "sensor-a1",
+                                                             "sensor_name": name, "sensor_version": version},
+                                csrf=None, headers={"X-OpenAssetWatch-Collector-Token": token}).status
+
+        self.assertEqual(sensor_check_in(credential, "Lobby sensor", "1.0.0"), 200)  # Bound: proven freshness.
+        proven_seen = self.rows("SELECT MAX(last_used_at) AS at FROM sensor_credentials "
+                                "WHERE sensor_id = 'sensor-a1'")[0]["at"]
+        # A newer bound endpoint check-in, so proven order puts the endpoint first.
+        rotated = rotate_agent_credential(endpoint, actor="fixture")["agent_credential"]
+        self.assertEqual(machine.call("POST", "/agents/check-in", {
+            "agent_version": "0.1.0", "platform": "linux", "architecture": "amd64", "hostname": "host-a",
+            "health": "healthy", "observed_at": datetime.now(timezone.utc).isoformat()}, csrf=None,
+            headers={"X-OpenAssetWatch-Agent-Credential": rotated}).status, 200)
+        # The shared development token names the bound sensor; the machine route still accepts it.
+        shared = "fixture-shared-development-token"
+        with patch.dict(os.environ, {"OPENASSETWATCH_COLLECTOR_TOKEN": shared}):
+            self.assertEqual(sensor_check_in(shared, "spoofed-name", "6.6.6"), 200)
+        self.assertEqual(self.rows("SELECT display_name, version FROM agent_enrollments WHERE agent_id = 'sensor-a1'"),
+                         [{"display_name": "spoofed-name", "version": "6.6.6"}])
+        # An old stored row with values no proven writer set, and a freshness in the future.
+        with self.database_engine.begin() as connection:
+            connection.execute(text(
+                "UPDATE agent_enrollments SET display_name = 'old-stored-name', hostname = 'old-host.example.test', "
+                "version = '0.0.1', mode = 'old-mode', last_seen_at = NOW() + INTERVAL '1 day', "
+                "updated_at = NOW() + INTERVAL '1 day' WHERE agent_id = 'sensor-a1'"))
+            connection.execute(text(
+                "UPDATE agent_enrollments SET display_name = 'old-endpoint-name', hostname = 'old-endpoint-host', "
+                "platform = 'old-platform', architecture = 'old-arch', version = '9.9.9', mode = 'old-endpoint-mode', "
+                "last_seen_at = NOW() + INTERVAL '2 days' WHERE agent_id = :agent"), {"agent": endpoint})
+        proven_check_in = self.rows("SELECT received_at FROM agent_checkins WHERE agent_id = :agent "
+                                    "ORDER BY received_at DESC LIMIT 1", agent=endpoint)[0]["received_at"]
+
+        listed = self.body(alice, "/agents")["agents"]
+        self.assertEqual([row["agent_id"] for row in listed], [endpoint, "sensor-a1"])
+        endpoint_row, sensor_row = listed
+        fields = ("display_name", "hostname", "platform", "architecture", "version", "mode")
+        self.assertEqual({key: endpoint_row[key] for key in fields},
+                         {"display_name": "host-a", "hostname": "host-a", "platform": "linux",
+                          "architecture": "amd64", "version": "0.1.0", "mode": "endpoint-inventory"})
+        self.assertEqual(datetime.fromisoformat(endpoint_row["last_seen_at"]), proven_check_in)
+        self.assertEqual({key: sensor_row[key] for key in fields},
+                         {"display_name": "sensor-a1", "hostname": None, "platform": None, "architecture": None,
+                          "version": None, "mode": "passive-network"})
+        self.assertEqual(datetime.fromisoformat(sensor_row["last_seen_at"]), proven_seen)
+        for row in listed:
+            self.assertLessEqual(datetime.fromisoformat(row["updated_at"]), datetime.now(timezone.utc))
+        for leaked in ("spoofed-name", "6.6.6", "old-stored-name", "old-host", "0.0.1", "old-mode",
+                       "old-endpoint", "old-platform", "old-arch", "9.9.9"):
+            self.assertNotIn(leaked, json.dumps(listed))
+        self.assertEqual(self.body(alice, "/control-tower/summary")["agent_count"], len(listed))
+
+        # The administrator reads the stored rows exactly as before, in stored order.
+        stored = {row["agent_id"]: row for row in self.body(admin, "/agents")["agents"]}
+        self.assertEqual((stored["sensor-a1"]["display_name"], stored["sensor-a1"]["version"],
+                          stored["sensor-a1"]["hostname"], stored["sensor-a1"]["mode"]),
+                         ("old-stored-name", "0.0.1", "old-host.example.test", "old-mode"))
+        self.assertEqual((stored[endpoint]["display_name"], stored[endpoint]["version"]),
+                         ("old-endpoint-name", "9.9.9"))
+        self.assertEqual(list(stored)[:2], [endpoint, "sensor-a1"])
+
     def ingest_host(self, site: str, host: str, packages: tuple[tuple[str, str], ...]) -> None:
         """A newer bound observation in one site, through the production write path and its evaluation."""
 

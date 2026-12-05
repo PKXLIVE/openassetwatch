@@ -1787,20 +1787,57 @@ PROVEN_CHECKIN_SITE = """EXISTS (
                   AND pc.created_at = ck.received_at)"""
 
 
-def list_agent_enrollments(
-    limit: int | None = None,
-    *,
-    site_id: str | None = None,
-    authorized_sites: tuple[str, ...] | None = None,
-) -> list[dict[str, Any]]:
-    if authorized_sites == ():
-        return []
-    ensure_database_schema()
-    grant_clause = "" if authorized_sites is None else " AND a.site_id IN :authorized_sites AND " + PROVEN_AGENT_SITE
-    limit_clause = "\n        LIMIT :limit" if limit is not None else ""
-    statement = text(
-        """
-        SELECT
+# A site reader's view of an agent's descriptive fields. Stored enrollment
+# fields can be rewritten by a shared-development sensor check-in, and an old
+# stored row can hold anything, so for a site reader every displayed value
+# comes from server-proven evidence instead: the agent's latest proven
+# check-in, the mode its agent type fixes, and freshness from proven
+# check-ins or the bound sensor credential's last use. A value with no proven
+# source is withheld (NULL); the name falls back to the agent identifier.
+# Ordering uses the same values.
+PROVEN_AGENT_FIELDS = """
+            a.agent_id,
+            a.site_id,
+            COALESCE(proven.hostname, a.agent_id) AS display_name,
+            a.agent_type,
+            proven.platform,
+            proven.architecture,
+            proven.version,
+            proven.hostname,
+            CASE a.agent_type
+                WHEN 'endpoint-agent' THEN 'endpoint-inventory'
+                WHEN 'network-sensor' THEN 'passive-network'
+            END AS mode,
+            a.created_at,
+            GREATEST(a.created_at, proven.received_at, seen.sensor_last_used_at,
+                     life.credential_changed_at) AS updated_at,
+            GREATEST(proven.received_at, seen.sensor_last_used_at) AS last_seen_at,"""
+
+PROVEN_AGENT_FIELD_JOINS = """
+          LEFT JOIN LATERAL (
+              SELECT ck.version, ck.platform, ck.architecture, ck.hostname, ck.received_at
+              FROM agent_checkins ck
+              WHERE ck.agent_id = a.agent_id AND ck.site_id = a.site_id AND """ + PROVEN_CHECKIN_SITE + """
+              ORDER BY ck.received_at DESC, ck.id DESC
+              LIMIT 1
+          ) proven ON TRUE
+          LEFT JOIN LATERAL (
+              SELECT MAX(sc.last_used_at) AS sensor_last_used_at
+              FROM sensor_credentials sc
+              WHERE a.agent_type = 'network-sensor' AND sc.sensor_id = a.agent_id AND sc.site_id = a.site_id
+          ) seen ON TRUE
+          LEFT JOIN LATERAL (
+              SELECT MAX(GREATEST(lc.created_at, lc.rotated_at, lc.revoked_at)) AS credential_changed_at
+              FROM (
+                  SELECT created_at, rotated_at, revoked_at FROM endpoint_agent_credentials
+                  WHERE agent_id = a.agent_id AND site_id = a.site_id
+                  UNION ALL
+                  SELECT created_at, rotated_at, revoked_at FROM sensor_credentials
+                  WHERE sensor_id = a.agent_id AND site_id = a.site_id
+              ) lc
+          ) life ON TRUE"""
+
+STORED_AGENT_FIELDS = """
             a.agent_id,
             a.site_id,
             a.display_name,
@@ -1812,7 +1849,27 @@ def list_agent_enrollments(
             a.mode,
             a.created_at,
             a.updated_at,
-            a.last_seen_at,
+            a.last_seen_at,"""
+
+
+def list_agent_enrollments(
+    limit: int | None = None,
+    *,
+    site_id: str | None = None,
+    authorized_sites: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    if authorized_sites == ():
+        return []
+    ensure_database_schema()
+    scoped = authorized_sites is not None
+    grant_clause = "" if not scoped else " AND a.site_id IN :authorized_sites AND " + PROVEN_AGENT_SITE
+    limit_clause = "\n        LIMIT :limit" if limit is not None else ""
+    statement = text(
+        """
+        SELECT * FROM (
+        SELECT"""
+        + (PROVEN_AGENT_FIELDS if scoped else STORED_AGENT_FIELDS)
+        + """
             a.identity_status,
             c.credential_id,
             c.credential_status,
@@ -1879,12 +1936,15 @@ def list_agent_enrollments(
                            ccs.collection_source_id
                   LIMIT 32
               ) bounded
-          ) ss ON TRUE
+          ) ss ON TRUE"""
+        + (PROVEN_AGENT_FIELD_JOINS if scoped else "")
+        + """
           WHERE (CAST(:site_id AS TEXT) IS NULL OR a.site_id = :site_id)
         """
         + grant_clause
         + """
-          ORDER BY a.last_seen_at DESC NULLS LAST, a.updated_at DESC, a.agent_id ASC
+        ) listed
+          ORDER BY listed.last_seen_at DESC NULLS LAST, listed.updated_at DESC, listed.agent_id ASC
         """
         + limit_clause
     )
