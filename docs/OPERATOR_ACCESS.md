@@ -56,11 +56,19 @@ pins the list, so a new or moved read fails until it is reviewed.
     submissions never qualify, so a site reader gets the published `404`.
     Legacy asset rows are merged across sites. An administrator reads all
     of them.
-  - Control Tower assets and summary: a site reader sees an asset only when
-    its current authority came from a credential bound to that asset's site.
-    Summary counters count only active bound agents, check-ins from those
-    agents in their own site, and those assets. Legacy and unauthenticated
-    observations name their own site, so only administrators see them there.
+  - Agents, check-ins, Control Tower assets and the Control Tower summary use
+    one rule for a site reader: a row counts only where the server proved its
+    site, and the summary counts exactly what the lists show.
+    - Agents: bound identities, active or since revoked, that completed
+      enrollment in that site.
+    - Check-ins: those the server accepted with a bound endpoint credential,
+      proven by the audit record written at that moment. They stay visible
+      after the credential is rotated or the agent revoked.
+    - Assets: those whose current authority came from a credential bound to
+      the asset's site.
+    - Withheld: legacy and unauthenticated observations, and sensor
+      check-ins, which the shared development token can also write for any
+      site. Administrators see every row.
   - Vulnerability reads return only the published match fields; internal
     enrichment is not sent.
 - **Administrator reads:** endpoint-agent and sensor identity reads need

@@ -1390,7 +1390,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         for path in ("/findings?site_id=site-a", "/components?site_id=site-a", "/risk/sites/site-a"):
             self.assertEqual(self.body(alice, path), self.body(dana, path))
 
-    def test_legacy_site_claims_do_not_reach_a_site_readers_control_tower(self) -> None:
+    def test_legacy_site_claims_do_not_reach_a_site_readers_control_tower(self) -> None:  # E14, E16 (and E06, E15 below)
         """E14 and E16: a legacy observation names its own site, so it never enters a site reader's view.
 
         Site A holds one bound host. A legacy collector then claims site A for a
@@ -1443,6 +1443,75 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(self.body(alice, "/control-tower/summary"), summary_before)
         for leaked in ("legacy-device", "10.66.0.8", "10.66.0.9", "10.66.0.10", "02:00:00:66", "legacy-agent"):
             self.assertNotIn(leaked, json.dumps(assets_after))
+        self.check_agents_and_check_ins_keep_proven_history(admin, alice, machine, collector_token)
+
+    def check_agents_and_check_ins_keep_proven_history(self, admin: Browser, alice: Browser, machine: Browser,
+                                                       collector_token: str) -> None:
+        """E06, E15 and E16: agents, check-ins and their counters count only what the server proved.
+
+        A check-in is proven by the audit record the server wrote when it
+        accepted that check-in with a bound credential, so it stays visible
+        after the credential is rotated and the agent revoked. A legacy
+        check-in, and a sensor check-in sent with the shared development
+        token, name their own site and agent: they are withheld. Site B's
+        proven rows are foreign to the site A reader.
+        """
+
+        from app.endpoint_agent_identity import revoke_agent, rotate_agent_credential
+
+        # The sensor module binds its own engine at import; point it at this test's database.
+        for patcher in (patch("app.sensor_identity.get_engine", return_value=self.database_engine),
+                        patch("app.sensor_identity.ensure_database_schema")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        agents = {row["site_id"]: row["agent_id"] for row in self.rows(
+            "SELECT site_id, agent_id FROM agent_enrollments WHERE identity_status = 'active'")}
+        with patch.dict(os.environ, {"OPENASSETWATCH_COLLECTOR_TOKEN": collector_token}):
+            reply = machine.call("POST", "/sensors/check-in", {"site_id": "site-a", "sensor_id": "sensor-claimer",
+                                                               "sensor_name": "Claimed sensor"}, csrf=None,
+                                 headers={"X-OpenAssetWatch-Collector-Token": collector_token})
+            self.assertEqual(reply.status, 200, reply.body)
+        reply = machine.call("POST", "/agents/check-in", {"site_id": "site-a", "hostname": "anonymous.example.test"},
+                             csrf=None)
+        self.assertEqual(reply.status, 200, reply.body)
+
+        def bound_check_in(credential: str) -> int:
+            body = {"agent_version": "0.1.0", "platform": "linux", "architecture": "amd64", "hostname": "host-a",
+                    "health": "healthy", "observed_at": datetime.now(timezone.utc).isoformat()}
+            return machine.call("POST", "/agents/check-in", body, csrf=None,
+                                headers={"X-OpenAssetWatch-Agent-Credential": credential}).status
+
+        # Rotate, check in with the new credential, then revoke: history stays, new check-ins stop.
+        rotated = rotate_agent_credential(agents["site-a"], actor="fixture")["agent_credential"]
+        self.assertEqual(bound_check_in(rotated), 200)
+        proven = self.rows("SELECT id, agent_id FROM agent_checkins WHERE site_id = 'site-a' "
+                           "AND agent_id = :agent ORDER BY received_at DESC, id DESC", agent=agents["site-a"])
+        self.assertEqual(len(proven), 2)
+        before_revoke = self.body(alice, "/control-tower/check-ins")
+        revoke_agent(agents["site-a"], actor="fixture")
+        self.assertEqual(bound_check_in(rotated), 401)
+
+        check_ins = self.body(alice, "/control-tower/check-ins")
+        self.assertEqual([(row["id"], row["agent_id"]) for row in check_ins["check_ins"]],
+                         [(row["id"], row["agent_id"]) for row in proven])
+        self.assertEqual(check_ins, before_revoke)
+        listed = self.body(alice, "/agents")["agents"]
+        self.assertEqual([(row["agent_id"], row["identity_status"]) for row in listed],
+                         [(agents["site-a"], "revoked")])
+        summary = self.body(alice, "/control-tower/summary")
+        self.assertEqual((summary["agent_count"], summary["checkin_count"]), (len(listed), len(proven)))
+        self.assertEqual(summary["site_count"], 1)
+        for leaked in ("legacy-agent", "sensor-claimer", "anonymous.example.test", agents["site-b"]):
+            self.assertNotIn(leaked, json.dumps([check_ins, listed]))
+
+        # The administrator's view is unchanged: every row, proven or not.
+        admin_agents = {row["agent_id"] for row in self.body(admin, "/agents")["agents"]}
+        self.assertTrue({agents["site-a"], agents["site-b"], "legacy-agent-claimer"} <= admin_agents, admin_agents)
+        admin_check_ins = {row["agent_id"] for row in self.body(admin, "/control-tower/check-ins?limit=100")["check_ins"]}
+        self.assertTrue({agents["site-a"], agents["site-b"], "legacy-agent-claimer", "sensor-claimer", None}
+                        <= admin_check_ins, admin_check_ins)
+        total = self.rows("SELECT COUNT(*) AS n FROM agent_checkins")[0]["n"]
+        self.assertEqual(self.body(admin, "/control-tower/summary")["checkin_count"], total)
 
     def ingest_host(self, site: str, host: str, packages: tuple[tuple[str, str], ...]) -> None:
         """A newer bound observation in one site, through the production write path and its evaluation."""

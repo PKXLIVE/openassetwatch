@@ -1761,6 +1761,32 @@ def create_agent_enrollment(
     return dict(row)
 
 
+# Site readers see agents and check-ins only where the server proved the site.
+# An agent is proven when it is a bound identity, active or since revoked, that
+# completed enrollment in its own site. A check-in is proven by the audit record
+# written when the server accepted it with a bound endpoint credential, so it
+# stays visible after that credential is rotated or the agent revoked. Legacy
+# check-ins, and sensor check-ins (the shared development token can also write
+# them for any site and sensor), carry no such record and are withheld.
+PROVEN_AGENT_SITE = """(
+                a.identity_status IN ('active', 'revoked')
+                AND (
+                    (a.agent_type = 'endpoint-agent' AND EXISTS (
+                        SELECT 1 FROM endpoint_agent_identity_audit_events pe
+                        WHERE pe.event_type = 'enrollment_completed' AND pe.outcome = 'success'
+                          AND pe.agent_id = a.agent_id AND pe.site_id = a.site_id))
+                    OR (a.agent_type = 'network-sensor' AND EXISTS (
+                        SELECT 1 FROM sensor_identity_audit_events pe
+                        WHERE pe.event_type = 'enrollment_completed' AND pe.outcome = 'success'
+                          AND pe.sensor_id = a.agent_id AND pe.site_id = a.site_id))))"""
+
+PROVEN_CHECKIN_SITE = """EXISTS (
+                SELECT 1 FROM endpoint_agent_identity_audit_events pc
+                WHERE pc.event_type = 'check_in_accepted' AND pc.outcome = 'success'
+                  AND pc.agent_id = ck.agent_id AND pc.site_id = ck.site_id
+                  AND pc.created_at = ck.received_at)"""
+
+
 def list_agent_enrollments(
     limit: int | None = None,
     *,
@@ -1770,7 +1796,7 @@ def list_agent_enrollments(
     if authorized_sites == ():
         return []
     ensure_database_schema()
-    grant_clause = "" if authorized_sites is None else " AND a.site_id IN :authorized_sites"
+    grant_clause = "" if authorized_sites is None else " AND a.site_id IN :authorized_sites AND " + PROVEN_AGENT_SITE
     limit_clause = "\n        LIMIT :limit" if limit is not None else ""
     statement = text(
         """
@@ -2889,20 +2915,21 @@ def list_agent_checkins(limit: int = 25, *, authorized_sites: tuple[str, ...] | 
     statement = text(
         """
         SELECT
-            id,
-            site_id,
-            agent_id,
-            version,
-            platform,
-            architecture,
-            hostname,
-            mode,
-            checked_in_at,
-            received_at,
-            created_at
-        FROM agent_checkins
-        WHERE CAST(:sites AS text[]) IS NULL OR site_id = ANY(CAST(:sites AS text[]))
-        ORDER BY received_at DESC, id DESC
+            ck.id,
+            ck.site_id,
+            ck.agent_id,
+            ck.version,
+            ck.platform,
+            ck.architecture,
+            ck.hostname,
+            ck.mode,
+            ck.checked_in_at,
+            ck.received_at,
+            ck.created_at
+        FROM agent_checkins ck
+        WHERE CAST(:sites AS text[]) IS NULL OR (
+            ck.site_id = ANY(CAST(:sites AS text[])) AND """ + PROVEN_CHECKIN_SITE + """)
+        ORDER BY ck.received_at DESC, ck.id DESC
         LIMIT :limit
         """
     )
@@ -3157,9 +3184,9 @@ def record_ai_advisor_run(
 def control_tower_summary(*, authorized_sites: tuple[str, ...] | None = None) -> dict[str, int]:
     """Counts for the Control Tower.
 
-    For a site reader every counter comes from proven site bindings only:
-    active bound agents, check-ins from those agents in their own site, and
-    assets whose current authority is a credential bound to their site.
+    For a site reader every counter uses the same proof as its list: proven
+    agents and check-ins (see ``PROVEN_AGENT_SITE`` and ``PROVEN_CHECKIN_SITE``)
+    and assets whose current authority is a credential bound to their site.
     Legacy claims are counted for administrators only.
     """
 
@@ -3180,12 +3207,10 @@ def control_tower_summary(*, authorized_sites: tuple[str, ...] | None = None) ->
             """
             SELECT
                 (SELECT COUNT(*) FROM sites WHERE site_id = ANY(CAST(:sites AS text[]))) AS site_count,
-                (SELECT COUNT(*) FROM agent_enrollments
-                  WHERE site_id = ANY(CAST(:sites AS text[])) AND identity_status = 'active') AS agent_count,
+                (SELECT COUNT(*) FROM agent_enrollments a
+                  WHERE a.site_id = ANY(CAST(:sites AS text[])) AND """ + PROVEN_AGENT_SITE + """) AS agent_count,
                 (SELECT COUNT(*) FROM agent_checkins ck
-                   JOIN agent_enrollments ae
-                     ON ae.agent_id = ck.agent_id AND ae.site_id = ck.site_id AND ae.identity_status = 'active'
-                  WHERE ck.site_id = ANY(CAST(:sites AS text[]))) AS checkin_count,
+                  WHERE ck.site_id = ANY(CAST(:sites AS text[])) AND """ + PROVEN_CHECKIN_SITE + """) AS checkin_count,
                 (SELECT COUNT(*) FROM control_tower_assets cta
                   WHERE cta.site_id = ANY(CAST(:sites AS text[])) AND """ + VERIFIED_ASSET_SITE + """) AS asset_count,
                 (SELECT COALESCE(SUM(cta.evidence_count), 0) FROM control_tower_assets cta
