@@ -11,11 +11,14 @@ execution, or self-update.
 
 ## Local Architecture
 
-The local Docker Compose stack runs:
+The local Docker Compose stack (`docker-compose.yml`, for development) runs:
 
 - `backend`: FastAPI Control Tower API on `http://localhost:8000`
 - `web`: static Control Tower dashboard on `http://localhost:8080`
 - `postgres`: PostgreSQL persistence, bound to `127.0.0.1:5432`
+
+For an authenticated, production-style local installation, use
+[Production-Style Local Operator Deployment](#production-style-local-operator-deployment).
 
 The hub-and-spoke AI showcase and future sensor contract are described in
 `docs/architecture/hub-spoke-ai-showcase.md`.
@@ -163,6 +166,276 @@ curl.exe http://127.0.0.1:8000/api/v1/sites
 curl.exe http://127.0.0.1:8000/api/v1/agents
 curl.exe http://127.0.0.1:8080
 ```
+
+## Production-Style Local Operator Deployment
+
+**Status: implemented for one host with loopback-only access.** Shared,
+multi-host and internet-facing deployments are not validated.
+`docker-compose.control-tower.yml` is the single entry point. It runs the
+complete production pair as the dedicated Compose project
+`oaw-local-operator`:
+
+| Service | Role | Reachable from |
+| --- | --- | --- |
+| `postgres` | PostgreSQL 16 with the named volume `postgres_data` | the internal `data` network only |
+| `backend-migrate` | One-shot reviewed schema migration (`app.schema_migrations migrate`) | runs, then exits |
+| `backend` | FastAPI without reload, on a single HTTPS listener (`8443`). It has no plaintext listener and is never published to the host. | private `app` network only |
+| `frontend` | Next.js production server (`next start`) on `3000` | private `app` network |
+| `edge` | Browser entry point: TLS, forwards everything to `frontend:3000` | `https://localhost:${OAW_EDGE_PORT:-8443}` |
+| `edge` | Agent ingress: TLS, forwards only the endpoint-agent machine routes to the backend | `https://localhost:${OAW_AGENT_PORT:-18443}` |
+
+Startup order uses the existing readiness paths:
+1. PostgreSQL passes `pg_isready`.
+2. Migrations complete.
+3. The backend's `/ready` returns `200`.
+4. The frontend's `/api/ready` returns `200`.
+5. The entry point starts.
+
+Nothing is bind-mounted from the source tree except the read-only proxy
+configuration. The images carry the application and its migration SQL. The
+backend image also carries `database/schema.sql`, the non-executable
+reference manifest. The development stack in `docker-compose.yml`, including
+its static `web` service, is unchanged. The entry point routes only to the
+Next.js application.
+
+### Security model
+
+- **Secrets:**
+  - Secrets live in files in a private directory outside the clone, mounted
+    as Compose secrets.
+  - Required: `postgres_password`, `backend_database_password`,
+    `admin_token`, `collector_token`, `backend_tls_key` and `edge_tls_key`.
+  - Compose mounts each file with its host owner and mode, so every file
+    belongs to the one identity that reads it, mode `0400` (see step 1).
+  - The backend launcher (`docker/control-tower/backend_serve.py`) builds
+    `DATABASE_URL` and the service tokens in-process. No secret is in the
+    Compose file, an image layer, a command line or the container
+    configuration.
+  - The launcher refuses to start if a secret is missing, shorter than 24
+    characters or reused, or if `DATABASE_URL` is supplied directly.
+- **Browser origin:**
+  - `https://localhost:${OAW_EDGE_PORT}`, the exact value of
+    `OPENASSETWATCH_TRUSTED_ORIGINS`.
+  - The session and login cookies keep their `__Host-` prefix, `Secure`,
+    `HttpOnly` and `SameSite=Strict` attributes.
+- **Backend origin:**
+  - `OAW_API_ORIGIN=https://backend:8443` is fixed.
+  - The frontend trusts the lab certificate authority through
+    `NODE_EXTRA_CA_CERTS`, in its own process only.
+  - Certificate validation is never disabled.
+  - The frontend's operator and dashboard bridges are used unchanged.
+- **Lab certificate authority:**
+  - Its name constraints permit only `localhost`, `127.0.0.1` and `backend`.
+  - Its private key is deleted after the two server certificates are issued.
+  - It is never added to an operating-system trust store.
+- **Backend API:** private. Its one listener is HTTPS. Operator,
+  administrator and site routes are reachable only through the frontend
+  bridges or from inside the private network.
+- **Agent ingress:**
+  - The edge's second TLS listener forwards exactly four routes:
+    - `POST /api/v1/agents/enroll`;
+    - `POST /api/v1/agents/check-in`;
+    - `POST /api/v1/agents/inventory`;
+    - `GET /health`.
+  - Every other path and method returns `404` or `403` at the edge,
+    including operator, administrator and site routes and unauthenticated
+    collection routes.
+  - Check-in and inventory must present an endpoint-agent credential in
+    `X-OpenAssetWatch-Agent-Credential`; without one the edge answers `401`.
+    Credential-less legacy check-in is therefore not accepted at this entry
+    point, although the backend still supports it on the private network.
+  - The backend validates every presented credential and enforces each
+    route's own authentication. Enrollment presents its one-time token and
+    is unchanged.
+  - The edge strips cookies, `Authorization`, `Origin`, the administrator
+    token and CSRF headers before forwarding.
+  - It verifies the backend certificate against the lab authority for the
+    name `backend`.
+  - Agents verify the ingress certificate, which is valid for `localhost`
+    and `127.0.0.1`.
+
+### Prerequisites
+
+- Docker Engine with Compose v2.24 or later (repeated `--env-file`).
+- A clone that contains the accepted backend and frontend commits. In a
+  clean clone, fetch the branches that contain them; `git cat-file -t <id>`
+  must print `commit` for both.
+- OpenSSL 3. Alternatively, use the pinned PostgreSQL image below, which
+  includes it, with networking disabled.
+- Go, for the endpoint-agent steps.
+
+### 1. Private directories, secrets and certificates
+
+Create the private directories outside the clone and restrict them to the
+operator account. Examples use `$OAW_PRIVATE`.
+
+```bash
+umask 077
+mkdir -p "$OAW_PRIVATE/secrets" "$OAW_PRIVATE/tls"
+docker run --rm --network none \
+  -v "$OAW_PRIVATE/secrets:/out" -v "$PWD/docker/control-tower/lab_secrets.sh:/lab_secrets.sh:ro" \
+  postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae sh /lab_secrets.sh /out
+docker run --rm --network none \
+  -v "$OAW_PRIVATE/tls:/out" -v "$PWD/docker/control-tower/lab_tls.sh:/lab_tls.sh:ro" \
+  postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae sh /lab_tls.sh /out
+mv "$OAW_PRIVATE/tls/edge_tls_key" "$OAW_PRIVATE/tls/backend_tls_key" "$OAW_PRIVATE/secrets/"
+```
+
+Docker bind-mounts secret files with their host owner and mode; Compose
+ignores `uid`, `gid` and `mode` for file secrets. Each file therefore belongs
+to the one identity that reads it, and no file is group- or world-readable:
+
+| File | Owner | Mode | Read by |
+| --- | --- | --- | --- |
+| `postgres_password` | `postgres` (UID 999 in the pinned image) | `0400` | `postgres` |
+| `backend_database_password` (same value; mounted as `postgres_password`) | UID `10001` | `0400` | `backend`, `backend-migrate` |
+| `admin_token`, `collector_token` | UID `10001` | `0400` | `backend`, `backend-migrate` |
+| `backend_tls_key` | UID `10001` | `0600` | `backend` |
+| `edge_tls_key` | `root` | `0600` | `edge` (the nginx master process reads it as root) |
+
+`lab_secrets.sh` generates the values inside the container and sets this
+ownership. It never prints a value and refuses to replace existing files.
+`lab_tls.sh` prints the lab authority's SHA-256 fingerprint; record it. It
+gives `backend_tls_key` to UID `10001`. Both scripts need root in the
+container only, not on the host.
+
+After provisioning, the installer account cannot read the secret values. That
+is intended: the administrator token is used from inside the backend
+container (step 5). The directory itself stays `0700` and owned by the
+installer, because Docker mounts the individual files. Under rootless Docker,
+container UIDs map to the installer's subordinate IDs, and the same steps
+apply. Docker Desktop's file sharing on Windows and macOS does not apply Linux
+ownership, so validate ownership on a Linux host or a Linux volume.
+
+**Browser trust.** Import `lab-ca.crt` only into the browser profile used for
+this lab. Use the browser's own certificate manager, as a trusted authority
+for websites. Compare the fingerprint before you import it. Never add it to
+the operating-system store, and never bypass a certificate warning. The
+browser can also reach the frontend without this step, but only by accepting
+an untrusted certificate. That path is not supported.
+
+Write a private, non-secret deployment file, `$OAW_PRIVATE/deploy.env`:
+
+```text
+OAW_SECRETS_DIR=<absolute path>/secrets
+OAW_TLS_DIR=<absolute path>/tls
+OAW_EDGE_PORT=8443
+OAW_AGENT_PORT=18443
+```
+
+### 2. Stage the exact sources
+
+Stage the contexts from the clone. This reads Git objects only.
+
+```bash
+python3 -I -B scripts/control_tower_stage.py \
+  --backend-commit <backend commit> --frontend-commit <frontend commit> \
+  --expected-frontend-tree <frontend subtree> --packaging-commit "$(git rev-parse HEAD)" \
+  --output "$OAW_PRIVATE/stage/<name>"
+```
+
+The script refuses:
+- abbreviated or unknown revisions;
+- a frontend whose `frontend/` tree differs from the expected one;
+- a context that is not the Next.js application;
+- an output directory inside the clone, or one that is not empty.
+
+It archives the trees without line-ending conversion. It then adds the
+reviewed packaging files from the packaging commit and writes `build.env`
+and `provenance.json`. Keep `provenance.json` with the deployment record.
+
+### 3. Build, start and check status
+
+```bash
+COMPOSE="docker compose -f docker-compose.control-tower.yml --env-file $OAW_PRIVATE/stage/<name>/build.env --env-file $OAW_PRIVATE/deploy.env"
+$COMPOSE config --quiet
+$COMPOSE build
+$COMPOSE up -d --wait
+$COMPOSE ps
+curl --cacert "$OAW_PRIVATE/tls/lab-ca.crt" https://localhost:8443/api/ready
+curl --cacert "$OAW_PRIVATE/tls/lab-ca.crt" https://localhost:18443/health
+```
+
+- `/api/ready` returns `{"status":"ready"}` through the trusted entry point.
+- `/health` answers through the agent ingress. Other backend paths there
+  return `404`.
+- The backend's own `/ready` is checked by its health check, which verifies
+  the backend certificate. `$COMPOSE ps` shows it as `healthy`.
+- Image labels record the source revision and tree:
+  `org.opencontainers.image.revision` and `org.openassetwatch.source.tree`.
+
+### 4. First administrator and operators
+
+Create the first administrator once, using the existing bootstrap. The
+password is read without echo, or from piped standard input. It is never an
+argument or a variable.
+
+```bash
+$COMPOSE run --rm --no-deps backend bootstrap-admin --username <name> --display-name "<display name>"
+```
+
+A repeated bootstrap refuses while an administrator exists. Sign in at
+`https://localhost:8443`. Create further operators and site grants through
+the administrator access routes in [Operator Access](OPERATOR_ACCESS.md). New
+operators must replace their temporary password at first sign-in.
+
+### 5. Endpoint agent
+
+1. Create the site.
+2. Create a bound enrollment as the administrator. Administrator routes
+   are not published. Call them from inside the private network:
+   - target `POST https://backend:8443/api/v1/admin/agent-enrollments`;
+   - verify the certificate with `lab-ca.crt`;
+   - send the admin token as the `X-OpenAssetWatch-Admin-Token` header, read
+     from the secret file without echoing it.
+
+   `$COMPOSE exec backend` gives a suitable shell, with the token at
+   `/run/secrets/admin_token`. Store the returned one-time token in a
+   protected file.
+3. Enroll the consented lab machine through the agent ingress. The agent
+   verifies the ingress certificate, so it must trust `lab-ca.crt`:
+   - On Linux, point `SSL_CERT_FILE` at it for the agent process only.
+   - Go on Windows and macOS uses only the system store and ignores
+     `SSL_CERT_FILE`. Run the agent from a Linux container, or validate on
+     a Linux host. Never add the lab authority to the system store.
+
+   ```bash
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent enroll --server-url https://localhost:18443 \
+     --enrollment-token-file <token file> --identity-file <state>/identity.json --credential-file <state>/credential.json
+   ```
+
+4. Check in, collect and submit with the same trust:
+
+   ```bash
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent check-in --server-url https://localhost:18443 \
+     --identity-file <state>/identity.json --credential-file <state>/credential.json
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent collect --once --identity-file <state>/identity.json --output <state>/inventory.json
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent submit --file <state>/inventory.json --server-url https://localhost:18443 \
+     --credential-file <state>/credential.json
+   ```
+
+   The Windows helper `scripts/e2e/local_collect_submit.ps1` accepts
+   `-ServerUrl https://localhost:18443`. It needs a host that already trusts
+   the lab authority.
+
+### 6. Stop and restart
+
+```bash
+$COMPOSE stop            # or: $COMPOSE down   (keeps the named volume)
+$COMPOSE up -d --wait
+```
+
+- Restart keeps the migration ledger, operators, grants, agent identity and
+  inventory in the `oaw-local-operator_postgres_data` volume.
+- `backend-migrate` re-verifies the ledger and applies nothing new.
+- The edge reads `docker/control-tower/edge.conf` only when it starts, and
+  `up` does not recreate it when only that file changes. After updating to a
+  packaging commit that changes `edge.conf`, run
+  `$COMPOSE up -d --wait --force-recreate edge`. Then confirm that the
+  running configuration includes the change, for example that check-in
+  without a credential returns `401` at the agent ingress.
+- Never use `down -v`, `down --volumes` or `volume rm` on this project
+  unless you intend to delete the database.
 
 ## Optional Local Demo Seed Data
 
