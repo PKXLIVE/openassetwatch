@@ -14,6 +14,7 @@ type WorkspaceSource = {
   path: string;
   paged?: true;
   requiresSite?: true;
+  siteQuery?: true;
   projection?: { key: string; fields: string[] };
 };
 
@@ -37,10 +38,21 @@ const workspaceSources: Record<string, WorkspaceSource> = {
     path: "/api/v1/hub/sensors",
     projection: { key: "sensors", fields: ["sensor_id", "site_id", "sensor_name", "sensor_status", "last_seen_at"] },
   },
-  "metric-catalog": { path: "/api/v1/metrics/catalog" },
+  "metric-catalog": { path: "/api/v1/metrics/catalog", siteQuery: true },
 };
 
 const noCache = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
+const sessionCookie = "__Host-oaw_session";
+
+// The one operator session the backend authorizes. Any other cookie or header stays behind;
+// a duplicate, empty or malformed session value sends no credential at all.
+function operatorSession(request: Request) {
+  const values = (request.headers.get("Cookie") ?? "").split(";").flatMap(part => {
+    const separator = part.indexOf("=");
+    return separator > 0 && part.slice(0, separator).trim() === sessionCookie ? [part.slice(separator + 1).trim()] : [];
+  });
+  return values.length === 1 && /^[A-Za-z0-9_-]{1,512}$/.test(values[0]) ? `${sessionCookie}=${values[0]}` : undefined;
+}
 
 function projectSiteRows(body: unknown, projection: NonNullable<WorkspaceSource["projection"]>, site: string | null) {
   const source = body && typeof body === "object" ? (body as Record<string, unknown>)[projection.key] : undefined;
@@ -78,6 +90,8 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
     }
     const upstreamUrl = new URL(metricRead ? `/api/v1/metrics/${metricId}` : workspace?.path ?? sources[source as keyof typeof sources], apiOrigin());
     const headers = new Headers({ Accept: "application/json" });
+    const session = operatorSession(request);
+    if (session) headers.set("Cookie", session);
     if (metricRead) {
       const start = query.get("start");
       const end = query.get("end");
@@ -97,7 +111,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
       const rawOffset = query.get("offset") ?? "0";
       const offset = Number(rawOffset);
       const filters = workspaceFilters(source);
-      const baseKeys = workspace.paged ? ["site", "offset"] : workspace.projection ? ["site"] : [];
+      const baseKeys = workspace.paged ? ["site", "offset"] : workspace.projection || workspace.siteQuery ? ["site"] : [];
       if ([...query.keys()].length !== new Set(query.keys()).size
         || [...query].some(([key, value]) => !baseKeys.includes(key) && !filters.some(filter => filter.key === key && filter.values.includes(value)))
         || (workspace.requiresSite && !site)
@@ -105,6 +119,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
         || !/^\d{1,5}$/.test(rawOffset) || offset > maxWorkspaceOffset || offset % workspaceLimit !== 0) {
         return Response.json({ error: "Invalid workspace filters" }, { status: 400, headers: noCache });
       }
+      if (workspace.siteQuery && site) upstreamUrl.searchParams.set("site_id", site);
       if (workspace.paged) {
         if (site) upstreamUrl.searchParams.set("site_id", site);
         upstreamUrl.searchParams.set("limit", String(workspaceLimit));

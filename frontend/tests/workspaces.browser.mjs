@@ -22,6 +22,8 @@ let operatorFixtureEnabled = false;
 let denyFixtureAssetRead = false;
 let operatorFixtureExpired = false;
 let rejectNextFixtureLogin = false;
+let fixtureSessionRevoked = false;
+const bridgeCatalogRequests = [];
 let temporaryPassword = true;
 const initialFixturePassword = "fixture-password";
 const changedFixturePassword = "fixture-new-password";
@@ -78,6 +80,25 @@ async function startFixtureApi() {
     const { pathname: path, searchParams } = new URL(request.url, "http://127.0.0.1");
     if (operatorFixtureEnabled && path.startsWith("/api/v1/auth/")) {
       void operatorFixture(request, path, response).catch(() => { response.writeHead(502); response.end(); });
+      return;
+    }
+    if (path === "/api/v1/metrics/catalog") {
+      // A protected read through the real dashboard bridge: only counts and header names are recorded.
+      bridgeCatalogRequests.push({
+        sites: searchParams.getAll("site_id"),
+        cookieNames: (request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+        extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-openassetwatch-csrf", "x-forwarded-for", "origin"]
+          .filter(name => Object.hasOwn(request.headers, name)),
+      });
+      const active = operatorFixtureEnabled && !operatorFixtureExpired && !fixtureSessionRevoked
+        && request.headers.cookie === "__Host-oaw_session=operator-fixture";
+      const siteId = searchParams.get("site_id");
+      const [status, body] = !active ? [401, { code: operatorFixtureExpired ? "session_expired" : "authentication_required" }]
+        : siteId === null ? [400, { detail: "site_id is required" }]
+        : siteId !== site ? [404, { detail: "site not found" }]
+        : [200, { metrics: [{ metric_id: "work.verified", display_name: "Bridge catalog fixture", version: "1", time_semantics: "window" }] }];
+      response.writeHead(status, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(body));
       return;
     }
     const sources = {
@@ -184,6 +205,7 @@ try {
   const pending = new Map();
   const fixtureQueries = [];
   let savedViewFixtureActive = false;
+  let bridgeCatalogActive = false;
   ws.addEventListener("message", ({ data }) => {
     const message = JSON.parse(data);
     if (message.id) {
@@ -219,6 +241,10 @@ try {
         body = { items: [{ match_id: "fixture-match", advisory_id: `Fixture ${match} matches`,
           site_id: searchParams.get("site"), match_status: match }], total: 1 };
       } else if (source === "metric-catalog") {
+        if (bridgeCatalogActive) {
+          void call("Fetch.continueRequest", { requestId }).catch(() => failures.push("Could not continue bridge catalog request"));
+          return;
+        }
         body = { metrics: [{ metric_id: "work.verified", display_name: "Browser metric fixture", time_semantics: "window" }] };
       } else if (source === "unverified") {
         body = { total: 1, items: [{ finding_id: "Verification fixture", site_id: site, verification_state: "evidence-stale",
@@ -552,6 +578,64 @@ try {
       assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false);
       await call("Page.navigate", { url: `${origin}/workspaces/settings?${new URLSearchParams({ site, tab: "account" })}` });
       await waitFor(() => evaluate('document.querySelector(".operator-settings")?.textContent.includes("Fixture operator")'), "restored active fixture session");
+      bridgeCatalogActive = true;
+      operatorFixtureExpired = false;
+      try {
+        const insights = target => `${origin}/workspaces/insights?${new URLSearchParams({ ...(target ? { site: target } : {}), range: "7d", asOf })}`;
+        const catalogShown = () => evaluate('[...document.querySelectorAll(".workspace-record-link")].some(link => link.textContent === "Bridge catalog fixture")');
+        const refusal = text => evaluate(`document.querySelector(".workspace-access-message")?.textContent.includes(${JSON.stringify(text)}) ?? false`);
+        const chooseSite = target => evaluate(`(() => {
+          const select = document.querySelector(".workspace-site select");
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, ${JSON.stringify(target)});
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        })()`);
+        bridgeCatalogRequests.length = 0;
+        await call("Page.navigate", { url: insights(site) });
+        await waitFor(catalogShown, "signed-in metric catalog through the dashboard bridge");
+        assert.deepEqual(bridgeCatalogRequests.at(-1), { sites: [site], cookieNames: ["__Host-oaw_session"], extraHeaders: [] },
+          "The bridge presents exactly the session cookie and the one selected site.");
+        await activate(".workspace-record-link");
+        await waitFor(() => evaluate('document.querySelector(".workspace-reading")?.textContent.includes("0 findings")'), "bridge catalog drilldown");
+        const drilled = new URL(await evaluate("location.href")).searchParams;
+        assert.deepEqual([drilled.get("site"), drilled.get("range"), drilled.get("asOf")], [site, "7d", asOf]);
+
+        await chooseSite("another-fixture-site");
+        await waitFor(async () => bridgeCatalogRequests.at(-1)?.sites[0] === "another-fixture-site"
+          && await evaluate('Boolean(document.querySelector(".workspace-access-message"))'), "foreign site refusal after a success");
+        assert.equal(await catalogShown(), false, "A preceding success leaves no rows for a denied site.");
+        assert.equal(await evaluate('Boolean(document.querySelector(".workspace-reading, dialog.drawer[open]"))'), false);
+        await evaluate("history.back()");
+        await waitFor(catalogShown, "Back restores the granted site");
+        assert.equal(new URL(await evaluate("location.href")).searchParams.get("site"), site);
+
+        await call("Page.navigate", { url: insights("") });
+        await waitFor(async () => bridgeCatalogRequests.at(-1)?.sites.length === 0
+          && await evaluate('Boolean(document.querySelector(".workspace-access-message"))'), "missing site refusal");
+        assert.equal(await catalogShown(), false, "No site is chosen silently.");
+
+        fixtureSessionRevoked = true;
+        await call("Page.navigate", { url: insights(site) });
+        await waitFor(() => refusal("An operator session is required."), "revoked session refusal");
+        assert.equal(await catalogShown(), false);
+        fixtureSessionRevoked = false;
+
+        operatorFixtureExpired = true;
+        await call("Page.navigate", { url: insights(site) });
+        await waitFor(() => refusal("An operator session is required."), "expired session refusal");
+        assert.equal(await catalogShown(), false);
+        operatorFixtureExpired = false;
+
+        await call("Page.navigate", { url: insights(site) });
+        await waitFor(catalogShown, "catalog after the session is accepted again");
+        assert.ok(bridgeCatalogRequests.every(request => request.extraHeaders.length === 0
+          && request.cookieNames.every(name => name === "__Host-oaw_session")));
+      } finally {
+        bridgeCatalogActive = false;
+        fixtureSessionRevoked = false;
+        operatorFixtureExpired = false;
+      }
+      await call("Page.navigate", { url: `${origin}/workspaces/settings?${new URLSearchParams({ site, tab: "account" })}` });
+      await waitFor(() => evaluate('document.querySelector(".operator-settings")?.textContent.includes("Fixture operator")'), "active fixture session before sign-out");
       await activate('.operator-settings .workspace-controls button:last-of-type:not(:disabled)');
       await activate('dialog .workspace-controls button:first-child');
       await waitFor(() => evaluate('document.querySelector(".operator-settings")?.textContent.includes("Signed out.")'), "fixture cleanup");

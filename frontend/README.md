@@ -29,7 +29,8 @@ or the search launcher to find loaded inventory and open findings in the
 selected scope. The header includes a labeled demonstration inbox and a local
 Account menu. The site selector provides display context for the full inventory
 response. Server-side tenant and site authorization is required before a shared
-deployment. The shell forwards neither browser credentials nor cookies.
+deployment. Dashboard data reads forward only the operator session cookie to
+the fixed backend origin; no other cookie, token or header is forwarded.
 Protected reads link to Account when sign-in is required and to Access when
 permission is denied. The [operator integration guide](OPERATOR_INTEGRATION.md)
 summarizes the accepted contracts and checkpoint boundaries. The [deployment readiness guide](DEPLOYMENT_READINESS.md)
