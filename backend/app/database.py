@@ -482,6 +482,14 @@ def save_inventory_submission(
 
 
 def latest_inventory_submission(*, authorized_sites: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+    """The newest legacy collector submission. With ``authorized_sites``, only a verified one.
+
+    A legacy submission's site comes from the reporter's own deployment claim,
+    so a mapping to a site does not prove the site sent it. A site reader sees
+    a submission only when its source holds a bound credential for that site;
+    otherwise the result is the published empty one.
+    """
+
     ensure_database_schema()
     statement = text(
         """
@@ -512,7 +520,8 @@ def latest_inventory_submission(*, authorized_sites: tuple[str, ...] | None = No
         LEFT JOIN canonical_ingestion_sources src
           ON src.source_id = c.source_id
         WHERE CAST(:sites AS text[]) IS NULL
-           OR (m.mapping_status = 'mapped-on-ingest' AND c.site_id = ANY(CAST(:sites AS text[])))
+           OR (m.mapping_status = 'mapped-on-ingest' AND c.site_id = ANY(CAST(:sites AS text[]))
+               AND src.authentication_class = 'bound-credential' AND src.site_id = c.site_id)
         ORDER BY s.received_at DESC, s.id DESC
         LIMIT 1
         """
@@ -1140,31 +1149,17 @@ def upsert_collector_metadata(
 
 
 def list_collectors(*, authorized_sites: Sequence[str] | None = None) -> list[dict[str, Any]]:
-    """Legacy collector rows. With ``authorized_sites``, only demonstrably owned ones.
+    """Legacy collector rows, for an administrator only.
 
-    A collector row merges every submission it sent, so it is shown to a site
-    reader only when it sent at least one submission and each of them was
-    mapped on ingest to one of the reader's sites.
+    A collector row is one global record that check-ins and GUID updates
+    change without any site provenance, and a submission's site is only the
+    reporter's own claim. No field of a row is therefore proven to come from
+    one site, so with ``authorized_sites`` (a site reader) no row is returned.
     """
 
+    if authorized_sites is not None:
+        return []
     ensure_database_schema()
-    grant_clause = (
-        ""
-        if authorized_sites is None
-        else """
-        WHERE EXISTS (
-            SELECT 1 FROM collector_inventory_submissions s WHERE s.collector_id = collectors.collector_id
-        )
-        AND NOT EXISTS (
-            SELECT 1
-            FROM collector_inventory_submissions s
-            LEFT JOIN legacy_submission_mappings m ON m.legacy_submission_id = s.id
-            LEFT JOIN canonical_inventory_collections c ON c.canonical_collection_id = m.canonical_collection_id
-            WHERE s.collector_id = collectors.collector_id
-              AND (m.mapping_status IS DISTINCT FROM 'mapped-on-ingest'
-                   OR NOT COALESCE(c.site_id = ANY(CAST(:sites AS text[])), FALSE))
-        )"""
-    )
     statement = text(
         """
         SELECT
@@ -1183,15 +1178,12 @@ def list_collectors(*, authorized_sites: Sequence[str] | None = None) -> list[di
             last_submission_id,
             created_at,
             updated_at
-        FROM collectors"""
-        + grant_clause
-        + """
+        FROM collectors
         ORDER BY last_seen_at DESC NULLS LAST, id DESC
         """
     )
-    params = {} if authorized_sites is None else {"sites": list(authorized_sites)}
     with get_engine().begin() as connection:
-        rows = connection.execute(statement, params).mappings().all()
+        rows = connection.execute(statement).mappings().all()
 
     collectors: list[dict[str, Any]] = []
     for row in rows:

@@ -55,15 +55,44 @@ class LiveServer:
             headers["Cookie"] = "__Host-oaw_session=fixture-session"
         data = raw_body if raw_body is not None else (json.dumps(body).encode() if body is not None else None)
         request = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        status, _headers, decoded = self._send(request)
+        return status, decoded
+
+    def exchange(self, method: str, path: str, *, token: str | None = None,
+                 session: bool = False, follow_redirects: bool = True) -> tuple[int, Any, Any]:
+        """Send one bodiless request; returns the status, the response headers and the decoded body.
+
+        With ``follow_redirects=False`` a redirect is returned as it was sent.
+        """
+
+        headers = {}
+        if token is not None:
+            headers["X-OpenAssetWatch-Admin-Token"] = token
+        if session:
+            headers["Cookie"] = "__Host-oaw_session=fixture-session"
+        return self._send(urllib.request.Request(self.base + path, method=method, headers=headers),
+                          opener=_DIRECT if follow_redirects else _NO_REDIRECT)
+
+    @staticmethod
+    def _send(request: urllib.request.Request, *, opener: urllib.request.OpenerDirector | None = None
+              ) -> tuple[int, Any, Any]:
         try:
-            with _DIRECT.open(request, timeout=30) as response:
-                return response.status, _decode(response.read())
+            with (opener or _DIRECT).open(request, timeout=30) as response:
+                return response.status, response.headers, _decode(response.read())
         except urllib.error.HTTPError as error:
-            return error.code, _decode(error.read())
+            return error.code, error.headers, _decode(error.read())
 
 
 # Loopback requests never go through a proxy configured in the environment.
 _DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class _KeepRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_: Any, **__: Any) -> None:
+        return None
+
+
+_NO_REDIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _KeepRedirect())
 
 
 def _decode(payload: bytes) -> Any:

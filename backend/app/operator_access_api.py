@@ -182,9 +182,44 @@ def _administrator(context: dict[str, Any], permission: str) -> None:
         raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
 
 
+PROTECTED_READ_STATE = "operator_protected_read"
+
+
+def _protected_read(request: Request) -> None:
+    """Mark the request so every response to it, refusals included, is sent with no-store."""
+
+    setattr(request.state, PROTECTED_READ_STATE, True)
+
+
+class ProtectedReadNoStoreMiddleware:
+    """Adds ``Cache-Control: no-store`` to responses for requests a read gate marked.
+
+    Covers successful data, hidden-or-missing ``404`` and validation errors raised
+    inside a gate. Public and machine-credential routes are never marked.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def stamped(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start" and scope.get("state", {}).get(PROTECTED_READ_STATE):
+                headers = [(name, value) for name, value in message.get("headers", [])
+                           if name.lower() != b"cache-control"]
+                message = {**message, "headers": [*headers, (b"cache-control", b"no-store")]}
+            await send(message)
+
+        await self.app(scope, receive, stamped)
+
+
 @contextmanager
 def operator_read_sites(request: Request, permission: str) -> Iterator[tuple[str, ...] | None]:
     """Yield permitted site IDs. None is reserved for an authenticated administrator."""
+    _protected_read(request)
     _single_principal(request)
     context = _session(request)
     if context["administrator"]:
@@ -209,6 +244,7 @@ def site_visible(site_ids: tuple[str, ...] | None, site_id: str | None) -> bool:
 def operator_admin_read(request: Request, permission: str) -> Iterator[None]:
     """An administrator-only read: the session must hold ``permission`` globally."""
 
+    _protected_read(request)
     _single_principal(request)
     context = _session(request)
     _administrator(context, permission)
@@ -224,6 +260,7 @@ def operator_read_held(request: Request) -> None:
     and the shared administrative token grants nothing.
     """
 
+    _protected_read(request)
     _single_principal(request)
     _session(request)
     raise OperatorAccessError(403, "permission_denied", "this action is not allowed")

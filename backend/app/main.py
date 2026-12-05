@@ -255,6 +255,7 @@ from .vulnerability_store import SqlVulnerabilityStore
 from .kev_store import SqlKevStore
 from .operator_access import OperatorAccessError
 from .operator_access_api import (
+    ProtectedReadNoStoreMiddleware,
     operator_access_error_response,
     operator_admin_read,
     operator_read_held,
@@ -411,6 +412,7 @@ class BoundedRequestBodyMiddleware:
 
 
 app.add_middleware(BoundedRequestBodyMiddleware)
+app.add_middleware(ProtectedReadNoStoreMiddleware)
 
 
 CONTROL_TOWER_VERSION = os.getenv("OPENASSETWATCH_CONTROL_TOWER_VERSION", "0.1.0")

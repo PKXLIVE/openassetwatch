@@ -22,6 +22,7 @@ from __future__ import annotations
 import inspect
 import re
 import unittest
+import unittest.mock
 from unittest.mock import patch
 
 from fastapi.routing import APIRoute
@@ -281,6 +282,75 @@ class ReadRefusalTests(unittest.TestCase):
                 with self.subTest(path=path):
                     status, body = self.get(path, session=True)
                     self.assertEqual((status, body.get("code")), (403, "permission_denied"))
+
+
+class ImplicitMethodAndAliasTests(unittest.TestCase):
+    """Protected reads are reachable only as declared: no implicit method or path alias serves data."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+        cls.routes = get_routes()
+
+    def test_no_other_method_or_trailing_slash_alias_serves_a_protected_read(self) -> None:
+        declared_writes = {(route.path, method) for route in main.app.routes
+                           if isinstance(route, APIRoute) for method in route.methods if method != "GET"}
+        with operator_session():
+            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
+                target = url(self.routes[path])
+                base, _, query = target.partition("?")
+                for method in ("HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "POST"):
+                    if (path, method) in declared_writes:
+                        continue  # A declared write keeps its own rules; checkpoint 3 owns it.
+                    with self.subTest(path=path, method=method):
+                        status, _headers, body = self.server.exchange(method, target, session=True)
+                        self.assertEqual(status, 405, body)
+                        # A HEAD response has no body to inspect; its 405 status is the evidence.
+                        self.assertEqual(body, None if method == "HEAD" else {"detail": "Method Not Allowed"})
+                # A trailing slash is not a second route: it only redirects to the declared, gated path.
+                alias = base + "/" + ("?" + query if query else "")
+                with self.subTest(path=path, alias=alias):
+                    status, headers, body = self.server.exchange("GET", alias, session=True,
+                                                                 follow_redirects=False)
+                    self.assertEqual(status, 307, body)
+                    self.assertTrue(headers["location"].endswith(target), headers["location"])
+                    self.assertIn(body, (None, ""))
+
+
+class NoStoreTests(unittest.TestCase):
+    """Cookie-scoped reads are never cached: refusals, data and hidden-or-missing 404 alike."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+        cls.routes = get_routes()
+
+    def test_every_protected_read_refusal_is_no_store(self) -> None:
+        with operator_session(administrator=False, sites={"site-a": "viewer"}):
+            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
+                for session in (False, True):
+                    with self.subTest(path=path, session=session):
+                        status, headers, _ = self.server.exchange("GET", url(self.routes[path]), session=session)
+                        if session and (path in SITE_SCOPED or path in DELEGATING):
+                            continue  # A site reader's permitted read reaches the store; see the gated sweep.
+                        self.assertIn(status, (401, 403))
+                        self.assertEqual(headers["Cache-Control"], "no-store")
+
+    def test_data_and_hidden_or_missing_reads_are_no_store(self) -> None:
+        store = unittest.mock.Mock()
+        store.list_findings.return_value = {"items": [], "total": 0, "limit": 50, "offset": 0, "truncated": False}
+        store.finding_site.return_value = "site-b"
+        with operator_session(administrator=False, sites={"site-a": "viewer"}),                 patch("app.main._finding_store", return_value=store):
+            listed = self.server.exchange("GET", "/api/v1/findings", session=True)
+            hidden = self.server.exchange("GET", "/api/v1/findings/fnd_" + "a" * 32, session=True)
+        self.assertEqual((listed[0], listed[1]["Cache-Control"]), (200, "no-store"))
+        self.assertEqual((hidden[0], hidden[1]["Cache-Control"]), (404, "no-store"))
+
+    def test_public_and_machine_routes_keep_their_caching_headers(self) -> None:
+        for path in ("/health", "/api/v1/releases/agent", "/api/v1/collectors/policy?collector_id=collector-a"):
+            with self.subTest(path=path):
+                _, headers, _ = self.server.exchange("GET", path)
+                self.assertIsNone(headers["Cache-Control"])
 
 
 class PublicLegacyReadTests(unittest.TestCase):

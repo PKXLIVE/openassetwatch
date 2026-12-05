@@ -49,10 +49,13 @@ pins the list, so a new or moved read fails until it is reviewed.
     filtered in the database before paging.
   - An object or site outside the grants gets the same `404` as one that
     does not exist.
-  - Legacy collector rows are shown to a site reader only when every
-    submission they sent was mapped on ingest to one of the reader's sites.
-    Legacy asset rows are merged across sites, so only an administrator
-    reads them.
+  - Legacy collector reads: a legacy collector names its own site, and no
+    credential binds it to one, so its site is not proven. A site reader
+    gets an empty collector list, and the latest submission read counts
+    only submissions sent with a credential bound to the same site; legacy
+    submissions never qualify, so a site reader gets the published `404`.
+    Legacy asset rows are merged across sites. An administrator reads all
+    of them.
 - **Administrator reads:** endpoint-agent and sensor identity reads need
   `identity.manage`; policy reads need `policies.manage`.
 - **Held reads:** classifications, KEV, temporal signals, advisory feeds
@@ -72,6 +75,11 @@ On every protected read:
 - **Administrative token:** not accepted. The token alone is treated as no
   session; with a session cookie it is `400 ambiguous_principal`.
 - **Activity:** only a read that succeeds extends the idle expiry.
+- **Caching:** every response, success, `404` and refusal alike, carries
+  `Cache-Control: no-store`. Public and machine-credential routes keep their
+  existing headers.
+- **Methods:** only `GET` is declared. Other methods get `405`, including
+  `HEAD`; a trailing slash only redirects to the declared, protected path.
 
 ## Accounts and the first administrator
 
