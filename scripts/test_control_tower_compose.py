@@ -95,6 +95,7 @@ class ControlTowerComposeReadinessTests(unittest.TestCase):
             COMPOSE_FILE, *DOC_FILES, REPO_ROOT / "backend" / "Dockerfile",
             REPO_ROOT / "docker-compose.control-tower.yml", REPO_ROOT / "frontend" / "Dockerfile",
             REPO_ROOT / "docker" / "control-tower" / "edge.conf", REPO_ROOT / "docker" / "control-tower" / "lab_tls.sh",
+            REPO_ROOT / "docker" / "control-tower" / "lab_secrets.sh",
             REPO_ROOT / "docker" / "control-tower" / "backend_serve.py", REPO_ROOT / "scripts" / "control_tower_stage.py",
             REPO_ROOT / ".env.example",
         ]
@@ -135,6 +136,9 @@ FRONTEND_DOCKERFILE = REPO_ROOT / "frontend" / "Dockerfile"
 BACKEND_LAUNCHER = REPO_ROOT / "docker" / "control-tower" / "backend_serve.py"
 EDGE_CONFIG = REPO_ROOT / "docker" / "control-tower" / "edge.conf"
 LAB_TLS_SCRIPT = REPO_ROOT / "docker" / "control-tower" / "lab_tls.sh"
+LAB_SECRETS_SCRIPT = REPO_ROOT / "docker" / "control-tower" / "lab_secrets.sh"
+DEPLOYMENT_DOC = REPO_ROOT / "docs" / "CONTROL_TOWER_DEPLOYMENT.md"
+POSTGRES_IMAGE = "postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae"
 STAGE_SCRIPT = REPO_ROOT / "scripts" / "control_tower_stage.py"
 ACCEPTED_BACKEND = "8000967897bced2b456e776027537cee4a3b764d"
 ACCEPTED_FRONTEND = "ffd5344982457d1d85337f5c213dd41443c22e95"
@@ -173,6 +177,11 @@ def _edge_servers() -> dict[str, str]:
             raise AssertionError("every edge server must listen with TLS")
         servers[port.group(1)] = block
     return servers
+
+
+def _agent_ingress_bodies(block: str) -> dict[str, str]:
+    return {path: body for modifier, path, body in
+            re.findall(r"location\s+(=\s+)?(\S+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", block) if modifier}
 
 
 def _agent_ingress_routes(block: str) -> dict[str, set[str]]:
@@ -255,7 +264,8 @@ class ControlTowerProductionComposeTests(unittest.TestCase):
         self.assertIn("${OAW_FRONTEND_CONTEXT:?", _service_block(self.text, "frontend"))
 
     def test_secrets_come_from_files_and_are_never_defaulted(self) -> None:
-        for name in ("postgres_password", "admin_token", "collector_token", "backend_tls_key", "edge_tls_key"):
+        for name in ("postgres_password", "backend_database_password", "admin_token", "collector_token",
+                     "backend_tls_key", "edge_tls_key"):
             with self.subTest(secret=name):
                 self.assertRegex(self.text, rf"(?m)^  {name}:\n    file: \$\{{OAW_SECRETS_DIR:\?[^}}]+\}}/{name}$")
         self.assertIn("POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password", self.text)
@@ -263,6 +273,19 @@ class ControlTowerProductionComposeTests(unittest.TestCase):
         self.assertNotRegex(self.text, r"(?i)(PASSWORD|TOKEN|API_KEY)\s*:\s*\$\{[^}]*:-")
         self.assertNotIn("change_me", self.text)
         self.assertNotIn("DATABASE_URL", self.text)
+
+    def test_each_secret_file_has_exactly_one_consuming_identity(self) -> None:
+        # File secrets are bind-mounted with host ownership, so each consuming
+        # user needs its own file: PostgreSQL (UID 999) and the backend (10001).
+        postgres = _service_block(self.text, "postgres")
+        self.assertRegex(postgres, r"(?m)^    secrets:\n      - postgres_password\n(?!      -)")
+        for service in ("backend-migrate", "backend"):
+            with self.subTest(service=service):
+                block = _service_block(self.text, service)
+                self.assertRegex(block, r"(?m)^      - source: backend_database_password\n        target: postgres_password$")
+                self.assertNotRegex(block, r"(?m)^      - postgres_password$")
+                self.assertRegex(block, r"(?m)^      - admin_token$")
+                self.assertRegex(block, r"(?m)^      - collector_token$")
 
     def test_tls_routing_uses_fixed_backend_origin_and_exact_browser_origin(self) -> None:
         frontend = _service_block(self.text, "frontend")
@@ -321,6 +344,11 @@ class ControlTowerProductionComposeTests(unittest.TestCase):
             command = " ".join(service.get("command") or [])
             self.assertNotIn("--reload", command)
         self.assertEqual(services["backend"]["build"]["target"], "production")
+        for name in ("backend", "backend-migrate"):
+            mounted = {(s["source"], s.get("target")) for s in services[name]["secrets"]}
+            self.assertIn(("backend_database_password", "postgres_password"), mounted)
+            self.assertNotIn(("postgres_password", None), mounted)
+        self.assertEqual({s["source"] for s in services["postgres"]["secrets"]}, {"postgres_password"})
         self.assertEqual(services["frontend"]["build"]["args"]["OAW_SOURCE_COMMIT"], ACCEPTED_FRONTEND)
         self.assertEqual(services["backend"]["build"]["args"]["OAW_SOURCE_COMMIT"], ACCEPTED_BACKEND)
 
@@ -387,6 +415,19 @@ class ControlTowerProductionImageTests(unittest.TestCase):
             self.assertIn(f'proxy_set_header {header} "";', ingress)
         self.assertRegex(ingress, r"(?s)location / \{\s*return 404;\s*\}")
 
+    def test_agent_ingress_requires_a_presented_credential_for_check_in_and_inventory(self) -> None:
+        ingress = _edge_servers()["9443"]
+        bodies = _agent_ingress_bodies(ingress)
+        guard = r'if \(\$http_x_openassetwatch_agent_credential = ""\) \{\s*return 401;\s*\}'
+        for path in ("/api/v1/agents/check-in", "/api/v1/agents/inventory"):
+            with self.subTest(path=path):
+                self.assertRegex(bodies[path], guard)
+        # Enrollment presents a one-time token instead and is unchanged.
+        self.assertNotIn("http_x_openassetwatch_agent_credential", bodies["/api/v1/agents/enroll"])
+        self.assertNotIn("http_x_openassetwatch_agent_credential", bodies["/health"])
+        # The presented credential reaches the backend, which validates it.
+        self.assertNotRegex(ingress, r"(?i)proxy_set_header\s+X-OpenAssetWatch-Agent-Credential")
+
     def test_agent_ingress_refuses_operator_admin_site_write_and_unauthenticated_ingestion(self) -> None:
         routes = _agent_ingress_routes(_edge_servers()["9443"])
         refused = [
@@ -413,6 +454,69 @@ class ControlTowerProductionImageTests(unittest.TestCase):
         self.assertIn('rm -f "$work/lab-ca.key"', script)
         # The backend runs as UID 10001 and must be able to read its own key.
         self.assertIn('chown 10001 "$out/backend_tls_key"', script)
+
+
+class ControlTowerSecretProvisioningTests(unittest.TestCase):
+    def test_script_assigns_each_secret_to_its_consumer_read_only(self) -> None:
+        script = LAB_SECRETS_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("refusing to replace", script)
+        self.assertIn("umask 077", script)
+        self.assertRegex(script, r'chown "\$2" "\$out/\$1"')
+        self.assertIn("write_secret postgres_password postgres:postgres", script)
+        for name in ("backend_database_password", "admin_token", "collector_token"):
+            self.assertRegex(script, rf"write_secret {name} 10001:10001 ")
+        self.assertIn("chmod 0400", script)
+        self.assertNotRegex(script, r"chmod\s+0?[0-7][0-7][1-7]\b")
+        self.assertNotRegex(script, r"(?m)^\s*(echo|printf)[^>\n]*\$(value|password|token)")
+
+    def test_documented_provisioning_uses_the_script_not_installer_owned_files(self) -> None:
+        doc = DEPLOYMENT_DOC.read_text(encoding="utf-8")
+        self.assertIn("sh /lab_secrets.sh /out", doc)
+        self.assertNotIn("secrets.token_urlsafe", doc)
+        self.assertIn("backend_database_password", doc)
+
+    def test_provisioned_files_are_readable_only_by_their_consumers_under_linux_ownership(self) -> None:
+        if shutil.which("docker") is None:
+            self.skipTest("docker is not available")
+        # A missing bind source would make Docker create a directory in its place.
+        self.assertTrue(LAB_SECRETS_SCRIPT.is_file(), "docker/control-tower/lab_secrets.sh is missing")
+        volume = f"oaw-secret-test-{os.getpid()}-{int(time.time())}"
+
+        def run(*args: str) -> subprocess.CompletedProcess:
+            return subprocess.run(["docker", "run", "--rm", "--network", "none", *args],
+                                  capture_output=True, text=True, timeout=120, check=False)
+
+        subprocess.run(["docker", "volume", "create", volume], capture_output=True, check=True, timeout=60)
+        try:
+            provision = run("-v", f"{volume}:/out", "-v", f"{LAB_SECRETS_SCRIPT}:/lab_secrets.sh:ro",
+                            POSTGRES_IMAGE, "sh", "/lab_secrets.sh", "/out")
+            self.assertEqual(provision.returncode, 0, provision.stderr[-1000:])
+            self.assertNotRegex(provision.stdout + provision.stderr, r"[A-Za-z0-9_-]{40,}")
+            listing = run("-v", f"{volume}:/out:ro", "--entrypoint", "stat", POSTGRES_IMAGE, "-c", "%n %u %g %a",
+                          "/out/postgres_password", "/out/backend_database_password", "/out/admin_token",
+                          "/out/collector_token")
+            self.assertEqual(listing.stdout.split("\n")[:4], [
+                "/out/postgres_password 999 999 400", "/out/backend_database_password 10001 10001 400",
+                "/out/admin_token 10001 10001 400", "/out/collector_token 10001 10001 400"])
+            again = run("-v", f"{volume}:/out", "-v", f"{LAB_SECRETS_SCRIPT}:/lab_secrets.sh:ro",
+                        POSTGRES_IMAGE, "sh", "/lab_secrets.sh", "/out")
+            self.assertNotEqual(again.returncode, 0)
+            reads = {
+                ("postgres", "postgres_password"): 0, ("postgres", "admin_token"): 1,
+                ("postgres", "backend_database_password"): 1, ("10001:10001", "backend_database_password"): 0,
+                ("10001:10001", "admin_token"): 0, ("10001:10001", "collector_token"): 0,
+                ("10001:10001", "postgres_password"): 1, ("65534:65534", "collector_token"): 1,
+            }
+            for (user, name), expected in reads.items():
+                with self.subTest(user=user, secret=name):
+                    result = run("-v", f"{volume}:/out:ro", "--user", user, "--entrypoint", "sh", POSTGRES_IMAGE,
+                                 "-c", f"cat /out/{name} > /dev/null")
+                    self.assertEqual(min(result.returncode, 1), expected, result.stderr[-300:])
+            same = run("-v", f"{volume}:/out:ro", "--entrypoint", "sh", POSTGRES_IMAGE, "-c",
+                       "cmp -s /out/postgres_password /out/backend_database_password")
+            self.assertEqual(same.returncode, 0)
+        finally:
+            subprocess.run(["docker", "volume", "rm", volume], capture_output=True, timeout=60, check=False)
 
 
 class ControlTowerBackendLauncherTests(unittest.TestCase):

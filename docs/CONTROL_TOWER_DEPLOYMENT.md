@@ -203,8 +203,10 @@ Next.js application.
 - **Secrets:**
   - Secrets live in files in a private directory outside the clone, mounted
     as Compose secrets.
-  - Required: `postgres_password`, `admin_token`, `collector_token`,
-    `backend_tls_key` and `edge_tls_key`.
+  - Required: `postgres_password`, `backend_database_password`,
+    `admin_token`, `collector_token`, `backend_tls_key` and `edge_tls_key`.
+  - Compose mounts each file with its host owner and mode, so every file
+    belongs to the one identity that reads it, mode `0400` (see step 1).
   - The backend launcher (`docker/control-tower/backend_serve.py`) builds
     `DATABASE_URL` and the service tokens in-process. No secret is in the
     Compose file, an image layer, a command line or the container
@@ -238,8 +240,13 @@ Next.js application.
   - Every other path and method returns `404` or `403` at the edge,
     including operator, administrator and site routes and unauthenticated
     collection routes.
-  - The backend still enforces each route's own authentication. Inventory
-    requires a bound endpoint-agent credential.
+  - Check-in and inventory must present an endpoint-agent credential in
+    `X-OpenAssetWatch-Agent-Credential`; without one the edge answers `401`.
+    Credential-less legacy check-in is therefore not accepted at this entry
+    point, although the backend still supports it on the private network.
+  - The backend validates every presented credential and enforces each
+    route's own authentication. Enrollment presents its one-time token and
+    is unchanged.
   - The edge strips cookies, `Authorization`, `Origin`, the administrator
     token and CSRF headers before forwarding.
   - It verifies the backend certificate against the lab authority for the
@@ -265,17 +272,40 @@ operator account. Examples use `$OAW_PRIVATE`.
 ```bash
 umask 077
 mkdir -p "$OAW_PRIVATE/secrets" "$OAW_PRIVATE/tls"
-python3 -I -c 'import secrets, sys; [open(f"{sys.argv[1]}/{n}", "x").write(secrets.token_urlsafe(32)) for n in ("postgres_password", "admin_token", "collector_token")]' "$OAW_PRIVATE/secrets"
+docker run --rm --network none \
+  -v "$OAW_PRIVATE/secrets:/out" -v "$PWD/docker/control-tower/lab_secrets.sh:/lab_secrets.sh:ro" \
+  postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae sh /lab_secrets.sh /out
 docker run --rm --network none \
   -v "$OAW_PRIVATE/tls:/out" -v "$PWD/docker/control-tower/lab_tls.sh:/lab_tls.sh:ro" \
   postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae sh /lab_tls.sh /out
 mv "$OAW_PRIVATE/tls/edge_tls_key" "$OAW_PRIVATE/tls/backend_tls_key" "$OAW_PRIVATE/secrets/"
 ```
 
-The script prints the lab authority's SHA-256 fingerprint. Record it. The
-backend runs as UID `10001` and must be able to read `backend_tls_key`. Run
-as root, as in the container above, the script makes that change. Otherwise,
-make it yourself, for example with `chown 10001 backend_tls_key`.
+Docker bind-mounts secret files with their host owner and mode; Compose
+ignores `uid`, `gid` and `mode` for file secrets. Each file therefore belongs
+to the one identity that reads it, and no file is group- or world-readable:
+
+| File | Owner | Mode | Read by |
+| --- | --- | --- | --- |
+| `postgres_password` | `postgres` (UID 999 in the pinned image) | `0400` | `postgres` |
+| `backend_database_password` (same value; mounted as `postgres_password`) | UID `10001` | `0400` | `backend`, `backend-migrate` |
+| `admin_token`, `collector_token` | UID `10001` | `0400` | `backend`, `backend-migrate` |
+| `backend_tls_key` | UID `10001` | `0600` | `backend` |
+| `edge_tls_key` | `root` | `0600` | `edge` (the nginx master process reads it as root) |
+
+`lab_secrets.sh` generates the values inside the container and sets this
+ownership. It never prints a value and refuses to replace existing files.
+`lab_tls.sh` prints the lab authority's SHA-256 fingerprint; record it. It
+gives `backend_tls_key` to UID `10001`. Both scripts need root in the
+container only, not on the host.
+
+After provisioning, the installer account cannot read the secret values. That
+is intended: the administrator token is used from inside the backend
+container (step 5). The directory itself stays `0700` and owned by the
+installer, because Docker mounts the individual files. Under rootless Docker,
+container UIDs map to the installer's subordinate IDs, and the same steps
+apply. Docker Desktop's file sharing on Windows and macOS does not apply Linux
+ownership, so validate ownership on a Linux host or a Linux volume.
 
 **Browser trust.** Import `lab-ca.crt` only into the browser profile used for
 this lab. Use the browser's own certificate manager, as a trusted authority

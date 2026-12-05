@@ -53,7 +53,10 @@ services:
       OPENASSETWATCH_EXPECTED_AGENT_VERSION: ${OPENASSETWATCH_EXPECTED_AGENT_VERSION:-0.1.0}
       OPENASSETWATCH_AGENT_RELEASE_CHANNEL: ${OPENASSETWATCH_AGENT_RELEASE_CHANNEL:-local}
     secrets:
-      - postgres_password
+      # The backend's own copy of the database password (UID 10001), mounted
+      # under the name the launcher reads. See docker/control-tower/lab_secrets.sh.
+      - source: backend_database_password
+        target: postgres_password
       - admin_token
       - collector_token
     networks:
@@ -82,7 +85,10 @@ services:
       OPENASSETWATCH_EXPECTED_AGENT_VERSION: ${OPENASSETWATCH_EXPECTED_AGENT_VERSION:-0.1.0}
       OPENASSETWATCH_AGENT_RELEASE_CHANNEL: ${OPENASSETWATCH_AGENT_RELEASE_CHANNEL:-local}
     secrets:
-      - postgres_password
+      # The backend's own copy of the database password (UID 10001), mounted
+      # under the name the launcher reads. See docker/control-tower/lab_secrets.sh.
+      - source: backend_database_password
+        target: postgres_password
       - admin_token
       - collector_token
       - backend_tls_key
@@ -179,6 +185,8 @@ volumes:
 secrets:
   postgres_password:
     file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/postgres_password
+  backend_database_password:
+    file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/backend_database_password
   admin_token:
     file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/admin_token
   collector_token:
