@@ -1,0 +1,437 @@
+"""Protected reads (operator access checkpoint 2): route mapping and refusals.
+
+Every read route is pinned here to one of four kinds, so a new read, or a read
+moved to another permission, fails this test until the mapping is reviewed:
+
+* site-scoped: an operator session with the read permission, narrowed to the
+  sites the operator is granted;
+* administrator: an operator session holding a global permission;
+* held: default deny for every session until a permission mapping is accepted;
+* exempt: public, the operator sign-in routes, or a machine credential.
+
+One public read, the legacy dashboard's agent release metadata, is kept
+public by the owner's decision; ``PublicLegacyReadTests`` pins its response.
+
+The shared administrative token is not accepted on any read. The refusals are
+checked through a real HTTP server, so the application's error mapping is
+exercised; ``test_operator_access_postgres`` covers real sessions and grants.
+"""
+
+from __future__ import annotations
+
+import inspect
+import re
+import unittest
+import unittest.mock
+from unittest.mock import patch
+
+from fastapi.routing import APIRoute
+
+from app import main
+from app.operator_access import OperatorAccessError
+from app.operator_access_api import ADMIN_TOKEN_HEADER, operator_admin_read
+from tests.http_server import LiveServer
+from tests.operator_reads import operator_request, operator_session
+
+TOKEN = "test-admin-token"
+
+
+_DATABASE_ATTEMPTS: list[str] = []
+
+
+def _no_database(engine: object, *_: object, **__: object) -> None:
+    _DATABASE_ATTEMPTS.append(repr(engine))
+    raise AssertionError("test_protected_reads must not reach a database")
+
+
+def _check_no_database_attempts() -> None:
+    # A handler may turn the guard's error into a 500 that a test does not inspect; count every attempt.
+    if _DATABASE_ATTEMPTS:
+        raise AssertionError(f"{len(_DATABASE_ATTEMPTS)} database connection attempts in an ungated unit test")
+
+
+def setUpModule() -> None:
+    """This module is ungated: every database connection fails, whatever database is configured."""
+
+    _DATABASE_ATTEMPTS.clear()
+    guard = patch("sqlalchemy.engine.base.Engine.connect", _no_database)
+    guard.start()
+    unittest.addModuleCleanup(_check_no_database_attempts)
+    unittest.addModuleCleanup(guard.stop)
+
+SITE_SCOPED = {
+    "/api/v1/sites": "inventory.read",
+    "/api/v1/agents": "inventory.read",
+    "/api/v1/assets": "inventory.read",
+    "/api/v1/collectors": "inventory.read",
+    "/api/v1/collectors/inventory/latest": "inventory.read",
+    "/api/v1/components": "inventory.read",
+    "/api/v1/control-tower/assets": "inventory.read",
+    "/api/v1/control-tower/check-ins": "inventory.read",
+    "/api/v1/control-tower/summary": "inventory.read",
+    "/api/v1/findings": "findings.read",
+    "/api/v1/findings/{finding_id}": "findings.read",
+    "/api/v1/risk/summary": "findings.read",
+    "/api/v1/risk/assets/{asset_id}": "findings.read",
+    "/api/v1/risk/sites/{site_id}": "findings.read",
+    "/api/v1/vulnerabilities": "findings.read",
+    "/api/v1/vulnerabilities/advisories/{advisory_id}": "findings.read",
+    "/api/v1/decisions/findings": "decisions.read",
+    "/api/v1/decisions/findings/{finding_id}": "decisions.read",
+    "/api/v1/decisions/findings/{finding_id}/history": "decisions.read",
+    "/api/v1/finding-work-items": "work.read",
+    "/api/v1/findings/{finding_id}/work-item": "work.read",
+    "/api/v1/findings/{finding_id}/work-item/events": "work.read",
+    "/api/v1/asset-importance": "importance.read",
+    "/api/v1/sites/{site_id}/assets/{asset_id:path}/importance": "importance.read",
+    "/api/v1/sites/{site_id}/assets/{asset_id:path}/importance/history": "importance.read",
+    "/api/v1/admin/external-scopes": "scope.read",
+    "/api/v1/admin/sites/{site_id}/external-scopes/{scope_id}/history": "scope.read",
+    "/api/v1/admin/sites/{site_id}/service-exposure": "exposure.read",
+    "/api/v1/verification/unverified-work": "verification.read",
+    "/api/v1/findings/{finding_id}/verification": "verification.read",
+    "/api/v1/findings/{finding_id}/verification/history": "verification.read",
+    "/api/v1/metrics/catalog": "metrics.read",
+    "/api/v1/metrics/{metric_id}": "metrics.read",
+}
+
+ADMINISTRATOR = {
+    "/api/v1/admin/agent-enrollments": "identity.manage",
+    "/api/v1/admin/agent-enrollments/{enrollment_id}": "identity.manage",
+    "/api/v1/admin/agent-identity/audit": "identity.manage",
+    "/api/v1/admin/agents": "identity.manage",
+    "/api/v1/admin/sensor-enrollments": "identity.manage",
+    "/api/v1/admin/sensor-enrollments/{enrollment_id}": "identity.manage",
+    "/api/v1/admin/sensor-identity/audit": "identity.manage",
+    "/api/v1/admin/sensors": "identity.manage",
+    "/api/v1/admin/policies": "policies.manage",
+    "/api/v1/admin/policy-assignments": "policies.manage",
+}
+
+HELD = {
+    "/api/v1/admin/ingestion/compatibility-status",
+    "/api/v1/temporal/metrics",
+    "/api/v1/temporal/signals",
+    "/api/v1/temporal/expectations",
+    "/api/v1/temporal/deviation-assessments",
+    "/api/v1/vulnerabilities/catalog/status",
+    "/api/v1/kev",
+    "/api/v1/kev/status",
+    "/api/v1/kev/summary",
+    "/api/v1/kev/assets/{asset_id}",
+    "/api/v1/kev/{cve_id}",
+    "/api/v1/admin/advisory-feeds",
+    "/api/v1/admin/advisory-feeds/{source_id}",
+    "/api/v1/admin/advisory-feed-runs",
+    "/api/v1/admin/advisory-feed-runs/{run_id}",
+    "/api/v1/admin/advisory-feed-runs/{run_id}/preview",
+    "/api/v1/admin/advisory-catalogs",
+    "/api/v1/classifications",
+    "/api/v1/classifications/summary",
+    "/api/v1/classifications/catalog/status",
+    "/api/v1/classifications/assets/{asset_id}",
+    "/api/v1/classifications/assets/{asset_id}/evidence",
+    "/api/v1/findings/rules",
+    "/api/v1/decisions/rules",
+    "/api/v1/verification/rules",
+    "/api/v1/hub/sensors",
+    "/api/v1/hub/sites/summary",
+    "/api/v1/ai/status",
+}
+
+# Reads that delegate to a site-scoped read above, passing the request on.
+DELEGATING = {
+    "/api/v1/components/assets/{asset_id}": "/api/v1/components",
+    "/api/v1/vulnerabilities/assets/{asset_id}": "/api/v1/vulnerabilities",
+}
+
+# Public legacy dashboard metadata, kept public by the owner's decision.
+PUBLIC_LEGACY = {"/api/v1/releases/agent"}
+
+# Its response at 1797c80 with the default configuration, field for field.
+RELEASE_METADATA = {
+    "server_version": "0.1.0",
+    "expected_agent_version": "0.1.0",
+    "channel": "local",
+    "update_available": False,
+    "update_execution": "disabled",
+    "message": "Agent release metadata placeholder only; no download or update execution is performed.",
+}
+
+EXEMPT = {
+    # Public.
+    "/", "/health", "/ready", "/ui", "/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json",
+    # Collector machine credential, not an operator read.
+    "/api/v1/collectors/policy",
+    # Operator sign-in and administration (checkpoint 1), protected by their own handlers.
+    "/api/v1/auth/login-challenge", "/api/v1/auth/session", "/api/v1/auth/sessions",
+    "/api/v1/admin/operators", "/api/v1/admin/operators/{operator_id}", "/api/v1/admin/operator-audit",
+}
+
+SAMPLE_PATH = {
+    "finding_id": "fnd_" + "a" * 32,
+    "asset_id": "asset-1",
+    "site_id": "site-a",
+    "advisory_id": "adv_" + "1" * 32,
+    "scope_id": "scp_" + "b" * 32,
+    "metric_id": "remediation.mean-time",
+    "cve_id": "CVE-2099-10001",
+    "source_id": "fixture-feed",
+    "run_id": "afrun_" + "e" * 32,
+}
+
+SAMPLE_QUERY = {
+    "metric_key": "site.assets.new.count",
+    "site_id": "site-a",
+    "asset_id": "asset-1",
+    "start": "2026-08-01T00:00:00Z",
+    "end": "2026-08-31T00:00:00Z",
+    "target_start": "2026-08-31T00:00:00Z",
+    "granularity": "daily",
+    "protocol": "tcp",
+    "port": "443",
+    "source_id": "fixture-feed",
+}
+
+# Enrollment identifiers differ by kind.
+ENROLLMENT_ID = {"agent-enrollments": "aenr_" + "c" * 32, "sensor-enrollments": "senr_" + "c" * 32}
+
+
+def get_routes() -> dict[str, APIRoute]:
+    """Every GET route, including the documentation routes the framework adds."""
+
+    return {route.path: route for route in main.app.routes if "GET" in (getattr(route, "methods", None) or ())}
+
+
+def sample(path: str, name: str) -> str:
+    if name == "enrollment_id":
+        return ENROLLMENT_ID[path.split("/")[4]]
+    return SAMPLE_PATH[name]
+
+
+def url(route: APIRoute) -> str:
+    path = re.sub(r"\{(\w+)(?::path)?\}", lambda match: sample(route.path, match.group(1)), route.path)
+    query = [f"{param.alias}={SAMPLE_QUERY[param.alias]}" for param in route.dependant.query_params
+             if param.field_info.is_required()]
+    return path + ("?" + "&".join(query) if query else "")
+
+
+def protection(route: APIRoute) -> tuple[str, str | None]:
+    source = inspect.getsource(route.endpoint)
+    if "operator_read_held(" in source:
+        return "held", None
+    for kind, gate in (("site", "operator_read_sites"), ("administrator", "operator_admin_read")):
+        found = re.findall(gate + r'\(request, "([^"]+)"\)', source)
+        if found:
+            return kind, ",".join(sorted(set(found)))
+    return "none", None
+
+
+class ReadMappingTests(unittest.TestCase):
+    def test_every_read_route_has_exactly_one_accepted_kind(self) -> None:
+        kinds = (set(SITE_SCOPED), set(ADMINISTRATOR), HELD, set(DELEGATING), PUBLIC_LEGACY, EXEMPT)
+        for index, kind in enumerate(kinds):
+            for other in kinds[index + 1:]:
+                self.assertFalse(kind & other)
+        self.assertEqual(set(get_routes()), set().union(*kinds))
+
+    def test_each_read_uses_its_accepted_gate_and_permission(self) -> None:
+        routes = get_routes()
+        for path, permission in SITE_SCOPED.items():
+            with self.subTest(path=path):
+                self.assertEqual(protection(routes[path]), ("site", permission))
+        for path, permission in ADMINISTRATOR.items():
+            with self.subTest(path=path):
+                self.assertEqual(protection(routes[path]), ("administrator", permission))
+        for path in HELD:
+            with self.subTest(path=path):
+                self.assertEqual(protection(routes[path]), ("held", None))
+        for path, target in DELEGATING.items():
+            with self.subTest(path=path):
+                source = inspect.getsource(routes[path].endpoint)
+                self.assertIn(routes[target].endpoint.__name__ + "(", source)
+                self.assertIn("request=request", source)
+        for path in EXEMPT | PUBLIC_LEGACY:
+            with self.subTest(path=path):
+                self.assertEqual(protection(routes[path])[0], "none")
+
+    def test_no_read_accepts_the_administrative_token(self) -> None:
+        # The automation allowlist is empty: no read declares the token header.
+        for path, route in get_routes().items():
+            if not isinstance(route, APIRoute):
+                continue  # The framework's documentation routes take no parameters.
+            with self.subTest(path=path):
+                headers = {param.alias.lower() for param in route.dependant.header_params}
+                self.assertNotIn(ADMIN_TOKEN_HEADER.lower(), headers)
+                self.assertNotIn("admin_token", inspect.signature(route.endpoint).parameters)
+
+
+class ReadRefusalTests(unittest.TestCase):
+    """Refusals that happen before any store is read, through the real HTTP stack."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+        cls.routes = get_routes()
+        cls.protected = sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING))
+
+    def get(self, path: str, *, session: bool, token: str | None = None) -> tuple[int, object]:
+        return self.server.request("GET", url(self.routes[path]), session=session, token=token)
+
+    def test_every_protected_read_requires_a_session_and_refuses_the_token(self) -> None:
+        refusals = (
+            ({"session": False}, 401, "authentication_required"),
+            ({"session": False, "token": TOKEN}, 401, "authentication_required"),
+            ({"session": True, "token": TOKEN}, 400, "ambiguous_principal"),
+        )
+        with operator_session(), patch.dict("os.environ", {"OPENASSETWATCH_ADMIN_TOKEN": TOKEN}):
+            for path in self.protected:
+                for arguments, status, code in refusals:
+                    with self.subTest(path=path, code=code, token="token" in arguments):
+                        response_status, body = self.get(path, **arguments)
+                        self.assertEqual((response_status, body.get("code")), (status, code))
+
+    def test_held_reads_refuse_every_session(self) -> None:
+        for administrator, sites in ((True, None), (False, {"site-a": "admin"})):
+            with operator_session(administrator=administrator, sites=sites):
+                for path in sorted(HELD):
+                    with self.subTest(path=path, administrator=administrator):
+                        status, body = self.get(path, session=True)
+                        self.assertEqual((status, body), (403, {"detail": "this action is not allowed",
+                                                                "code": "permission_denied"}))
+
+    def test_administrator_reads_refuse_a_site_operator(self) -> None:
+        with operator_session(administrator=False, sites={"site-a": "admin"}):
+            for path in sorted(ADMINISTRATOR):
+                with self.subTest(path=path):
+                    status, body = self.get(path, session=True)
+                    self.assertEqual((status, body.get("code")), (403, "permission_denied"))
+
+
+class ImplicitMethodAndAliasTests(unittest.TestCase):
+    """Protected reads are reachable only as declared: no implicit method or path alias serves data."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+        cls.routes = get_routes()
+
+    def test_no_other_method_or_trailing_slash_alias_serves_a_protected_read(self) -> None:
+        declared_writes = {(route.path, method) for route in main.app.routes
+                           if isinstance(route, APIRoute) for method in route.methods if method != "GET"}
+        with operator_session():
+            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
+                target = url(self.routes[path])
+                base, _, query = target.partition("?")
+                for method in ("HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "POST"):
+                    if (path, method) in declared_writes:
+                        continue  # A declared write keeps its own rules; checkpoint 3 owns it.
+                    with self.subTest(path=path, method=method):
+                        status, sent, body = self.server.exchange(method, target, session=True)
+                        self.assertEqual(status, 405, body)
+                        self.assertIsNone(sent["Cache-Control"])  # Answered before the gate; no data.
+                        # A HEAD response has no body to inspect; its 405 status is the evidence.
+                        self.assertEqual(body, None if method == "HEAD" else {"detail": "Method Not Allowed"})
+                # A trailing slash is not a second route: it only redirects to the declared, gated path.
+                alias = base + "/" + ("?" + query if query else "")
+                with self.subTest(path=path, alias=alias):
+                    status, headers, body = self.server.exchange("GET", alias, session=True,
+                                                                 follow_redirects=False)
+                    self.assertEqual(status, 307, body)
+                    self.assertIsNone(headers["Cache-Control"])  # Answered before the gate; no data.
+                    self.assertTrue(headers["location"].endswith(target), headers["location"])
+                    self.assertIn(body, (None, ""))
+
+
+class NoStoreTests(unittest.TestCase):
+    """Cookie-scoped reads are never cached: refusals, data and hidden-or-missing 404 alike."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+        cls.routes = get_routes()
+
+    def test_every_protected_read_refusal_is_no_store(self) -> None:
+        with operator_session(administrator=False, sites={"site-a": "viewer"}):
+            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
+                for session in (False, True):
+                    if session and (path in SITE_SCOPED or path in DELEGATING):
+                        continue  # Not sent: a permitted read would reach the store. See the gated sweep.
+                    with self.subTest(path=path, session=session):
+                        status, headers, _ = self.server.exchange("GET", url(self.routes[path]), session=session)
+                        self.assertIn(status, (401, 403))
+                        self.assertEqual(headers["Cache-Control"], "no-store")
+
+    def test_data_and_hidden_or_missing_reads_are_no_store(self) -> None:
+        store = unittest.mock.Mock()
+        store.list_findings.return_value = {"items": [], "total": 0, "limit": 50, "offset": 0, "truncated": False}
+        store.finding_site.return_value = "site-b"
+        with operator_session(administrator=False, sites={"site-a": "viewer"}),                 patch("app.main._finding_store", return_value=store):
+            listed = self.server.exchange("GET", "/api/v1/findings", session=True)
+            hidden = self.server.exchange("GET", "/api/v1/findings/fnd_" + "a" * 32, session=True)
+        self.assertEqual((listed[0], listed[1]["Cache-Control"]), (200, "no-store"))
+        self.assertEqual((hidden[0], hidden[1]["Cache-Control"]), (404, "no-store"))
+
+    def test_public_and_machine_routes_keep_their_caching_headers(self) -> None:
+        collector = {"X-OpenAssetWatch-Collector-Token": "fixture-collector-token"}
+        # The policy lookup is stubbed so no database is reached; no assigned policy means the default.
+        with patch.dict("os.environ", {"OPENASSETWATCH_COLLECTOR_TOKEN": collector["X-OpenAssetWatch-Collector-Token"]}),                 patch("app.main.find_assigned_collector_policy", return_value=None) as lookup:
+            for path, headers, status in (("/health", None, 200), ("/api/v1/releases/agent", None, 200),
+                                          ("/api/v1/collectors/policy?collector_id=collector-a", None, 401),
+                                          ("/api/v1/collectors/policy?collector_id=collector-a", collector, 200)):
+                with self.subTest(path=path, credential=bool(headers)):
+                    answered, sent, body = self.server.exchange("GET", path, headers=headers)
+                    self.assertEqual(answered, status, body)
+                    self.assertIsNone(sent["Cache-Control"])
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(body, main.default_collector_policy_payload())
+
+
+class PublicLegacyReadTests(unittest.TestCase):
+    """The agent release metadata stays anonymous and the token adds nothing to it."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+
+    def test_anonymous_callers_get_the_exact_release_metadata(self) -> None:
+        status, body = self.server.request("GET", "/api/v1/releases/agent")
+        self.assertEqual(status, 200)
+        self.assertEqual(body, RELEASE_METADATA)
+        self.assertEqual(list(body), list(RELEASE_METADATA))
+
+    def test_the_administrative_token_and_a_session_confer_nothing_more(self) -> None:
+        with patch.dict("os.environ", {"OPENASSETWATCH_ADMIN_TOKEN": TOKEN}), operator_session():
+            for arguments in ({"token": TOKEN}, {"token": "wrong-token"}, {"session": True},
+                              {"session": True, "token": TOKEN}):
+                with self.subTest(**arguments):
+                    self.assertEqual(self.server.request("GET", "/api/v1/releases/agent", **arguments),
+                                     (200, RELEASE_METADATA))
+
+    def test_the_route_reads_no_credential(self) -> None:
+        route = get_routes()["/api/v1/releases/agent"]
+        self.assertEqual(protection(route), ("none", None))
+        self.assertEqual(route.dependant.header_params, [])
+        self.assertEqual(route.dependant.cookie_params, [])
+        self.assertEqual(list(inspect.signature(route.endpoint).parameters), [])
+
+
+class AdministratorReadGateTests(unittest.TestCase):
+    def test_an_administrator_session_passes_and_records_activity(self) -> None:
+        with operator_session(), patch("app.operator_access_api._activity") as activity:
+            for permission in ("identity.manage", "policies.manage"):
+                with operator_admin_read(operator_request(), permission):
+                    pass
+        self.assertEqual(activity.call_count, 2)
+
+    def test_a_refused_read_records_no_activity(self) -> None:
+        with operator_session(administrator=False, sites={"site-a": "admin"}), \
+                patch("app.operator_access_api._activity") as activity:
+            with self.assertRaises(OperatorAccessError):
+                with operator_admin_read(operator_request(), "identity.manage"):
+                    pass
+        activity.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

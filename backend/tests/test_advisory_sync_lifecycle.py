@@ -35,10 +35,19 @@ from app.main import (
     admin_advisory_feed_runs,
     admin_advisory_feeds,
 )
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import held_route_body, held_route_refusal, operator_request, operator_session
 
 
 NOW = datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc)
 SOURCE_ID = "openassetwatch-synthetic-signed"
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+    # Held reads refuse every session; these tests exercise their retained bodies.
+    unittest.enterModuleContext(held_route_body())
 
 
 class MemoryLifecycleStore:
@@ -385,16 +394,18 @@ class AdvisorySyncApiTests(unittest.TestCase):
             actor=ADVISORY_API_ACTOR,
         )
 
-    def test_admin_authentication_fails_closed(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(HTTPException) as raised:
-                admin_advisory_feeds(admin_token=None)
-        self.assertEqual(raised.exception.status_code, 503)
-
-        with patch.dict(os.environ, {ADMIN_TOKEN_ENV: "configured-secret"}, clear=True):
-            with self.assertRaises(HTTPException) as raised:
-                admin_advisory_feeds(admin_token="wrong")
-        self.assertEqual(raised.exception.status_code, 401)
+    def test_feed_read_is_held_for_every_session(self) -> None:
+        with patch.dict(os.environ, {ADMIN_TOKEN_ENV: "configured-secret"}, clear=True), held_route_refusal():
+            for request, refusal in ((operator_request(session=False), (401, "authentication_required")),
+                                     (operator_request(session=False, admin_token="configured-secret"),
+                                      (401, "authentication_required")),
+                                     (operator_request(admin_token="configured-secret"),
+                                      (400, "ambiguous_principal")),
+                                     (operator_request(), (403, "permission_denied"))):
+                with self.subTest(refusal=refusal):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        admin_advisory_feeds(request=request)
+                    self.assertEqual((raised.exception.status, raised.exception.code), refusal)
 
     def test_source_and_run_responses_are_bounded_and_filtered(self) -> None:
         service = Mock()
@@ -406,13 +417,13 @@ class AdvisorySyncApiTests(unittest.TestCase):
             patch("app.main._advisory_sync_service", return_value=service),
             patch("app.main._advisory_sync_store", return_value=store),
         ):
-            feeds = admin_advisory_feeds(admin_token="configured-secret")
+            feeds = admin_advisory_feeds(request=operator_request())
             runs = admin_advisory_feed_runs(
                 source_id=SOURCE_ID,
                 state="pending_approval",
                 limit=10,
                 offset=0,
-                admin_token="configured-secret",
+                request=operator_request(),
             )
         self.assertEqual(feeds["items"][0]["source_id"], SOURCE_ID)
         self.assertEqual(runs["limit"], 10)

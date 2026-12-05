@@ -540,6 +540,7 @@ class SqlDecisionStore:
         decision_state: str | None = "current",
         limit: int = 50,
         offset: int = 0,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
         if action_band is not None and action_band not in ACTION_BANDS:
@@ -557,6 +558,10 @@ class SqlDecisionStore:
             if value is not None:
                 clauses.append(f"d.{column} = :{column}")
                 params[column] = value
+        if authorized_sites is not None:
+            # Operator grants: applied before the count, ordering and page.
+            clauses.append("d.site_id = ANY(CAST(:authorized_sites AS text[]))")
+            params["authorized_sites"] = list(authorized_sites)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._engine().begin() as connection:
             total = int(

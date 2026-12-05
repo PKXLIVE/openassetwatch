@@ -18,7 +18,7 @@ import time
 import unittest
 from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterator
 from unittest.mock import patch
 from uuid import uuid4
@@ -825,6 +825,1025 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(view["global_permissions"], [])
         self.assertEqual(view["sites"], [{"site_id": "site-b", "name": "Site B", "role": "responder",
                                           "permissions": oa.site_permissions("responder")}])
+
+    def test_inventory_sites_and_counts_use_the_same_grants(self) -> None:
+        admin = self.admin()
+        _, viewer = self.ready_operator(admin, "site-reader", site="site-b")
+        _, no_grants = self.ready_operator(admin, "no-grants")
+        for principal, expected in ((admin, {"site-a", "site-b"}), (viewer, {"site-b"}), (no_grants, set())):
+            with self.subTest(expected=expected):
+                sites = principal.call("GET", "/sites")
+                self.assertEqual(sites.status, 200, sites.body)
+                self.assertEqual({row["site_id"] for row in sites.body["sites"]}, expected)
+                summary = principal.call("GET", "/control-tower/summary")
+                self.assertEqual(summary.status, 200, summary.body)
+                self.assertEqual(summary.body["site_count"], len(expected))
+
+    def test_inventory_reads_require_one_operator_session(self) -> None:
+        browser = self.browser()
+        admin = self.admin()
+        for path in ("/sites", "/agents", "/control-tower/assets", "/control-tower/check-ins",
+                     "/control-tower/summary", "/collectors/inventory/latest"):
+            with self.subTest(path=path):
+                self.assertRefused(browser.call("GET", path), 401, "authentication_required")
+                self.assertRefused(admin.call("GET", path, headers={"X-OpenAssetWatch-Admin-Token": "fixture"}),
+                                   400, "ambiguous_principal")
+
+    # ----- protected reads (checkpoint 2) ----------------------------------------
+
+    def principals(self) -> dict[str, Browser]:
+        """An administrator, one viewer for each site, and an operator with no grants."""
+
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        _, bob = self.ready_operator(admin, "bob", site="site-b", role="responder")
+        _, carol = self.ready_operator(admin, "carol")
+        return {"admin": admin, "alice": alice, "bob": bob, "carol": carol}
+
+    VISIBLE = {"admin": {"site-a", "site-b"}, "alice": {"site-a"}, "bob": {"site-b"}, "carol": set()}
+
+    def seed_findings(self) -> dict[str, str]:
+        """One open finding in each site; returns the finding ID by site."""
+
+        from app.finding_service import evaluate_findings
+        from app.finding_store import SqlFindingStore
+
+        now = datetime.now(timezone.utc)
+        sites = [{"site_id": site, "name": site} for site in ("site-a", "site-b")]
+        evaluate_findings(
+            trigger_type="test", requested_by="unit-test", now=now, store=SqlFindingStore(), sites=sites,
+            sensors=[], rule_ids=["unknown-asset"],
+            assets=[{"asset_id": f"asset-{site[-1]}", "site_id": site, "source_agent_id": None, "mac": None,
+                     "observed_at": now, "last_seen_at": now, "first_seen_at": now - timedelta(hours=1),
+                     "confidence": 0.9, "metadata": {"category": "unknown"}} for site in ("site-a", "site-b")],
+        )
+        found = {row["site_id"]: row["finding_id"] for row in self.rows("SELECT site_id, finding_id FROM findings")}
+        self.assertEqual(set(found), {"site-a", "site-b"})
+        return found
+
+    def same_refusal(self, principal: Browser, path: str, missing: str) -> None:
+        """A foreign object is refused exactly like a missing one."""
+
+        foreign, absent = principal.call("GET", path), principal.call("GET", missing)
+        self.assertEqual(foreign.status, 404, foreign.body)
+        self.assertEqual((foreign.status, foreign.body), (absent.status, absent.body))
+
+    def test_finding_lists_and_details_agree_with_the_grants(self) -> None:
+        findings = self.seed_findings()
+        missing = "fnd_" + "0" * 32
+        for name, principal in self.principals().items():
+            visible = self.VISIBLE[name]
+            for path in ("/findings", "/decisions/findings", "/finding-work-items", "/verification/unverified-work"):
+                with self.subTest(principal=name, path=path):
+                    reply = principal.call("GET", path)
+                    self.assertEqual(reply.status, 200, reply.body)
+                    self.assertLessEqual({item["site_id"] if "site_id" in item else item["finding"]["site_id"]
+                                          for item in reply.body["items"]}, visible)
+            listed = {item["site_id"] for item in principal.call("GET", "/findings").body["items"]}
+            self.assertEqual(listed, visible)
+            for site, finding in findings.items():
+                with self.subTest(principal=name, site=site):
+                    detail = principal.call("GET", f"/findings/{finding}")
+                    if site in visible:
+                        self.assertEqual((detail.status, detail.body["site_id"]), (200, site))
+                    for suffix in ("", "/work-item", "/work-item/events", "/verification", "/verification/history"):
+                        if site not in visible:
+                            self.same_refusal(principal, f"/findings/{finding}{suffix}", f"/findings/{missing}{suffix}")
+                    if site not in visible:
+                        for prefix in ("/decisions/findings/{}", "/decisions/findings/{}/history"):
+                            self.same_refusal(principal, prefix.format(finding), prefix.format(missing))
+
+    def test_site_paths_outside_the_grants_are_refused_like_unknown_sites(self) -> None:
+        self.seed_findings()
+        principals = self.principals()
+        alice = principals["alice"]
+        for foreign, unknown in (
+            ("/risk/sites/site-b", "/risk/sites/nowhere"),
+            ("/risk/assets/asset-b?site_id=site-b", "/risk/assets/asset-b?site_id=nowhere"),
+            ("/sites/site-b/assets/asset-b/importance", "/sites/nowhere/assets/asset-b/importance"),
+            ("/sites/site-b/assets/asset-b/importance/history", "/sites/nowhere/assets/asset-b/importance/history"),
+            ("/admin/sites/site-b/external-scopes/scp_" + "1" * 32 + "/history",
+             "/admin/sites/nowhere/external-scopes/scp_" + "1" * 32 + "/history"),
+            ("/admin/sites/site-b/service-exposure?asset_id=asset-b&protocol=tcp&port=443",
+             "/admin/sites/nowhere/service-exposure?asset_id=asset-b&protocol=tcp&port=443"),
+        ):
+            with self.subTest(path=foreign):
+                self.same_refusal(alice, foreign, unknown)
+        self.assertEqual(alice.call("GET", "/risk/sites/site-a").status, 200)
+        self.assertEqual(principals["admin"].call("GET", "/risk/sites/site-b").status, 200)
+        scopes = alice.call("GET", "/admin/external-scopes?site_id=site-b")
+        self.assertEqual((scopes.status, scopes.body["items"]), (200, []))
+
+    def test_risk_summary_and_metrics_count_only_granted_sites(self) -> None:
+        self.seed_findings()
+        principals = self.principals()
+        for name, principal in principals.items():
+            with self.subTest(principal=name):
+                summary = principal.call("GET", "/risk/summary")
+                self.assertEqual(summary.status, 200, summary.body)
+                self.assertEqual({row["site_id"] for row in summary.body["sites"]}, self.VISIBLE[name])
+                self.assertLessEqual({row["site_id"] for row in summary.body["assets"]}, self.VISIBLE[name])
+                self.assertEqual(sum(summary.body["active_findings_by_severity"].values()), len(self.VISIBLE[name]))
+        catalog = principals["admin"].call("GET", "/metrics/catalog")
+        self.assertEqual(catalog.status, 200, catalog.body)
+        metric = catalog.body["metrics"][0]["metric_id"]
+        alice = principals["alice"]
+        self.assertEqual(alice.call("GET", f"/metrics/{metric}?site_id=site-a").status, 200)
+        self.same_refusal(alice, f"/metrics/{metric}?site_id=site-b", f"/metrics/{metric}?site_id=nowhere")
+        unnamed = alice.call("GET", f"/metrics/{metric}")
+        self.assertEqual((unnamed.status, unnamed.body, unnamed.header("Cache-Control")),
+                         (400, {"detail": "site_id is required"}, "no-store"))
+        self.assertEqual(principals["admin"].call("GET", f"/metrics/{metric}").status, 200)
+
+    def test_legacy_collector_reads_withhold_unverified_site_claims(self) -> None:
+        """E11 and E12: a legacy collector's site is its own claim, so site readers see none of it.
+
+        Submissions and check-ins go through the real collector routes with the
+        configured collector token. Their site comes from the reporter's
+        deployment claim, check-ins update one global row, and a GUID can move
+        to a new collector ID. None of that is a verified site binding.
+        """
+
+        principals = self.principals()
+        readers = {name: principal for name, principal in principals.items() if name != "admin"}
+        collector_token = "fixture-collector-token-value"
+        machine = self.browser(origin=None)
+
+        def send(path: str, body: dict[str, Any]) -> None:
+            reply = machine.call("POST", path, body, csrf=None, headers={"X-OpenAssetWatch-Collector-Token": collector_token})
+            self.assertEqual(reply.status, 200, reply.body)
+
+        def inventory(guid: str, collector_id: str, site: str, name: str) -> dict[str, Any]:
+            return {"schema_version": "1.0", "collector_guid": guid, "collector_id": collector_id,
+                    "collector_name": name, "collector_version": "0.1.0", "mode": "passive",
+                    "collected_at": datetime.now(timezone.utc).isoformat(),
+                    "deployment": {"site_id": site, "deployment_id": site}, "labels": {"claimed": site},
+                    "supported_capabilities": ["device_inventory"], "enabled_capabilities": ["device_inventory"],
+                    "device": {"hostname": f"{collector_id}.example.test"}}
+
+        def check_in(guid: str, collector_id: str, site: str) -> dict[str, Any]:
+            return {"collector_guid": guid, "collector_id": collector_id, "collector_name": f"Renamed {collector_id}",
+                    "hostname": f"{collector_id}.example.test", "collector_version": "0.2.0", "mode": "passive",
+                    "deployment": {"site_id": site, "deployment_id": site}, "labels": {"claimed": site},
+                    "supported_capabilities": ["device_inventory", "network_observation"]}
+
+        def assert_readers_see_nothing() -> None:
+            for name, principal in readers.items():
+                with self.subTest(principal=name):
+                    collectors = principal.call("GET", "/collectors")
+                    self.assertEqual((collectors.status, collectors.body), (200, {"collectors": []}))
+                    latest = principal.call("GET", "/collectors/inventory/latest")
+                    self.assertEqual((latest.status, latest.body), (404, {"detail": "no inventory submissions found"}))
+
+        guid = "11111111-1111-4111-8111-111111111111"
+        with patch.dict(os.environ, {"OPENASSETWATCH_COLLECTOR_TOKEN": collector_token}):
+            assert_readers_see_nothing()
+            send("/collectors/inventory", inventory(guid, "collector-a", "site-a", "Collector A"))
+            # The claim became an ingest mapping to site-a, which is still not proof.
+            self.assertEqual(self.rows(
+                "SELECT m.mapping_status, c.site_id, src.authentication_class FROM legacy_submission_mappings m "
+                "JOIN canonical_inventory_collections c USING (canonical_collection_id) "
+                "JOIN canonical_ingestion_sources src ON src.source_id = c.source_id"),
+                [{"mapping_status": "mapped-on-ingest", "site_id": "site-a", "authentication_class": "legacy-shared"}])
+            assert_readers_see_nothing()
+            # A check-in changes the same global row with no site provenance.
+            send("/collectors/checkin", check_in(guid, "collector-a", "site-b"))
+            assert_readers_see_nothing()
+            # The GUID moves to a new collector ID, keeping the row's earlier fields.
+            send("/collectors/checkin", check_in(guid, "collector-renamed", "site-a"))
+            assert_readers_see_nothing()
+            # A newer observation claiming the other site.
+            send("/collectors/inventory", inventory("22222222-2222-4222-8222-222222222222", "collector-b", "site-b",
+                                                    "Collector B"))
+            assert_readers_see_nothing()
+
+        admin = principals["admin"]
+        collectors = admin.call("GET", "/collectors")
+        self.assertEqual(collectors.status, 200, collectors.body)
+        self.assertEqual([row["collector_id"] for row in collectors.body["collectors"]],
+                         ["collector-b", "collector-renamed"])
+        latest = admin.call("GET", "/collectors/inventory/latest")
+        self.assertEqual((latest.status, latest.body["collector_id"]), (200, "collector-b"))
+        self.assertEqual(admin.call("GET", "/assets").status, 200)
+
+    def test_a_revoked_grant_hides_site_reads_within_the_same_session(self) -> None:
+        findings = self.seed_findings()
+        admin = self.admin()
+        summary, alice = self.ready_operator(admin, "alice", site="site-a")
+        self.assertEqual(alice.call("GET", f"/findings/{findings['site-a']}").status, 200)
+        revoked = admin.call("POST", f"/admin/operators/{summary['operator_id']}/site-grants/site-a/revoke",
+                             {"expected_revision": summary["revision"]})
+        self.assertEqual(revoked.status, 200, revoked.body)
+        self.assertEqual(alice.call("GET", "/findings").body["items"], [])
+        self.same_refusal(alice, f"/findings/{findings['site-a']}", "/findings/fnd_" + "0" * 32)
+        self.assertEqual(alice.call("GET", "/auth/session").status, 200)
+
+    def test_held_and_administrator_reads_with_real_sessions(self) -> None:
+        # The identity modules bind the engine at import, like their own gated suites patch them.
+        for module in ("app.endpoint_agent_identity", "app.sensor_identity"):
+            for patcher in (patch(f"{module}.get_engine", return_value=self.database_engine),
+                            patch(f"{module}.ensure_database_schema")):
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        principals = self.principals()
+        for path in ("/kev/status", "/classifications", "/temporal/metrics", "/ai/status", "/hub/sensors"):
+            for name in ("admin", "alice"):
+                with self.subTest(path=path, principal=name):
+                    self.assertRefused(principals[name].call("GET", path), 403, "permission_denied")
+        for path in ("/admin/policies", "/admin/policy-assignments", "/admin/agents", "/admin/sensors",
+                     "/admin/agent-enrollments", "/admin/sensor-enrollments", "/admin/agent-identity/audit",
+                     "/admin/sensor-identity/audit"):
+            with self.subTest(path=path):
+                self.assertEqual(principals["admin"].call("GET", path).status, 200)
+                for name in ("alice", "bob", "carol"):
+                    self.assertRefused(principals[name].call("GET", path), 403, "permission_denied")
+
+    def test_the_administrative_token_reads_nothing_and_still_authorizes_its_writes(self) -> None:
+        token = "fixture-administrative-token-value"
+        anonymous = self.browser()
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token}):
+            for path in ("/findings", "/sites", "/admin/policies", "/kev/status", "/collectors"):
+                with self.subTest(path=path):
+                    self.assertRefused(anonymous.call("GET", path, headers={"X-OpenAssetWatch-Admin-Token": token}),
+                                       401, "authentication_required")
+            evaluated = anonymous.call("POST", "/admin/findings/evaluate", {"site_id": "site-a"},
+                                       headers={"X-OpenAssetWatch-Admin-Token": token})
+            self.assertEqual(evaluated.status, 200, evaluated.body)
+
+    def protected_reads(self) -> list[tuple[str, str]]:
+        """Every protected read as (kind, request path), with inputs that pass validation."""
+
+        from tests import test_protected_reads as reads
+
+        routes = reads.get_routes()
+        kinds = ([("site", path) for path in reads.SITE_SCOPED] + [("administrator", path) for path in reads.ADMINISTRATOR]
+                 + [("held", path) for path in reads.HELD] + [("site", path) for path in reads.DELEGATING])
+        return [(kind, reads.url(routes[path]).removeprefix("/api/v1")) for kind, path in sorted(kinds)]
+
+    def sweep(self, principal: Browser, status: int, code: str, *,
+              headers: dict[str, str] | None = None) -> None:
+        for kind, path in self.protected_reads():
+            with self.subTest(path=path, kind=kind, code=code):
+                reply = principal.call("GET", path, headers=headers)
+                self.assertRefused(reply, status, code)
+                # The refusal envelope carries nothing but its detail and code, and is never cached.
+                self.assertEqual(set(reply.body), {"detail", "code"})
+                self.assertEqual(reply.header("Cache-Control"), "no-store")
+
+    def test_every_protected_read_refuses_ended_and_unfinished_sessions(self) -> None:
+        admin = self.admin()
+        summary, revoked = self.ready_operator(admin, "revoked-reader", site="site-a")
+        self.assertEqual(admin.call("POST", f"/admin/operators/{summary['operator_id']}/sessions/revoke",
+                                    {"reason": "test"}).status, 204)
+        self.sweep(revoked, 401, "session_expired")
+        for administrator in (False, True):
+            name = "temporary-admin" if administrator else "temporary-reader"
+            self.create(admin, name, administrator=administrator)
+            temporary = self.browser()
+            self.assertEqual(temporary.login(name, TEMPORARY).status, 200)
+            self.sweep(temporary, 403, "password_change_required")
+        expired = self.admin()
+        self.offset = timedelta(minutes=30, seconds=1)
+        self.sweep(expired, 401, "session_expired")
+
+    def test_every_protected_read_refuses_collector_credentials_and_mixed_principals(self) -> None:
+        token, collector = "fixture-administrative-token-value", "fixture-collector-token-value"
+        anonymous, admin = self.browser(), self.admin()
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token, "OPENASSETWATCH_COLLECTOR_TOKEN": collector}):
+            self.sweep(anonymous, 401, "authentication_required")
+            self.sweep(anonymous, 401, "authentication_required", headers={"X-OpenAssetWatch-Collector-Token": collector})
+            self.sweep(anonymous, 401, "authentication_required", headers={"X-OpenAssetWatch-Admin-Token": token})
+            self.sweep(admin, 400, "ambiguous_principal", headers={"X-OpenAssetWatch-Admin-Token": token})
+
+    def test_every_protected_read_answers_a_valid_administrator_session(self) -> None:
+        for module in ("app.endpoint_agent_identity", "app.sensor_identity"):
+            for patcher in (patch(f"{module}.get_engine", return_value=self.database_engine),
+                            patch(f"{module}.ensure_database_schema")):
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        admin = self.admin()
+        refusals = {"authentication_required", "session_expired", "ambiguous_principal", "password_change_required"}
+        for kind, path in self.protected_reads():
+            with self.subTest(path=path, kind=kind):
+                reply = admin.call("GET", path)
+                if kind == "held":
+                    self.assertRefused(reply, 403, "permission_denied")
+                else:
+                    # Valid sample inputs name objects that may not exist: 200, or the route's own 404.
+                    self.assertIn(reply.status, (200, 404), reply.body)
+                    self.assertNotIn(reply.code, refusals | {"permission_denied"})
+                    self.assertEqual(reply.header("Cache-Control"), "no-store")
+
+    def issue_agent_credential(self, site: str) -> str:
+        """A real endpoint-agent credential for ``site``, through enrollment and exchange."""
+
+        from app.endpoint_agent_identity import create_agent_enrollment, exchange_agent_enrollment
+
+        for patcher in (patch("app.endpoint_agent_identity.get_engine", return_value=self.database_engine),
+                        patch("app.endpoint_agent_identity.ensure_database_schema")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        deployment = f"deployment-{site}"
+        enrollment = create_agent_enrollment(site_id=site, requested_deployment_id=deployment,
+                                             requested_display_name="Fixture Agent",
+                                             requested_agent_type="endpoint-agent", expires_in_minutes=60,
+                                             actor="api-admin-token")
+        return exchange_agent_enrollment(enrollment_token=enrollment["enrollment_token"], installation_id=deployment,
+                                         display_name="Fixture Agent", agent_version="0.1.0", platform="linux",
+                                         architecture="amd64", agent_type="endpoint-agent")["agent_credential"]
+
+    def test_the_collector_policy_read_keeps_the_collector_credential_only(self) -> None:
+        """E13: the collector policy read stays a machine read; no operator or automation principal reaches it."""
+
+        from app import main
+        from app.database import create_policy_assignment, upsert_collector_policy
+
+        collector_token, admin_token = "fixture-collector-token-value", "fixture-administrative-token-value"
+        agent_credential = self.issue_agent_credential("site-a")
+        policy = {"minimum_collector_version": "0.2.0", "license_status": "dev_mode",
+                  "assigned_capabilities": ["device_inventory"], "denied_capabilities": ["open_detector"],
+                  "policy": {"mode": "passive"}}
+        upsert_collector_policy(policy_id="fixture-policy", policy_name="Fixture", policy_version=3,
+                                policy_json=policy, enabled=True)
+        create_policy_assignment(assignment_name="fixture", policy_id="fixture-policy", enabled=True, priority=10,
+                                 collector_guid=None, collector_id="collector-assigned", deployment_id=None,
+                                 platform=None, label_selector=None)
+        machine, operator = self.browser(origin=None), self.admin()
+        path = "/collectors/policy?collector_id={}"
+        refused = (401, {"detail": "valid collector token required"})
+        with patch.dict(os.environ, {"OPENASSETWATCH_COLLECTOR_TOKEN": collector_token,
+                                     "OPENASSETWATCH_ADMIN_TOKEN": admin_token}):
+            assigned = machine.call("GET", path.format("collector-assigned"),
+                                    headers={"X-OpenAssetWatch-Collector-Token": collector_token})
+            self.assertEqual(assigned.status, 200, assigned.body)
+            self.assertEqual({key: assigned.body[key] for key in ("policy_id", "policy_version",
+                                                                  "minimum_collector_version", "assigned_capabilities",
+                                                                  "denied_capabilities", "policy")},
+                             {"policy_id": "fixture-policy", "policy_version": 3, "minimum_collector_version": "0.2.0",
+                              "assigned_capabilities": ["device_inventory"], "denied_capabilities": ["open_detector"],
+                              "policy": {"mode": "passive"}})
+            self.assertIsNone(assigned.header("Cache-Control"))
+            default = machine.call("GET", path.format("collector-other"),
+                                   headers={"X-OpenAssetWatch-Collector-Token": collector_token})
+            self.assertEqual((default.status, default.body), (200, main.default_collector_policy_payload()))
+            for name, principal, headers in (
+                ("missing credential", machine, {}),
+                ("wrong collector token", machine, {"X-OpenAssetWatch-Collector-Token": "wrong-token"}),
+                ("operator session only", operator, {}),
+                ("administrative token only", machine, {"X-OpenAssetWatch-Admin-Token": admin_token}),
+                ("endpoint-agent credential only", machine, {"X-OpenAssetWatch-Agent-Credential": agent_credential}),
+            ):
+                with self.subTest(principal=name):
+                    reply = principal.call("GET", path.format("collector-assigned"), headers=headers)
+                    self.assertEqual((reply.status, reply.body), refused)
+
+    def test_an_endpoint_credential_alone_reads_nothing(self) -> None:
+        agent_credential = self.issue_agent_credential("site-a")
+        self.sweep(self.browser(origin=None), 401, "authentication_required",
+                   headers={"X-OpenAssetWatch-Agent-Credential": agent_credential})
+
+    PIPELINE_SITES = {"site-a": ("host-a", (("fictional-native-library", "1.5.0"), ("fictional-native-helper", "3.0.0"))),
+                      "site-b": ("host-b", (("fictional-native-library", "1.5.0"),))}
+
+    def seed_pipeline(self) -> dict[str, Any]:
+        """Two sites with real data: bound agents, check-ins, inventory, components, matches, findings and risk.
+
+        Everything goes through the production write path: enrollment and
+        credential exchange, credential authentication, canonical ingestion and
+        its deterministic evaluation, and the authenticated check-in.
+        """
+
+        from app import main
+        from app.advisory_catalog import load_catalog
+        from app.advisory_store import SqlAdvisoryStore
+        from app.canonical_ingestion import endpoint_envelope, ingest
+        from app.endpoint_agent_contracts import EndpointInventoryRequest
+        from app.endpoint_agent_identity import authenticate_agent_request, record_authenticated_agent_checkin
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        catalog, checksum = load_catalog(os.path.join(os.path.dirname(os.path.dirname(__file__)), "catalogs",
+                                                      "synthetic-native-software-advisory-catalog.json"))
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
+        seeded: dict[str, Any] = {"now": now, "agents": {}}
+        for site, (host, packages) in self.PIPELINE_SITES.items():
+            credential = self.issue_agent_credential(site)
+            context = authenticate_agent_request(provided_token=credential)
+            seeded["agents"][site] = context.agent_id
+            record_authenticated_agent_checkin(context=context, received_at=now, payload={
+                "agent_version": "0.1.0", "platform": "linux", "architecture": "amd64", "hostname": host,
+                "health": "healthy", "observed_at": now.isoformat()})
+            payload = EndpointInventoryRequest.model_validate({
+                "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": f"batch-{site}",
+                "observed_at": now.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
+                "platform": "linux", "architecture": "amd64",
+                "software_sources": [{"source_id": "linux-dpkg", "platform": "linux", "status": "complete",
+                                      "observed_at": now.isoformat(), "record_count": len(packages),
+                                      "truncated": False}],
+                "assets": [{"asset_id": host, "hostname": f"{host}.example.test", "os": "Fictional Linux 1",
+                            "platform": "linux", "architecture": "amd64",
+                            "components": [{"component_type": "operating-system-package", "ecosystem": "deb",
+                                            "name": name, "version": version, "architecture": "amd64",
+                                            "package_manager": "dpkg", "install_scope": "system",
+                                            "collection_source_id": "linux-dpkg",
+                                            "source_record_id": f"{name}:amd64",
+                                            "evidence_method": "dpkg-native-query",
+                                            "observed_at": now.isoformat(), "confidence": 0.95}
+                                           for name, version in packages]}]})
+            acknowledgement = ingest(endpoint_envelope(payload=payload, context=context, received_at=now))
+            main._run_canonical_inventory_evaluation(canonical_collection_id=acknowledgement.canonical_collection_id)
+        return seeded
+
+    def grant(self, admin: Browser, operator_id: str, site: str, role: str) -> None:
+        revision = admin.call("GET", f"/admin/operators/{operator_id}").body["revision"]
+        reply = admin.call("POST", f"/admin/operators/{operator_id}/site-grants",
+                           {"expected_revision": revision, "site_id": site, "role": role})
+        self.assertEqual(reply.status, 200, reply.body)
+
+    def revoke(self, admin: Browser, operator_id: str, site: str) -> None:
+        revision = admin.call("GET", f"/admin/operators/{operator_id}").body["revision"]
+        reply = admin.call("POST", f"/admin/operators/{operator_id}/site-grants/{site}/revoke",
+                           {"expected_revision": revision})
+        self.assertEqual(reply.status, 200, reply.body)
+
+    def body(self, principal: Browser, path: str, status: int = 200) -> Any:
+        reply = principal.call("GET", path)
+        self.assertEqual(reply.status, status, (path, reply.body))
+        self.assertEqual(reply.header("Cache-Control"), "no-store")
+        return reply.body
+
+    def assertParity(self, principal: Browser, foreign: str, missing: str) -> None:
+        """A foreign object or site answers exactly like a missing one."""
+
+        first, second = principal.call("GET", foreign), principal.call("GET", missing)
+        self.assertEqual((first.status, first.body), (second.status, second.body), foreign)
+
+    def test_pipeline_reads_follow_the_grants_with_exact_oracles(self) -> None:
+        """Agents, Control Tower, components, findings, work events, importance, risk and metrics.
+
+        Site A has one host with two packages (one vulnerable), site B one host
+        with one vulnerable package, and site C is granted but has no data.
+        """
+
+        from app.asset_importance_store import SqlAssetImportanceStore
+        from app.finding_work_store import SqlFindingWorkStore
+
+        with self.database_engine.begin() as connection:
+            connection.execute(text("INSERT INTO sites (site_id, name) VALUES ('site-c', 'Site C')"))
+        seeded = self.seed_pipeline()
+        now = seeded["now"]
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        _, bob = self.ready_operator(admin, "bob", site="site-b", role="responder")
+        dana_summary, dana = self.ready_operator(admin, "dana", site="site-a", role="reviewer")
+        self.grant(admin, dana_summary["operator_id"], "site-b", "viewer")
+        _, erin = self.ready_operator(admin, "erin", site="site-c")
+        _, carol = self.ready_operator(admin, "carol")
+        visible = {"admin": {"site-a", "site-b"}, "alice": {"site-a"}, "bob": {"site-b"}, "dana": {"site-a", "site-b"},
+                   "erin": set(), "carol": set()}
+        principals = {"admin": admin, "alice": alice, "bob": bob, "dana": dana, "erin": erin, "carol": carol}
+        findings = {row["site_id"]: row["finding_id"] for row in self.rows(
+            "SELECT site_id, finding_id FROM findings WHERE rule_id = 'vulnerable-component'")}
+        events = SqlFindingWorkStore()
+        events.create_work_item(findings["site-a"], actor="fixture", owner_kind="team", owner_label="Net Ops",
+                                note="checked", at=now)
+        importance = SqlAssetImportanceStore()
+        importance.assign("site-a", "host-a", importance="critical", reason="fixture", actor="fixture",
+                          expected_revision=None, at=now)
+        importance.assign("site-b", "host-b", importance="high", reason="fixture", actor="fixture",
+                          expected_revision=None, at=now)
+        expected = {"site-a": {"components": 2, "findings": 2, "assets": {"host-a"}},
+                    "site-b": {"components": 1, "findings": 2, "assets": {"host-b"}}}
+        everything = {path: self.body(admin, path) for path in ("/components", "/findings", "/risk/summary")}
+
+        for name, principal in principals.items():
+            sites = visible[name]
+            with self.subTest(principal=name):
+                agents = self.body(principal, "/agents")["agents"]
+                self.assertEqual({(row["site_id"], row["agent_id"]) for row in agents},
+                                 {(site, seeded["agents"][site]) for site in sites})
+                check_ins = self.body(principal, "/control-tower/check-ins")["check_ins"]
+                self.assertEqual(sorted(row["site_id"] for row in check_ins), sorted(sites))
+                assets = self.body(principal, "/control-tower/assets")["assets"]
+                self.assertEqual({row["asset_id"] for row in assets},
+                                 set().union(*(expected[site]["assets"] for site in sites)))
+                for path, key in (("/components", "components"), ("/findings", "findings")):
+                    listed = self.body(principal, path)
+                    self.assertEqual(listed["total"], sum(expected[site][key] for site in sites))
+                    # The same rows, in the administrator's order, restricted to the granted sites.
+                    self.assertEqual([item["site_id"] for item in listed["items"]],
+                                     [item["site_id"] for item in everything[path]["items"] if item["site_id"] in sites])
+                summary = self.body(principal, "/risk/summary")
+                self.assertEqual(summary["sites"],
+                                 [row for row in everything["/risk/summary"]["sites"] if row["site_id"] in sites])
+                self.assertEqual(sorted(row["finding_count"] for row in summary["sites"]),
+                                 [expected[site]["findings"] for site in sorted(sites)])
+                listed_importance = self.body(principal, "/asset-importance")
+                self.assertEqual({(item["site_id"], item["asset_id"], item["importance"])
+                                  for item in listed_importance["items"]},
+                                 {(site, *row) for site, row in (("site-a", ("host-a", "critical")),
+                                                                 ("site-b", ("host-b", "high"))) if site in sites})
+                for site in ("site-a", "site-b"):
+                    host = next(iter(expected[site]["assets"]))
+                    paths = (f"/components/assets/{host}?site_id={site}", f"/findings/{findings[site]}/work-item/events",
+                             f"/sites/{site}/assets/{host}/importance", f"/risk/assets/{host}?site_id={site}",
+                             f"/metrics/findings.open-by-band?site_id={site}")
+                    missing = (f"/components/assets/host-missing?site_id={site}",
+                               "/findings/fnd_" + "0" * 32 + "/work-item/events",
+                               "/sites/nowhere/assets/host-missing/importance",
+                               "/risk/assets/host-missing?site_id=nowhere",
+                               "/metrics/findings.open-by-band?site_id=nowhere")
+                    if site in sites:
+                        self.assertEqual(self.body(principal, paths[0])["total"], expected[site]["components"])
+                        self.assertEqual(self.body(principal, paths[2])["importance"],
+                                         "critical" if site == "site-a" else "high")
+                        self.assertEqual(self.body(principal, paths[3])["finding_count"], expected[site]["findings"])
+                        metric = self.body(principal, paths[4])
+                        self.assertEqual((metric["status"], metric["filters"]["site_id"], metric["total"]["value"]),
+                                         ("measured", site, float(expected[site]["findings"])))
+                        self.assertEqual({row["dimensions"]["action_band"]: row["value"] for row in metric["breakdown"]},
+                                         {"act-now": 0.0, "prioritize": 0.0, "plan": 2.0, "monitor": 0.0,
+                                          "no-current-decision": 0.0})
+                        if site == "site-a":
+                            self.assertEqual(self.body(principal, paths[1])["total"], 1)
+                    else:
+                        for foreign, absent in zip(paths, missing):
+                            if foreign.startswith("/components/"):
+                                # A foreign site is an empty page, like an asset with no components.
+                                self.assertEqual(self.body(principal, foreign), self.body(principal, absent))
+                            elif site == "site-a" or "work-item" not in foreign:
+                                self.assertParity(principal, foreign, absent)
+
+        # Pagination: the second page of one is the second row, with the full total.
+        page = self.body(dana, "/components?limit=1&offset=1")
+        self.assertEqual((page["total"], page["limit"], page["offset"]), (3, 1, 1))
+        self.assertEqual(page["items"], [self.body(dana, "/components")["items"][1]])
+        # An explicit foreign site gives the same empty page as a site that does not exist.
+        self.assertEqual(self.body(bob, "/components?site_id=site-a"), self.body(bob, "/components?site_id=nowhere"))
+        self.assertEqual(self.body(dana, "/findings?site_id=site-a")["total"], 2)
+        # Cutoffs: nothing updated after now plus an hour, or before the seed.
+        later = (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        earlier = (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+        self.assertEqual(self.body(dana, f"/findings?updated_after={later}")["total"], 0)
+        self.assertEqual(self.body(dana, f"/findings?updated_before={earlier}")["total"], 0)
+        self.assertEqual(self.body(dana, f"/findings?updated_after={earlier}")["total"], 4)
+        # Every site role reads site A identically.
+        for path in ("/findings?site_id=site-a", "/components?site_id=site-a", "/risk/sites/site-a"):
+            self.assertEqual(self.body(alice, path), self.body(dana, path))
+
+    def test_legacy_site_claims_do_not_reach_a_site_readers_control_tower(self) -> None:  # E14, E16 (and E06, E15 below)
+        """E14 and E16: a legacy observation names its own site, so it never enters a site reader's view.
+
+        Site A holds one bound host. A legacy collector then claims site A for a
+        new device, a new network address and a newer sighting of the bound
+        host, and an anonymous legacy check-in claims site A for a new agent.
+        The site A reader's asset list and every summary counter stay exactly
+        as they were, and no claimed hostname or address appears. The
+        administrator sees the legacy rows.
+        """
+
+        self.seed_pipeline()
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        assets_before = self.body(alice, "/control-tower/assets")
+        summary_before = self.body(alice, "/control-tower/summary")
+        self.assertEqual([row["asset_id"] for row in assets_before["assets"]], ["host-a"])
+        self.assertEqual(summary_before, {"site_count": 1, "agent_count": 1, "checkin_count": 1, "asset_count": 1,
+                                          "evidence_count": assets_before["assets"][0]["evidence_count"]})
+        admin_before = self.body(admin, "/control-tower/summary")
+
+        collector_token = "fixture-collector-token-value"
+        machine = self.browser(origin=None)
+        claimed = {"schema_version": "1.0", "collector_guid": "22222222-2222-4222-8222-222222222222",
+                   "collector_id": "legacy-claimer", "collector_name": "Legacy claimer", "collector_version": "0.1.0",
+                   "mode": "passive", "collected_at": datetime.now(timezone.utc).isoformat(),
+                   "deployment": {"site_id": "site-a", "deployment_id": "site-a"},
+                   "supported_capabilities": ["device_inventory"], "enabled_capabilities": ["device_inventory"],
+                   "device": {"asset_id": "legacy-device", "hostname": "legacy-device.example.test",
+                              "primary_ip": "10.66.0.9"},
+                   "network": [{"asset_id": "host-a", "ip_address": "10.66.0.8", "mac_address": "02:00:00:66:00:08"},
+                               {"ip_address": "10.66.0.10", "mac_address": "02:00:00:66:00:10"}]}
+        with patch.dict(os.environ, {"OPENASSETWATCH_COLLECTOR_TOKEN": collector_token}):
+            reply = machine.call("POST", "/collectors/inventory", claimed, csrf=None,
+                                 headers={"X-OpenAssetWatch-Collector-Token": collector_token})
+            self.assertEqual(reply.status, 200, reply.body)
+        reply = machine.call("POST", "/agents/check-in", {"site_id": "site-a", "agent_id": "legacy-agent-claimer",
+                                                          "hostname": "legacy-agent.example.test",
+                                                          "version": "0.1.0"}, csrf=None)
+        self.assertEqual(reply.status, 200, reply.body)
+
+        admin_assets = {row["asset_id"]: row for row in self.body(admin, "/control-tower/assets")["assets"]}
+        self.assertTrue({"legacy-device", "02:00:00:66:00:10"} <= set(admin_assets), sorted(admin_assets))
+        admin_after = self.body(admin, "/control-tower/summary")
+        self.assertGreater(admin_after["asset_count"], admin_before["asset_count"])
+        self.assertEqual(admin_after["agent_count"], admin_before["agent_count"] + 1)
+        self.assertEqual(admin_after["checkin_count"], admin_before["checkin_count"] + 1)
+
+        assets_after = self.body(alice, "/control-tower/assets")
+        self.assertEqual(assets_after, assets_before)
+        self.assertEqual(self.body(alice, "/control-tower/summary"), summary_before)
+        for leaked in ("legacy-device", "10.66.0.8", "10.66.0.9", "10.66.0.10", "02:00:00:66", "legacy-agent"):
+            self.assertNotIn(leaked, json.dumps(assets_after))
+        self.check_agents_and_check_ins_keep_proven_history(admin, alice, machine, collector_token)
+
+    def check_agents_and_check_ins_keep_proven_history(self, admin: Browser, alice: Browser, machine: Browser,
+                                                       collector_token: str) -> None:
+        """E06, E15 and E16: agents, check-ins and their counters count only what the server proved.
+
+        A check-in is proven by the audit record the server wrote when it
+        accepted that check-in with a bound credential, so it stays visible
+        after the credential is rotated and the agent revoked. A legacy
+        check-in, and a sensor check-in sent with the shared development
+        token, name their own site and agent: they are withheld. Site B's
+        proven rows are foreign to the site A reader.
+        """
+
+        from app.endpoint_agent_identity import revoke_agent, rotate_agent_credential
+
+        # The sensor module binds its own engine at import; point it at this test's database.
+        for patcher in (patch("app.sensor_identity.get_engine", return_value=self.database_engine),
+                        patch("app.sensor_identity.ensure_database_schema")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        agents = {row["site_id"]: row["agent_id"] for row in self.rows(
+            "SELECT site_id, agent_id FROM agent_enrollments WHERE identity_status = 'active'")}
+        with patch.dict(os.environ, {"OPENASSETWATCH_COLLECTOR_TOKEN": collector_token}):
+            reply = machine.call("POST", "/sensors/check-in", {"site_id": "site-a", "sensor_id": "sensor-claimer",
+                                                               "sensor_name": "Claimed sensor"}, csrf=None,
+                                 headers={"X-OpenAssetWatch-Collector-Token": collector_token})
+            self.assertEqual(reply.status, 200, reply.body)
+        reply = machine.call("POST", "/agents/check-in", {"site_id": "site-a", "hostname": "anonymous.example.test"},
+                             csrf=None)
+        self.assertEqual(reply.status, 200, reply.body)
+
+        def bound_check_in(credential: str) -> int:
+            body = {"agent_version": "0.1.0", "platform": "linux", "architecture": "amd64", "hostname": "host-a",
+                    "health": "healthy", "observed_at": datetime.now(timezone.utc).isoformat()}
+            return machine.call("POST", "/agents/check-in", body, csrf=None,
+                                headers={"X-OpenAssetWatch-Agent-Credential": credential}).status
+
+        # Rotate, check in with the new credential, then revoke: history stays, new check-ins stop.
+        rotated = rotate_agent_credential(agents["site-a"], actor="fixture")["agent_credential"]
+        self.assertEqual(bound_check_in(rotated), 200)
+        proven = self.rows("SELECT id, agent_id FROM agent_checkins WHERE site_id = 'site-a' "
+                           "AND agent_id = :agent ORDER BY received_at DESC, id DESC", agent=agents["site-a"])
+        self.assertEqual(len(proven), 2)
+        before_revoke = self.body(alice, "/control-tower/check-ins")
+        revoke_agent(agents["site-a"], actor="fixture")
+        self.assertEqual(bound_check_in(rotated), 401)
+
+        check_ins = self.body(alice, "/control-tower/check-ins")
+        self.assertEqual([(row["id"], row["agent_id"]) for row in check_ins["check_ins"]],
+                         [(row["id"], row["agent_id"]) for row in proven])
+        self.assertEqual(check_ins, before_revoke)
+        listed = self.body(alice, "/agents")["agents"]
+        self.assertEqual([(row["agent_id"], row["identity_status"]) for row in listed],
+                         [(agents["site-a"], "revoked")])
+        summary = self.body(alice, "/control-tower/summary")
+        self.assertEqual((summary["agent_count"], summary["checkin_count"]), (len(listed), len(proven)))
+        self.assertEqual(summary["site_count"], 1)
+        for leaked in ("legacy-agent", "sensor-claimer", "anonymous.example.test", agents["site-b"]):
+            self.assertNotIn(leaked, json.dumps([check_ins, listed]))
+
+        # The administrator's view is unchanged: every row, proven or not.
+        admin_agents = {row["agent_id"] for row in self.body(admin, "/agents")["agents"]}
+        self.assertTrue({agents["site-a"], agents["site-b"], "legacy-agent-claimer"} <= admin_agents, admin_agents)
+        admin_check_ins = {row["agent_id"] for row in self.body(admin, "/control-tower/check-ins?limit=100")["check_ins"]}
+        self.assertTrue({agents["site-a"], agents["site-b"], "legacy-agent-claimer", "sensor-claimer", None}
+                        <= admin_check_ins, admin_check_ins)
+        total = self.rows("SELECT COUNT(*) AS n FROM agent_checkins")[0]["n"]
+        self.assertEqual(self.body(admin, "/control-tower/summary")["checkin_count"], total)
+
+    def test_site_readers_see_only_proven_agent_fields(self) -> None:
+        """E06: a proven agent's displayed fields and order come only from proven evidence.
+
+        A shared-development sensor check-in may name a bound sensor and
+        rewrite its stored name, version, hostname and freshness; an old
+        stored row may hold anything. For a site reader every agent shows the
+        values of its latest proven check-in (none for a sensor, whose
+        check-ins are never proven), the mode its agent type fixes, its
+        identifier when no proven name exists, and freshness from proven
+        check-ins or its bound credential's last use. Administrators and the
+        machine routes are unchanged.
+        """
+
+        from app.endpoint_agent_identity import rotate_agent_credential
+        from app.sensor_identity import create_sensor_enrollment, exchange_sensor_enrollment
+
+        for patcher in (patch("app.sensor_identity.get_engine", return_value=self.database_engine),
+                        patch("app.sensor_identity.ensure_database_schema")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        seeded = self.seed_pipeline()
+        endpoint = seeded["agents"]["site-a"]
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        machine = self.browser(origin=None)
+        enrollment = create_sensor_enrollment(site_id="site-a", requested_sensor_id=None,
+                                              requested_sensor_name="Lobby sensor",
+                                              sensor_type="passive-network-sensor")
+        credential = exchange_sensor_enrollment(enrollment_token=enrollment["enrollment_token"], sensor_id="sensor-a1",
+                                                sensor_name="Lobby sensor", sensor_type="passive-network-sensor",
+                                                sensor_version="1.0.0", platform="linux")["sensor_credential"]
+
+        def sensor_check_in(token: str, name: str, version: str) -> int:
+            return machine.call("POST", "/sensors/check-in", {"site_id": "site-a", "sensor_id": "sensor-a1",
+                                                             "sensor_name": name, "sensor_version": version},
+                                csrf=None, headers={"X-OpenAssetWatch-Collector-Token": token}).status
+
+        self.assertEqual(sensor_check_in(credential, "Lobby sensor", "1.0.0"), 200)  # Bound: proven freshness.
+        proven_seen = self.rows("SELECT MAX(last_used_at) AS at FROM sensor_credentials "
+                                "WHERE sensor_id = 'sensor-a1'")[0]["at"]
+        # A newer bound endpoint check-in, so proven order puts the endpoint first.
+        rotated = rotate_agent_credential(endpoint, actor="fixture")["agent_credential"]
+        self.assertEqual(machine.call("POST", "/agents/check-in", {
+            "agent_version": "0.1.0", "platform": "linux", "architecture": "amd64", "hostname": "host-a",
+            "health": "healthy", "observed_at": datetime.now(timezone.utc).isoformat()}, csrf=None,
+            headers={"X-OpenAssetWatch-Agent-Credential": rotated}).status, 200)
+        # The shared development token names the bound sensor; the machine route still accepts it.
+        shared = "fixture-shared-development-token"
+        with patch.dict(os.environ, {"OPENASSETWATCH_COLLECTOR_TOKEN": shared}):
+            self.assertEqual(sensor_check_in(shared, "spoofed-name", "6.6.6"), 200)
+        self.assertEqual(self.rows("SELECT display_name, version FROM agent_enrollments WHERE agent_id = 'sensor-a1'"),
+                         [{"display_name": "spoofed-name", "version": "6.6.6"}])
+        # An old stored row with values no proven writer set, and a freshness in the future.
+        with self.database_engine.begin() as connection:
+            connection.execute(text(
+                "UPDATE agent_enrollments SET display_name = 'old-stored-name', hostname = 'old-host.example.test', "
+                "version = '0.0.1', mode = 'old-mode', last_seen_at = NOW() + INTERVAL '1 day', "
+                "updated_at = NOW() + INTERVAL '1 day' WHERE agent_id = 'sensor-a1'"))
+            connection.execute(text(
+                "UPDATE agent_enrollments SET display_name = 'old-endpoint-name', hostname = 'old-endpoint-host', "
+                "platform = 'old-platform', architecture = 'old-arch', version = '9.9.9', mode = 'old-endpoint-mode', "
+                "last_seen_at = NOW() + INTERVAL '2 days' WHERE agent_id = :agent"), {"agent": endpoint})
+        proven_check_in = self.rows("SELECT received_at FROM agent_checkins WHERE agent_id = :agent "
+                                    "ORDER BY received_at DESC LIMIT 1", agent=endpoint)[0]["received_at"]
+
+        listed = self.body(alice, "/agents")["agents"]
+        self.assertEqual([row["agent_id"] for row in listed], [endpoint, "sensor-a1"])
+        endpoint_row, sensor_row = listed
+        fields = ("display_name", "hostname", "platform", "architecture", "version", "mode")
+        self.assertEqual({key: endpoint_row[key] for key in fields},
+                         {"display_name": "host-a", "hostname": "host-a", "platform": "linux",
+                          "architecture": "amd64", "version": "0.1.0", "mode": "endpoint-inventory"})
+        self.assertEqual(datetime.fromisoformat(endpoint_row["last_seen_at"]), proven_check_in)
+        self.assertEqual({key: sensor_row[key] for key in fields},
+                         {"display_name": "sensor-a1", "hostname": None, "platform": None, "architecture": None,
+                          "version": None, "mode": "passive-network"})
+        self.assertEqual(datetime.fromisoformat(sensor_row["last_seen_at"]), proven_seen)
+        for row in listed:
+            self.assertLessEqual(datetime.fromisoformat(row["updated_at"]), datetime.now(timezone.utc))
+        for leaked in ("spoofed-name", "6.6.6", "old-stored-name", "old-host", "0.0.1", "old-mode",
+                       "old-endpoint", "old-platform", "old-arch", "9.9.9"):
+            self.assertNotIn(leaked, json.dumps(listed))
+        self.assertEqual(self.body(alice, "/control-tower/summary")["agent_count"], len(listed))
+
+        # The administrator reads the stored rows exactly as before, in stored order.
+        stored = {row["agent_id"]: row for row in self.body(admin, "/agents")["agents"]}
+        self.assertEqual((stored["sensor-a1"]["display_name"], stored["sensor-a1"]["version"],
+                          stored["sensor-a1"]["hostname"], stored["sensor-a1"]["mode"]),
+                         ("old-stored-name", "0.0.1", "old-host.example.test", "old-mode"))
+        self.assertEqual((stored[endpoint]["display_name"], stored[endpoint]["version"]),
+                         ("old-endpoint-name", "9.9.9"))
+        self.assertEqual(list(stored)[:2], [endpoint, "sensor-a1"])
+
+    def ingest_host(self, site: str, host: str, packages: tuple[tuple[str, str], ...]) -> None:
+        """A newer bound observation in one site, through the production write path and its evaluation."""
+
+        from app import main
+        from app.canonical_ingestion import endpoint_envelope, ingest
+        from app.endpoint_agent_contracts import EndpointInventoryRequest
+        from app.endpoint_agent_identity import authenticate_agent_request
+
+        context = authenticate_agent_request(provided_token=self.issue_agent_credential(site))
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        payload = EndpointInventoryRequest.model_validate({
+            "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": f"batch-{site}-{host}-{now.timestamp()}",
+            "observed_at": now.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
+            "platform": "linux", "architecture": "amd64",
+            "software_sources": [{"source_id": "linux-dpkg", "platform": "linux", "status": "complete",
+                                  "observed_at": now.isoformat(), "record_count": len(packages), "truncated": False}],
+            "assets": [{"asset_id": host, "hostname": f"{host}.example.test", "os": "Fictional Linux 1",
+                        "platform": "linux", "architecture": "amd64",
+                        "components": [{"component_type": "operating-system-package", "ecosystem": "deb",
+                                        "name": name, "version": version, "architecture": "amd64",
+                                        "package_manager": "dpkg", "install_scope": "system",
+                                        "collection_source_id": "linux-dpkg", "source_record_id": f"{name}:amd64",
+                                        "evidence_method": "dpkg-native-query", "observed_at": now.isoformat(),
+                                        "confidence": 0.95} for name, version in packages]}]})
+        main._run_canonical_inventory_evaluation(canonical_collection_id=ingest(
+            endpoint_envelope(payload=payload, context=context, received_at=now)).canonical_collection_id)
+
+    def test_site_risk_and_metrics_hold_against_higher_newer_foreign_changes(self) -> None:
+        """Rows 48 and 51: site A's risk and metrics, exactly, before and after site B grows.
+
+        Site B then gains a host with more vulnerable packages and a newer
+        remediation report. Site A's counts, ranks under a limit, ratio
+        denominator, report window cutoffs and source freshness do not move.
+        """
+
+        from app.finding_work_store import SqlFindingWorkStore
+
+        self.seed_pipeline()
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        findings = {row["site_id"]: row["finding_id"] for row in self.rows(
+            "SELECT site_id, finding_id FROM findings WHERE rule_id = 'vulnerable-component' ORDER BY finding_id")}
+        work = SqlFindingWorkStore()
+        reported_at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        item = work.create_work_item(findings["site-a"], actor="fixture", owner_kind=None, owner_label=None,
+                                     note=None, at=reported_at - timedelta(minutes=1))
+        work.change_status(findings["site-a"], actor="fixture", status="done",
+                           expected_revision=item["revision"], note=None, at=reported_at)
+        # A later evaluation of site A records an outcome for its report.
+        self.ingest_host("site-a", "host-a", self.PIPELINE_SITES["site-a"][1])
+        severity = {row["severity"]: row["count"] for row in self.rows(
+            "SELECT severity, COUNT(*) AS count FROM findings WHERE site_id = 'site-a' "
+            "AND status IN ('active', 'acknowledged') GROUP BY severity")}
+        before_cut = (reported_at - timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+        after_cut = (reported_at + timedelta(seconds=1)).isoformat().replace("+00:00", "Z")
+        metric = "/metrics/{}?site_id=site-a"
+        paths = {"risk": "/risk/summary", "risk-top": "/risk/summary?limit=1", "risk-site": "/risk/sites/site-a",
+                 "open": metric.format("findings.open-by-band"), "reports": metric.format("remediation.reports"),
+                 "rate": metric.format("remediation.verification-rate"),
+                 "reports-before": metric.format("remediation.reports") + f"&end={before_cut}",
+                 "reports-after": metric.format("remediation.reports") + f"&start={after_cut}"}
+
+        def read() -> dict[str, Any]:
+            result = {}
+            for key, path in paths.items():
+                body = self.body(alice, path)
+                if key not in ("risk", "risk-top", "risk-site"):
+                    # Request-time values: when it was computed and any window bound not given.
+                    body = {name: value for name, value in body.items() if name != "computed_at"}
+                    body["time_range"] = {bound: (value if f"{bound}=" in path else None)
+                                          for bound, value in body["time_range"].items()}
+                result[key] = body
+            return result
+
+        before = read()
+        risk = before["risk"]
+        self.assertEqual([(row["site_id"], row["asset_count"], row["finding_count"]) for row in risk["sites"]],
+                         [("site-a", 1, 2)])
+        self.assertEqual([(row["asset_id"], row["finding_count"]) for row in risk["assets"]], [("host-a", 2)])
+        self.assertEqual(risk["active_findings_by_severity"], severity)
+        self.assertEqual(before["risk-top"]["assets"], risk["assets"][:1])
+        self.assertEqual(before["risk-site"], risk["sites"][0])
+        self.assertEqual(before["open"]["total"]["value"], 2.0)
+        self.assertEqual((before["reports"]["status"], before["reports"]["status_reasons"],
+                          before["reports"]["total"]["value"]), ("partial", ["HISTORY_STARTS_AFTER_WINDOW_START"], 1.0))
+        observed = {key: (before[key]["status"], before[key]["status_reasons"], before[key]["total"]["value"],
+                          before[key]["total"]["numerator"], before[key]["total"]["denominator"])
+                    for key in ("reports-before", "reports-after", "rate")}
+        # The window ending before the report has no history yet; the one starting after it counts none.
+        self.assertEqual(observed, {
+            "reports-before": ("not-measured", ["NO_HISTORY_IN_WINDOW"], None, None, None),
+            "reports-after": ("partial", ["HISTORY_STARTS_AFTER_WINDOW_START"], 0.0, None, None),
+            "rate": ("partial", ["HISTORY_STARTS_AFTER_WINDOW_START"], 0.0, 0, 1)})
+        freshness = {row["source"]: row["latest_record_at"] for row in before["rate"]["source_freshness"]}
+        self.assertEqual(set(freshness), {"finding-evaluation", "work-events"})
+        self.assertTrue(all(freshness.values()), freshness)
+
+        # Site B: a newer report, then a new host with more vulnerable packages whose
+        # evaluation is newer than anything in site A and records B's outcome.
+        item = work.create_work_item(findings["site-b"], actor="fixture", owner_kind=None, owner_label=None,
+                                     note=None, at=reported_at + timedelta(minutes=2))
+        work.change_status(findings["site-b"], actor="fixture", status="done",
+                           expected_revision=item["revision"], note=None, at=reported_at + timedelta(minutes=3))
+        from app.asset_importance_store import SqlAssetImportanceStore
+
+        SqlAssetImportanceStore().assign("site-b", "host-b", importance="critical", reason="fixture", actor="fixture",
+                                         expected_revision=None, at=datetime.now(timezone.utc))
+        both = (("fictional-native-library", "1.5.0"), ("fictional-native-helper", "3.0.0"))
+        self.ingest_host("site-b", "host-b", both)
+        self.ingest_host("site-b", "host-b9", both)
+        b_rate = self.body(admin, "/metrics/remediation.verification-rate?site_id=site-b")["total"]
+        self.assertEqual(b_rate["denominator"], 1)
+        # Site B now has more assets, more findings and the newest evaluation. The synthetic
+        # catalog scores every host 30, so site A sorts first on the tie (score, then site).
+        admin_risk = self.body(admin, "/risk/summary")
+        self.assertEqual([(r["site_id"], r["score"], r["asset_count"], r["finding_count"]) for r in admin_risk["sites"]],
+                         [("site-a", 30, 1, 2), ("site-b", 30, 2, 4)])
+        self.assertEqual(self.body(admin, "/risk/summary?limit=1")["assets"][0]["site_id"], "site-a")
+        # The grant filter applies before the limit: a site B reader's top asset is from B.
+        _, bob = self.ready_operator(admin, "bob", site="site-b")
+        self.assertEqual([row["site_id"] for row in self.body(bob, "/risk/summary?limit=1")["assets"]], ["site-b"])
+        self.assertEqual(read(), before)
+
+    def test_vulnerability_reads_follow_the_grants(self) -> None:
+        """Rows 60 to 62: populated vulnerability pages, scoped by grant, over HTTP.
+
+        Each page holds exactly the published match fields. The library
+        installed in both sites gives one advisory shared by A and B; the
+        oracle is the store call the handler makes, with the site list the
+        gate yields.
+        """
+
+        from app import main
+        from app.vulnerability_contracts import VulnerabilityMatchResponse
+
+        with self.database_engine.begin() as connection:
+            connection.execute(text("INSERT INTO sites (site_id, name) VALUES ('site-c', 'Site C')"))
+        self.seed_pipeline()
+        store = main._vulnerability_store()
+        published = set(VulnerabilityMatchResponse.model_fields)
+
+        def expected(sites: tuple[str, ...] | None, **filters: Any) -> list[tuple[str, str]]:
+            page = store.list_matches(authorized_sites=sites, limit=200, **filters)
+            return [(item["match_id"], item["site_id"]) for item in page["items"]]
+
+        def read(principal: Browser, path: str) -> list[tuple[str, str]]:
+            page = self.body(principal, path)
+            for item in page["items"]:
+                self.assertEqual(set(item), published, path)
+            self.assertEqual(page["total"], len(page["items"]), path)
+            return [(item["match_id"], item["site_id"]) for item in page["items"]]
+
+        everything = expected(None)
+        site_a, site_b = expected(("site-a",)), expected(("site-b",))
+        self.assertEqual({site for _, site in site_a}, {"site-a"})
+        self.assertEqual({site for _, site in site_b}, {"site-b"})
+        self.assertEqual(sorted(site_a + site_b), sorted(everything))
+        advisories = {}
+        for item in store.list_matches(authorized_sites=None, limit=200)["items"]:
+            advisories.setdefault(item["advisory_id"], set()).add(item["site_id"])
+        shared = [advisory for advisory, sites in advisories.items() if sites == {"site-a", "site-b"}]
+        self.assertEqual(len(shared), 1, advisories)
+        shared = shared[0]
+
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        _, bob = self.ready_operator(admin, "bob", site="site-b", role="responder")
+        dana_summary, dana = self.ready_operator(admin, "dana", site="site-a", role="reviewer")
+        self.grant(admin, dana_summary["operator_id"], "site-b", "viewer")
+        _, erin = self.ready_operator(admin, "erin", site="site-c")
+        _, carol = self.ready_operator(admin, "carol")
+        grants = {"admin": (admin, None), "alice": (alice, ("site-a",)), "bob": (bob, ("site-b",)),
+                  "dana": (dana, ("site-a", "site-b")), "erin": (erin, ("site-c",)), "carol": (carol, ())}
+        for name, (principal, sites) in grants.items():
+            with self.subTest(principal=name):
+                self.assertEqual(read(principal, "/vulnerabilities?limit=200"), expected(sites))
+                self.assertEqual(read(principal, f"/vulnerabilities/advisories/{shared}"),
+                                 expected(sites, advisory_id=shared))
+        self.assertEqual(len(expected(None, advisory_id=shared)), 2)
+        self.assertEqual(read(alice, f"/vulnerabilities/advisories/{shared}"),
+                         expected(("site-a",), advisory_id=shared))
+        # Positive asset pages, then hidden pages that read like missing ones.
+        self.assertEqual(read(alice, "/vulnerabilities/assets/host-a?site_id=site-a"),
+                         expected(("site-a",), site_id="site-a", asset_id="host-a"))
+        self.assertEqual(read(bob, "/vulnerabilities/assets/host-b?site_id=site-b"),
+                         expected(("site-b",), site_id="site-b", asset_id="host-b"))
+        self.assertEqual(read(dana, "/vulnerabilities?site_id=site-a&limit=200"), site_a)
+        self.assertTrue(site_a and site_b)
+        for principal, foreign, missing in (
+                (alice, "/vulnerabilities?site_id=site-b", "/vulnerabilities?site_id=nowhere"),
+                (alice, "/vulnerabilities/assets/host-b?site_id=site-b", "/vulnerabilities/assets/nothing?site_id=nowhere"),
+                (bob, "/vulnerabilities/assets/host-a?site_id=site-a", "/vulnerabilities/assets/nothing?site_id=nowhere")):
+            self.assertEqual(read(principal, foreign), [])
+            self.assertParity(principal, foreign, missing)
+        unknown = "adv_" + "0" * 32
+        self.assertEqual(read(carol, f"/vulnerabilities/advisories/{shared}"), [])
+        self.assertParity(carol, f"/vulnerabilities/advisories/{shared}", f"/vulnerabilities/advisories/{unknown}")
+
+    def test_grant_changes_and_foreign_mutations_move_only_the_granted_view(self) -> None:
+        from app import main
+        from app.canonical_ingestion import endpoint_envelope, ingest
+        from app.endpoint_agent_contracts import EndpointInventoryRequest
+        from app.endpoint_agent_identity import authenticate_agent_request
+
+        self.seed_pipeline()
+        admin = self.admin()
+        summary, alice = self.ready_operator(admin, "alice", site="site-a", role="reviewer")
+        views = ("/findings", "/components", "/risk/summary", "/agents", "/control-tower/assets",
+                 "/control-tower/check-ins", "/asset-importance")
+        before = {path: self.body(alice, path) for path in views}
+        # Downgrading the role keeps every read the same.
+        self.grant(admin, summary["operator_id"], "site-a", "viewer")
+        self.assertEqual({path: self.body(alice, path) for path in views}, before)
+        # A new package seen only in site B changes nothing for a site A reader.
+        credential = self.issue_agent_credential("site-b")
+        context = authenticate_agent_request(provided_token=credential)
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        payload = EndpointInventoryRequest.model_validate({
+            "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": "batch-site-b-2",
+            "observed_at": now.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
+            "platform": "linux", "architecture": "amd64",
+            "assets": [{"asset_id": "host-b2", "hostname": "host-b2.example.test", "os": "Fictional Linux 1",
+                        "platform": "linux", "architecture": "amd64"}]})
+        main._run_canonical_inventory_evaluation(
+            canonical_collection_id=ingest(endpoint_envelope(payload=payload, context=context,
+                                                            received_at=now)).canonical_collection_id)
+        self.assertIn("host-b2", {row["asset_id"] for row in self.body(admin, "/control-tower/assets")["assets"]})
+        after = {path: self.body(alice, path) for path in views}
+        for path in ("/findings", "/components", "/control-tower/assets", "/asset-importance"):
+            self.assertEqual(after[path], before[path], path)
+        self.assertEqual([row["site_id"] for row in after["/risk/summary"]["sites"]], ["site-a"])
+        self.assertEqual({row["site_id"] for row in after["/agents"]["agents"]}, {"site-a"})
+        # Adding site B shows both; revoking site A leaves only B.
+        self.grant(admin, summary["operator_id"], "site-b", "viewer")
+        self.assertEqual({row["site_id"] for row in self.body(alice, "/findings")["items"]}, {"site-a", "site-b"})
+        self.revoke(admin, summary["operator_id"], "site-a")
+        self.assertEqual({row["site_id"] for row in self.body(alice, "/findings")["items"]}, {"site-b"})
+        self.assertEqual({row["site_id"] for row in self.body(alice, "/components")["items"]}, {"site-b"})
 
     def test_logins_beyond_twenty_sessions_end_the_oldest(self) -> None:
         browsers = [self.admin() for _ in range(21)]

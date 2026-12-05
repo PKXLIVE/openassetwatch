@@ -22,6 +22,7 @@ from app.main import (
     api_classifications,
     api_vendor_catalog_status,
 )
+from tests.operator_reads import held_route_body, operator_request, operator_session
 
 
 NOW = datetime(2026, 7, 30, 18, 0, tzinfo=timezone.utc)
@@ -61,6 +62,13 @@ def classification() -> dict:
     }
 
 
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+    # Held reads refuse every session; these tests exercise their retained bodies.
+    unittest.enterModuleContext(held_route_body())
+
+
 class ClassificationApiTests(unittest.TestCase):
     def test_list_filters_and_pagination_are_bounded_and_forwarded(self) -> None:
         page = {
@@ -84,7 +92,7 @@ class ClassificationApiTests(unittest.TestCase):
                 conflict_state="none",
                 limit=25,
                 offset=0,
-                admin_token=None,
+                request=operator_request(),
             )
 
         validated = ClassificationListResponse.model_validate(response)
@@ -105,7 +113,7 @@ class ClassificationApiTests(unittest.TestCase):
                 conflict_state=None,
                 limit=50,
                 offset=0,
-                admin_token=None,
+                request=operator_request(),
             )
 
         self.assertEqual(raised.exception.status_code, 400)
@@ -145,14 +153,14 @@ class ClassificationApiTests(unittest.TestCase):
             item = api_asset_classification(
                 asset_id="asset-a",
                 site_id="site-a",
-                admin_token=None,
+                request=operator_request(),
             )
             evidence = api_asset_classification_evidence(
                 asset_id="asset-a",
                 site_id="site-a",
                 limit=10,
                 offset=0,
-                admin_token=None,
+                request=operator_request(),
             )
 
         self.assertEqual(ClassificationResponse.model_validate(item).asset_id, "asset-a")
@@ -228,7 +236,7 @@ class ClassificationApiTests(unittest.TestCase):
         self.assertTrue(limiter.allow(now=161.0))
 
     def test_catalog_status_is_local_and_has_no_network_lookup(self) -> None:
-        response = api_vendor_catalog_status(admin_token=None)
+        response = api_vendor_catalog_status(request=operator_request())
 
         self.assertTrue(response["available"])
         self.assertFalse(response["network_lookup"])

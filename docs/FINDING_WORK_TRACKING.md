@@ -111,10 +111,11 @@ reference, or event to a different site is rejected.
 
 ## API
 
-All work-tracking endpoints require a configured `OPENASSETWATCH_ADMIN_TOKEN`
-and a constant-time match of `X-OpenAssetWatch-Admin-Token`. They return `503`
-when the secret is not configured. Unlike general finding reads, **reads also
-fail closed**, because owner, actor, and note labels may name people.
+Work-tracking reads need an operator session with `work.read` for the
+finding's site; see [Protected reads](OPERATOR_ACCESS.md#protected-reads).
+Work-tracking changes require a configured `OPENASSETWATCH_ADMIN_TOKEN` and a
+constant-time match of `X-OpenAssetWatch-Admin-Token`. They return `503` when
+the secret is not configured.
 
 Reads:
 

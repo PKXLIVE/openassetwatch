@@ -14,7 +14,6 @@ import time
 import tracemalloc
 import unittest
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from urllib.parse import quote
@@ -24,7 +23,6 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.pool import NullPool
-from starlette.datastructures import QueryParams
 
 from app.exposure_evidence import ExposureValueError
 from app.exposure_evidence_contracts import (
@@ -36,12 +34,22 @@ from app.exposure_evidence_store import ExposureEvidenceError, SqlExposureEviden
 from app.external_scope_store import SqlExternalScopeStore
 from app.schema_migrations import discover_migrations, migrate_database_schema
 from tests.memory_limit import guard_for
+from tests.operator_reads import operator_request, operator_session
 
 ENABLED = os.getenv("OPENASSETWATCH_EXPOSURE_POSTGRES_TEST") == "1"
+
+
+def setUpModule() -> None:
+    # The service exposure read takes the operator session (checkpoint 2). Sessions,
+    # grants and their PostgreSQL storage are covered by test_operator_access_postgres.
+    unittest.enterModuleContext(operator_session())
+
+
 DATABASE_NAME = re.compile(r"^openassetwatch_exposure_test_[0-9a-f]{16}$")
 T = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 US = timedelta(microseconds=1)
-NO_QUERY = SimpleNamespace(query_params=QueryParams(""))
+# A read with no query string, carrying a fixture operator session.
+NO_QUERY = operator_request()
 # The store must not depend on the server's default isolation level.
 ISOLATION_DEFAULTS = ("read committed", "repeatable read", "serializable")
 
@@ -682,8 +690,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
             return Clock
 
         def route(as_of: datetime | None) -> dict[str, Any]:
-            return admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of,
-                                          admin_token="test-admin-token")
+            return admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of)
 
         with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": "test-admin-token"}):
             # The application clock runs an hour behind PostgreSQL.
@@ -822,7 +829,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token}), LiveServer(app) as server:
             def get(site: str = "site-a", port: int = 443, query: str = "") -> tuple[int, Any]:
-                return server.request("GET", read.format(site=site, port=port) + query, token=token)
+                return server.request("GET", read.format(site=site, port=port) + query, session=True)
 
             # Valid record, read, and withdrawal.
             status, created = server.request("POST", "/api/v1/admin/sites/site-a/exposure-evidence", token=token,
@@ -855,7 +862,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
                                             body=body("internet", "reachable"))[0], 404)
             self._asset("site-b", "asset-2")
             self.assertEqual(server.request("GET", "/api/v1/admin/sites/site-a/service-exposure?asset_id=asset-2"
-                                            "&protocol=tcp&port=443", token=token)[0], 404)
+                                            "&protocol=tcp&port=443", session=True)[0], 404)
             status, withdrawn = server.request("POST", f"/api/v1/admin/sites/site-a/exposure-evidence/{evidence_id}"
                                                "/withdraw", token=token, body=withdraw)
             self.assertEqual(status, 200, withdrawn)
@@ -940,7 +947,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
 
         with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": token}), LiveServer(app) as server:
             # Start the server's worker threads before any address-space limit is lowered.
-            self.assertEqual(server.request("GET", read, token=token)[1]["exposure_state"], "not-reachable")
+            self.assertEqual(server.request("GET", read, session=True)[1]["exposure_state"], "not-reachable")
             for revision in (2**31 - 1, 1_000_003, 4, 2):
                 with self.subTest(revision=revision):
                     self._exec("UPDATE exposure_evidence_subjects SET revision = :revision", revision=revision)
@@ -951,7 +958,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
                             _, peak = tracemalloc.get_traced_memory()
                         finally:
                             tracemalloc.stop()
-                        status, served = server.request("GET", read, token=token)
+                        status, served = server.request("GET", read, session=True)
                         refused = server.request("POST", "/api/v1/admin/sites/site-a/exposure-evidence",
                                                  token=token, body={**change, "expected_revision": revision})
                         # The store itself, given the corrupt revision, refuses the change.

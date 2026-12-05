@@ -200,9 +200,9 @@ or dropped.
 
 ## Authenticated API
 
-Read endpoints follow the existing local Control Tower convention: they enforce
-`X-OpenAssetWatch-Admin-Token` when `OPENASSETWATCH_ADMIN_TOKEN` is configured.
-State-changing finding endpoints fail closed with `503` when that secret is not
+Reads need an operator session; see [Protected reads](OPERATOR_ACCESS.md#protected-reads).
+The rule registry read is held for every session until a permission mapping
+is accepted. State-changing finding endpoints fail closed with `503` when that secret is not
 configured and require a constant-time token match when it is configured.
 
 Read endpoints:

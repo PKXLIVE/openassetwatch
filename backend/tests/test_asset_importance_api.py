@@ -31,6 +31,8 @@ from app.main import (
     api_asset_importance_list,
     app,
 )
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import operator_request, operator_session, session_refusals
 
 
 NOW = datetime(2026, 11, 24, 12, 0, tzinfo=timezone.utc)
@@ -60,6 +62,11 @@ def event(previous: str | None, importance: str, revision: int = 1) -> dict:
     )
 
 
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+
+
 class AssetImportanceApiTests(unittest.TestCase):
     def setUp(self) -> None:
         environment = patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": TOKEN})
@@ -81,11 +88,32 @@ class AssetImportanceApiTests(unittest.TestCase):
             AssetImportanceAssignRequest(**payload), "site-a", "asset-a", admin_token=TOKEN
         )
 
-    def test_every_route_requires_a_configured_admin_token(self) -> None:
+    def test_every_read_requires_an_operator_session(self) -> None:
+        reads = (
+            lambda request: api_asset_importance_list(request=request),
+            lambda request: api_asset_importance("site-a", "asset-a", request=request),
+            lambda request: api_asset_importance_history("site-a", "asset-a", request=request),
+        )
+        for call in reads:
+            for request, refusal in session_refusals(TOKEN):
+                with self.subTest(call=call, refusal=refusal):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        call(request)
+                    self.assertEqual((raised.exception.status, raised.exception.code), refusal)
+        self.assertEqual(self.store.method_calls, [])
+
+    def test_a_site_outside_the_grants_is_refused_like_an_asset_outside_the_site(self) -> None:
+        with operator_session(administrator=False, sites={"site-a": "viewer"}):
+            for call in (lambda: api_asset_importance("site-b", "asset-a", request=operator_request()),
+                         lambda: api_asset_importance_history("site-b", "asset-a", request=operator_request())):
+                with self.assertRaises(HTTPException) as raised:
+                    call()
+                self.assertEqual((raised.exception.status_code, raised.exception.detail),
+                                 (404, "asset not found in this site"))
+        self.assertEqual(self.store.method_calls, [])
+
+    def test_every_mutation_requires_a_configured_admin_token(self) -> None:
         calls = (
-            lambda token: api_asset_importance_list(admin_token=token),
-            lambda token: api_asset_importance("site-a", "asset-a", admin_token=token),
-            lambda token: api_asset_importance_history("site-a", "asset-a", admin_token=token),
             lambda token: admin_assign_asset_importance(
                 AssetImportanceAssignRequest(actor="a", importance="high", reason="r"),
                 "site-a", "asset-a", admin_token=token,
@@ -224,8 +252,8 @@ class AssetImportanceApiTests(unittest.TestCase):
         self.store.get_importance.return_value = None
         self.store.list_history.return_value = None
         for call in (
-            lambda: api_asset_importance("site-b", "asset-a", admin_token=TOKEN),
-            lambda: api_asset_importance_history("site-b", "asset-a", admin_token=TOKEN),
+            lambda: api_asset_importance("site-b", "asset-a", request=operator_request()),
+            lambda: api_asset_importance_history("site-b", "asset-a", request=operator_request()),
         ):
             with self.assertRaises(HTTPException) as raised:
                 call()
@@ -233,7 +261,7 @@ class AssetImportanceApiTests(unittest.TestCase):
 
     def test_unknown_importance_read_is_explicit(self) -> None:
         self.store.get_importance.return_value = project_assignment("site-a", "asset-a", None, None, now=NOW)
-        item = AssetImportanceResponse.model_validate(api_asset_importance("site-a", "asset-a", admin_token=TOKEN))
+        item = AssetImportanceResponse.model_validate(api_asset_importance("site-a", "asset-a", request=operator_request()))
         self.assertEqual(
             (item.importance, item.importance_source, item.assignment_state, item.revision),
             ("unknown", "unassigned", "none", None),
@@ -242,7 +270,7 @@ class AssetImportanceApiTests(unittest.TestCase):
     def test_list_rejects_invalid_filters(self) -> None:
         self.store.list_importance.side_effect = ValueError("invalid importance")
         with self.assertRaises(HTTPException) as raised:
-            api_asset_importance_list(importance="medium", admin_token=TOKEN)
+            api_asset_importance_list(importance="medium", request=operator_request())
         self.assertEqual(raised.exception.status_code, 400)
 
 

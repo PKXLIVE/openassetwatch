@@ -28,6 +28,8 @@ from app.main import (
     app,
 )
 from tests.test_external_scope import event_for, verified_row
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import operator_request, operator_session, session_refusals
 
 NOW = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 TOKEN = "test-admin-token"
@@ -56,6 +58,11 @@ def verify_request(**overrides):
     return ExternalScopeVerifyRequest(**payload)
 
 
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+
+
 class ExternalScopeApiTests(unittest.TestCase):
     def setUp(self) -> None:
         environment = patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": TOKEN})
@@ -68,8 +75,6 @@ class ExternalScopeApiTests(unittest.TestCase):
 
     def calls(self):
         return (
-            lambda token: admin_external_scope_list(site_id="site-a", admin_token=token),
-            lambda token: admin_external_scope_history("site-a", SCOPE_ID, admin_token=token),
             lambda token: admin_propose_external_scope(propose_request(), "site-a", admin_token=token),
             lambda token: admin_verify_external_scope(verify_request(), "site-a", SCOPE_ID, admin_token=token),
             lambda token: admin_reject_external_scope(
@@ -77,7 +82,19 @@ class ExternalScopeApiTests(unittest.TestCase):
                 "site-a", SCOPE_ID, admin_token=token),
         )
 
-    def test_every_route_requires_a_configured_admin_token(self) -> None:
+    def test_every_read_requires_an_operator_session(self) -> None:
+        reads = (
+            lambda request: admin_external_scope_list(site_id="site-a", request=request),
+            lambda request: admin_external_scope_history("site-a", SCOPE_ID, request=request),
+        )
+        for call in reads:
+            for request, refusal in session_refusals(TOKEN):
+                with self.subTest(call=call, refusal=refusal), self.assertRaises(OperatorAccessError) as raised:
+                    call(request)
+                self.assertEqual((raised.exception.status, raised.exception.code), refusal)
+        self.assertEqual(self.store.method_calls, [])
+
+    def test_every_mutation_requires_a_configured_admin_token(self) -> None:
         for call in self.calls():
             for token in (None, "wrong"):
                 with self.subTest(token=token), self.assertRaises(HTTPException) as raised:
@@ -155,12 +172,12 @@ class ExternalScopeApiTests(unittest.TestCase):
     def test_missing_history_is_not_found(self) -> None:
         self.store.list_history.return_value = None
         with self.assertRaises(HTTPException) as raised:
-            admin_external_scope_history("site-a", SCOPE_ID, admin_token=TOKEN)
+            admin_external_scope_history("site-a", SCOPE_ID, request=operator_request())
         self.assertEqual(raised.exception.status_code, 404)
 
     def test_list_passes_filters(self) -> None:
         self.store.list_scopes.return_value = {"items": [], "total": 0, "limit": 50, "offset": 0, "truncated": False}
-        admin_external_scope_list(site_id="site-a", status="expired", limit=50, offset=0, admin_token=TOKEN)
+        admin_external_scope_list(site_id="site-a", status="expired", limit=50, offset=0, request=operator_request())
         kwargs = self.store.list_scopes.call_args.kwargs
         self.assertEqual((kwargs["site_id"], kwargs["status"]), ("site-a", "expired"))
 

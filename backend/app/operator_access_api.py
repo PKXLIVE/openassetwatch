@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
@@ -179,6 +180,90 @@ def _session_post(request: Request, *, during_password_change: bool = False) -> 
 def _administrator(context: dict[str, Any], permission: str) -> None:
     if permission not in global_permissions(bool(context["administrator"])):
         raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
+
+
+PROTECTED_READ_STATE = "operator_protected_read"
+
+
+def _protected_read(request: Request) -> None:
+    """Mark the request so every response to it, refusals included, is sent with no-store."""
+
+    setattr(request.state, PROTECTED_READ_STATE, True)
+
+
+class ProtectedReadNoStoreMiddleware:
+    """Adds ``Cache-Control: no-store`` to responses for requests a read gate marked.
+
+    Covers successful data, hidden-or-missing ``404`` and validation errors raised
+    inside a gate. Public and machine-credential routes are never marked.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def stamped(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start" and scope.get("state", {}).get(PROTECTED_READ_STATE):
+                headers = [(name, value) for name, value in message.get("headers", [])
+                           if name.lower() != b"cache-control"]
+                message = {**message, "headers": [*headers, (b"cache-control", b"no-store")]}
+            await send(message)
+
+        await self.app(scope, receive, stamped)
+
+
+@contextmanager
+def operator_read_sites(request: Request, permission: str) -> Iterator[tuple[str, ...] | None]:
+    """Yield permitted site IDs. None is reserved for an authenticated administrator."""
+    _protected_read(request)
+    _single_principal(request)
+    context = _session(request)
+    if context["administrator"]:
+        _administrator(context, permission)
+        yield None
+    else:
+        grants = _call(lambda: _store().view_sites(context["operator_id"], False))
+        yield tuple(site["site_id"] for site in grants if permission in site_permissions(site["role"]))
+    _activity(context)
+
+
+def site_visible(site_ids: tuple[str, ...] | None, site_id: str | None) -> bool:
+    """Whether a record in ``site_id`` is visible under ``operator_read_sites``.
+
+    A record with no site is visible only to an administrator.
+    """
+
+    return site_ids is None or (site_id is not None and site_id in site_ids)
+
+
+@contextmanager
+def operator_admin_read(request: Request, permission: str) -> Iterator[None]:
+    """An administrator-only read: the session must hold ``permission`` globally."""
+
+    _protected_read(request)
+    _single_principal(request)
+    context = _session(request)
+    _administrator(context, permission)
+    yield
+    _activity(context)
+
+
+def operator_read_held(request: Request) -> None:
+    """Default deny for a read that has no accepted permission mapping yet.
+
+    The caller still authenticates first, so an absent or ended session gets
+    the usual 401. Every session, administrators included, is then refused,
+    and the shared administrative token grants nothing.
+    """
+
+    _protected_read(request)
+    _single_principal(request)
+    _session(request)
+    raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
 
 
 def _admin_read(request: Request, permission: str = "operators.manage") -> dict[str, Any]:

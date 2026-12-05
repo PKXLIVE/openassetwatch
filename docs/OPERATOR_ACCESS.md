@@ -7,11 +7,12 @@ every authentication and access-administration event.
 
 - **Checkpoint 1 is implemented:** every route in the accepted Operator Access
   Contracts exists and is tested against PostgreSQL.
-- **Existing routes are not protected by sessions yet.**
-  - Checkpoint 2 will bind existing reads to the session and site grants.
+- **Checkpoint 2 binds existing reads to the session.** See
+  [Protected reads](#protected-reads).
+- **Existing writes are not protected by sessions yet.**
   - Checkpoint 3 will bind existing writes to the session, CSRF and
     permissions.
-  - Until then, existing routes keep their current administrative-token
+  - Until then, existing writes keep their current administrative-token
     behavior.
 - **Shared deployment stays disabled** until checkpoints 2 and 3 are merged and
   validated.
@@ -33,6 +34,80 @@ every authentication and access-administration event.
     `400 ambiguous_principal`.
 - **Unchanged credentials:** agent, sensor and collector credentials are
   untouched.
+
+## Protected reads
+
+Every versioned `GET` route is one of these kinds. `test_protected_reads`
+pins the list, so a new or moved read fails until it is reviewed.
+
+- **Site-scoped reads:** inventory, findings, risk, vulnerabilities,
+  decisions, work tracking, asset importance, external scope, service
+  exposure, verification and metrics.
+  - Need an operator session with the route's read permission.
+  - An administrator sees every site. Anyone else sees only the sites
+    granted to them with that permission; lists, counts and totals are
+    filtered in the database before paging.
+  - An object or site outside the grants gets the same `404` as one that
+    does not exist.
+  - Legacy collector reads: a legacy collector names its own site, and no
+    credential binds it to one, so its site is not proven. A site reader
+    gets an empty collector list, and the latest submission read counts
+    only submissions sent with a credential bound to the same site; legacy
+    submissions never qualify, so a site reader gets the published `404`.
+    Legacy asset rows are merged across sites. An administrator reads all
+    of them.
+  - Agents, check-ins, Control Tower assets and the Control Tower summary use
+    one rule for a site reader: a row counts only where the server proved its
+    site, and the summary counts exactly what the lists show.
+    - Agents: bound identities, active or since revoked, that completed
+      enrollment in that site. Stored agent fields are not shown to a site
+      reader, because a shared development sensor check-in can rewrite them.
+      Name, host name, platform, architecture and version come from the
+      agent's latest proven check-in; the name falls back to the agent
+      identifier. Mode follows the agent type. Last seen is the latest proven
+      check-in or bound sensor credential use. Updated is the latest of
+      enrollment, last seen and credential issue, rotation or revocation.
+      Values with no proven source
+      are empty, so a sensor shows no host name or version. The list is
+      ordered by these values. Administrators see the stored fields.
+    - Check-ins: those the server accepted with a bound endpoint credential,
+      proven by the audit record written at that moment. They stay visible
+      after the credential is rotated or the agent revoked.
+    - Assets: those whose current authority came from a credential bound to
+      the asset's site.
+    - Withheld: legacy and unauthenticated observations, and sensor
+      check-ins, which the shared development token can also write for any
+      site. Administrators see every row.
+  - Vulnerability reads return only the published match fields; internal
+    enrichment is not sent.
+- **Administrator reads:** endpoint-agent and sensor identity reads need
+  `identity.manage`; policy reads need `policies.manage`.
+- **Held reads:** classifications, KEV, temporal signals, advisory feeds
+  and catalogs, rule registries, hub summaries, ingestion compatibility
+  status and AI provider status. They have no accepted permission mapping
+  yet, so every session, administrators included, gets
+  `403 permission_denied`.
+- **Unchanged:** public routes, the operator routes above and the collector
+  policy read (collector credential).
+- **Public legacy metadata:** `GET /api/v1/releases/agent` stays public for
+  the legacy dashboard. It returns the same six fields to every caller, and
+  neither the administrative token nor a session changes the response.
+
+On every protected read:
+
+- **No session:** `401 authentication_required`.
+- **Administrative token:** not accepted. The token alone is treated as no
+  session; with a session cookie it is `400 ambiguous_principal`.
+- **Activity:** only a read that succeeds extends the idle expiry.
+- **Caching:** once a request reaches a protected read's gate, its response
+  carries `Cache-Control: no-store`: data, `404`, refusals (`400`, `401`,
+  `403`) and validation errors raised inside the handler. Responses produced
+  before the gate do not carry it: `405` for an undeclared method and the
+  `307` trailing-slash redirect, neither of which carries data. Neither does
+  an unhandled `500`, which the server returns without a body of data. Public
+  and machine-credential routes keep their existing headers.
+- **Methods:** only `GET` is declared. Other methods get `405`, including
+  `HEAD`; a trailing slash only redirects to the declared, protected path.
 
 ## Accounts and the first administrator
 

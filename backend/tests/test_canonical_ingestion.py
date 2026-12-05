@@ -23,6 +23,7 @@ from app.endpoint_agent_contracts import (
 from app.hub_contracts import ObservationBatchRequest
 from app.ai_advisor import ReadOnlyHubTools
 from app import main
+from tests.operator_reads import held_route_body, operator_request, operator_session
 
 
 NOW = datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc)
@@ -53,6 +54,13 @@ def _endpoint_payload() -> EndpointInventoryRequest:
             ],
         }
     )
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+    # Held reads refuse every session; these tests exercise their retained bodies.
+    unittest.enterModuleContext(held_route_body())
 
 
 class CanonicalEnvelopeTests(unittest.TestCase):
@@ -319,20 +327,22 @@ class CanonicalStatusTests(unittest.TestCase):
             "routes": [],
         }
         with (
-            patch.object(main, "require_admin_token") as require_admin,
+            patch.object(main, "operator_read_held") as held,
             patch.object(
                 main,
                 "canonical_compatibility_status",
                 return_value=expected,
             ) as status,
         ):
+            request = operator_request()
             response = main.api_ingestion_compatibility_status(
                 limit=20,
-                admin_token="configured-admin-token",
+                request=request,
             )
 
         self.assertEqual(response, expected)
-        require_admin.assert_called_once_with("configured-admin-token")
+        # The read is held behind the operator session; the token is no longer consulted.
+        held.assert_called_once_with(request)
         status.assert_called_once_with(limit=20)
 
     def test_retry_route_requires_configured_admin_and_queues_only_requeued_work(self) -> None:
