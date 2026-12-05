@@ -317,6 +317,8 @@ class ControlTowerProductionImageTests(unittest.TestCase):
         self.assertIn("extendedKeyUsage=serverAuth", script)
         self.assertIn("refusing to replace", script)
         self.assertIn('rm -f "$work/lab-ca.key"', script)
+        # The backend runs as UID 10001 and must be able to read its own key.
+        self.assertIn('chown 10001 "$out/backend_tls_key"', script)
 
 
 class ControlTowerBackendLauncherTests(unittest.TestCase):

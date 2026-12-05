@@ -254,9 +254,10 @@ docker run --rm --network none \
 mv "$OAW_PRIVATE/tls/edge_tls_key" "$OAW_PRIVATE/tls/backend_tls_key" "$OAW_PRIVATE/secrets/"
 ```
 
-The script prints the lab authority's SHA-256 fingerprint. Record it. On
-Linux, the backend runs as UID `10001` and must be able to read
-`backend_tls_key`, for example with `chown 10001 backend_tls_key`.
+The script prints the lab authority's SHA-256 fingerprint. Record it. The
+backend runs as UID `10001` and must be able to read `backend_tls_key`. Run
+as root, as in the container above, the script makes that change. Otherwise,
+make it yourself, for example with `chown 10001 backend_tls_key`.
 
 **Browser trust.** Import `lab-ca.crt` only into the browser profile used for
 this lab. Use the browser's own certificate manager, as a trusted authority

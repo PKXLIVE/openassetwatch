@@ -9,7 +9,8 @@
 # empty directory and a new authority.
 #
 # Output: lab-ca.crt, edge.crt and backend.crt (public) and edge_tls_key and
-# backend_tls_key (private keys; move them to the secrets directory).
+# backend_tls_key (private keys, mode 0600; move them to the secrets
+# directory). Run as root, the script gives backend_tls_key to UID 10001.
 set -eu
 
 out="${1:?usage: lab_tls.sh OUTPUT_DIRECTORY}"
@@ -48,4 +49,10 @@ cp "$work/lab-ca.crt" "$work/edge.crt" "$work/backend.crt" "$out/"
 cp "$work/edge.key" "$out/edge_tls_key"
 cp "$work/backend.key" "$out/backend_tls_key"
 chmod 0644 "$out/lab-ca.crt" "$out/edge.crt" "$out/backend.crt"
+# The backend image runs as UID 10001; the entry point (nginx) reads its key as root.
+if [ "$(id -u)" = 0 ]; then
+    chown 10001 "$out/backend_tls_key"
+else
+    echo "lab_tls.sh: make backend_tls_key readable by UID 10001 before starting the backend" >&2
+fi
 openssl x509 -in "$out/lab-ca.crt" -noout -fingerprint -sha256
