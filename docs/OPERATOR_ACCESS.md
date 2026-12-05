@@ -56,6 +56,13 @@ pins the list, so a new or moved read fails until it is reviewed.
     submissions never qualify, so a site reader gets the published `404`.
     Legacy asset rows are merged across sites. An administrator reads all
     of them.
+  - Control Tower assets and summary: a site reader sees an asset only when
+    its current authority came from a credential bound to that asset's site.
+    Summary counters count only active bound agents, check-ins from those
+    agents in their own site, and those assets. Legacy and unauthenticated
+    observations name their own site, so only administrators see them there.
+  - Vulnerability reads return only the published match fields; internal
+    enrichment is not sent.
 - **Administrator reads:** endpoint-agent and sensor identity reads need
   `identity.manage`; policy reads need `policies.manage`.
 - **Held reads:** classifications, KEV, temporal signals, advisory feeds
@@ -75,9 +82,13 @@ On every protected read:
 - **Administrative token:** not accepted. The token alone is treated as no
   session; with a session cookie it is `400 ambiguous_principal`.
 - **Activity:** only a read that succeeds extends the idle expiry.
-- **Caching:** every response, success, `404` and refusal alike, carries
-  `Cache-Control: no-store`. Public and machine-credential routes keep their
-  existing headers.
+- **Caching:** once a request reaches a protected read's gate, its response
+  carries `Cache-Control: no-store`: data, `404`, refusals (`400`, `401`,
+  `403`) and validation errors raised inside the handler. Responses produced
+  before the gate do not carry it: `405` for an undeclared method and the
+  `307` trailing-slash redirect, neither of which carries data. Neither does
+  an unhandled `500`, which the server returns without a body of data. Public
+  and machine-credential routes keep their existing headers.
 - **Methods:** only `GET` is declared. Other methods get `405`, including
   `HEAD`; a trailing slash only redirects to the declared, protected path.
 

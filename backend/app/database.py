@@ -2911,6 +2911,17 @@ def list_agent_checkins(limit: int = 25, *, authorized_sites: tuple[str, ...] | 
     return _row_dicts(rows)
 
 
+# A legacy or unauthenticated observation names its own site. For a site
+# reader, an asset counts only when its current authority came from a source
+# bound by credential to the asset's site.
+VERIFIED_ASSET_SITE = """EXISTS (
+                    SELECT 1 FROM canonical_asset_authority vaa
+                    JOIN canonical_ingestion_sources vsrc ON vsrc.source_id = vaa.source_id
+                    WHERE vaa.asset_key = cta.asset_key
+                      AND vsrc.authentication_class = 'bound-credential'
+                      AND vsrc.site_id = cta.site_id)"""
+
+
 def list_control_tower_assets(
     limit: int | None = None,
     *,
@@ -2991,7 +3002,9 @@ def list_control_tower_assets(
           LEFT JOIN asset_classifications ac
             ON ac.site_id = cta.site_id AND ac.asset_id = cta.asset_id
           WHERE (CAST(:site_id AS TEXT) IS NULL OR cta.site_id = :site_id)
-            AND (CAST(:sites AS text[]) IS NULL OR cta.site_id = ANY(CAST(:sites AS text[])))
+            AND (CAST(:sites AS text[]) IS NULL OR (
+                cta.site_id = ANY(CAST(:sites AS text[]))
+                AND """ + VERIFIED_ASSET_SITE + """))
         """
         + asset_filter
         + """
@@ -3142,18 +3155,43 @@ def record_ai_advisor_run(
 
 
 def control_tower_summary(*, authorized_sites: tuple[str, ...] | None = None) -> dict[str, int]:
+    """Counts for the Control Tower.
+
+    For a site reader every counter comes from proven site bindings only:
+    active bound agents, check-ins from those agents in their own site, and
+    assets whose current authority is a credential bound to their site.
+    Legacy claims are counted for administrators only.
+    """
+
     ensure_database_schema()
-    scope = " WHERE site_id = ANY(CAST(:sites AS text[]))" if authorized_sites is not None else ""
-    statement = text(
-        f"""
-        SELECT
-            (SELECT COUNT(*) FROM sites{scope}) AS site_count,
-            (SELECT COUNT(*) FROM agent_enrollments{scope}) AS agent_count,
-            (SELECT COUNT(*) FROM agent_checkins{scope}) AS checkin_count,
-            (SELECT COUNT(*) FROM control_tower_assets{scope}) AS asset_count,
-            (SELECT COALESCE(SUM(evidence_count), 0) FROM control_tower_assets{scope}) AS evidence_count
-        """
-    )
+    if authorized_sites is None:
+        statement = text(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM sites) AS site_count,
+                (SELECT COUNT(*) FROM agent_enrollments) AS agent_count,
+                (SELECT COUNT(*) FROM agent_checkins) AS checkin_count,
+                (SELECT COUNT(*) FROM control_tower_assets) AS asset_count,
+                (SELECT COALESCE(SUM(evidence_count), 0) FROM control_tower_assets) AS evidence_count
+            """
+        )
+    else:
+        statement = text(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM sites WHERE site_id = ANY(CAST(:sites AS text[]))) AS site_count,
+                (SELECT COUNT(*) FROM agent_enrollments
+                  WHERE site_id = ANY(CAST(:sites AS text[])) AND identity_status = 'active') AS agent_count,
+                (SELECT COUNT(*) FROM agent_checkins ck
+                   JOIN agent_enrollments ae
+                     ON ae.agent_id = ck.agent_id AND ae.site_id = ck.site_id AND ae.identity_status = 'active'
+                  WHERE ck.site_id = ANY(CAST(:sites AS text[]))) AS checkin_count,
+                (SELECT COUNT(*) FROM control_tower_assets cta
+                  WHERE cta.site_id = ANY(CAST(:sites AS text[])) AND """ + VERIFIED_ASSET_SITE + """) AS asset_count,
+                (SELECT COALESCE(SUM(cta.evidence_count), 0) FROM control_tower_assets cta
+                  WHERE cta.site_id = ANY(CAST(:sites AS text[])) AND """ + VERIFIED_ASSET_SITE + """) AS evidence_count
+            """
+        )
     with get_engine().begin() as connection:
         row = connection.execute(statement, {"sites": list(authorized_sites or ())}).mappings().one()
     return {key: int(value or 0) for key, value in dict(row).items()}

@@ -246,6 +246,7 @@ from .vulnerability_contracts import (
     VulnerabilityEvaluateRequest,
     VulnerabilityEvaluationResponse,
     VulnerabilityListResponse,
+    VulnerabilityMatchResponse,
 )
 from .vulnerability_service import (
     evaluate_site_vulnerabilities_best_effort,
@@ -1765,6 +1766,21 @@ def _vulnerability_store() -> SqlVulnerabilityStore:
     return SqlVulnerabilityStore()
 
 
+_PUBLISHED_MATCH_FIELDS = frozenset(VulnerabilityMatchResponse.model_fields)
+
+
+def _published_vulnerability_page(page: dict[str, Any]) -> dict[str, Any]:
+    """Project a match page onto the published response contract.
+
+    The store also returns internal enrichment, such as KEV detail, that the
+    strict published schema does not include. Only published fields leave
+    the HTTP boundary; the store and its other consumers are unchanged.
+    """
+
+    return {**page, "items": [{key: value for key, value in item.items() if key in _PUBLISHED_MATCH_FIELDS}
+                              for item in page["items"]]}
+
+
 def _kev_store() -> SqlKevStore:
     return SqlKevStore()
 
@@ -2016,7 +2032,7 @@ def api_vulnerabilities(
         if freshness and freshness not in {"fresh", "aging", "stale", "unknown"}:
             raise HTTPException(status_code=400, detail="unsupported component freshness")
         try:
-            return _vulnerability_store().list_matches(
+            return _published_vulnerability_page(_vulnerability_store().list_matches(
                 site_id=site_id,
                 asset_id=asset_id,
                 severity=severity,
@@ -2031,7 +2047,7 @@ def api_vulnerabilities(
                 limit=limit,
                 offset=offset,
                 authorized_sites=site_ids,
-            )
+            ))
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except SQLAlchemyError as exc:
@@ -2081,12 +2097,12 @@ def api_advisory_vulnerabilities(
 ):
     with operator_read_sites(request, "findings.read") as site_ids:
         try:
-            return _vulnerability_store().list_matches(
+            return _published_vulnerability_page(_vulnerability_store().list_matches(
                 advisory_id=advisory_id,
                 limit=limit,
                 offset=offset,
                 authorized_sites=site_ids,
-            )
+            ))
         except SQLAlchemyError as exc:
             raise HTTPException(status_code=500, detail="failed to load advisory matches") from exc
 

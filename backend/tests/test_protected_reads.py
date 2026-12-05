@@ -35,6 +35,30 @@ from tests.operator_reads import operator_request, operator_session
 
 TOKEN = "test-admin-token"
 
+
+_DATABASE_ATTEMPTS: list[str] = []
+
+
+def _no_database(engine: object, *_: object, **__: object) -> None:
+    _DATABASE_ATTEMPTS.append(repr(engine))
+    raise AssertionError("test_protected_reads must not reach a database")
+
+
+def _check_no_database_attempts() -> None:
+    # A handler may turn the guard's error into a 500 that a test does not inspect; count every attempt.
+    if _DATABASE_ATTEMPTS:
+        raise AssertionError(f"{len(_DATABASE_ATTEMPTS)} database connection attempts in an ungated unit test")
+
+
+def setUpModule() -> None:
+    """This module is ungated: every database connection fails, whatever database is configured."""
+
+    _DATABASE_ATTEMPTS.clear()
+    guard = patch("sqlalchemy.engine.base.Engine.connect", _no_database)
+    guard.start()
+    unittest.addModuleCleanup(_check_no_database_attempts)
+    unittest.addModuleCleanup(guard.stop)
+
 SITE_SCOPED = {
     "/api/v1/sites": "inventory.read",
     "/api/v1/agents": "inventory.read",
@@ -303,8 +327,9 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
                     if (path, method) in declared_writes:
                         continue  # A declared write keeps its own rules; checkpoint 3 owns it.
                     with self.subTest(path=path, method=method):
-                        status, _headers, body = self.server.exchange(method, target, session=True)
+                        status, sent, body = self.server.exchange(method, target, session=True)
                         self.assertEqual(status, 405, body)
+                        self.assertIsNone(sent["Cache-Control"])  # Answered before the gate; no data.
                         # A HEAD response has no body to inspect; its 405 status is the evidence.
                         self.assertEqual(body, None if method == "HEAD" else {"detail": "Method Not Allowed"})
                 # A trailing slash is not a second route: it only redirects to the declared, gated path.
@@ -313,6 +338,7 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
                     status, headers, body = self.server.exchange("GET", alias, session=True,
                                                                  follow_redirects=False)
                     self.assertEqual(status, 307, body)
+                    self.assertIsNone(headers["Cache-Control"])  # Answered before the gate; no data.
                     self.assertTrue(headers["location"].endswith(target), headers["location"])
                     self.assertIn(body, (None, ""))
 
@@ -329,10 +355,10 @@ class NoStoreTests(unittest.TestCase):
         with operator_session(administrator=False, sites={"site-a": "viewer"}):
             for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
                 for session in (False, True):
+                    if session and (path in SITE_SCOPED or path in DELEGATING):
+                        continue  # Not sent: a permitted read would reach the store. See the gated sweep.
                     with self.subTest(path=path, session=session):
                         status, headers, _ = self.server.exchange("GET", url(self.routes[path]), session=session)
-                        if session and (path in SITE_SCOPED or path in DELEGATING):
-                            continue  # A site reader's permitted read reaches the store; see the gated sweep.
                         self.assertIn(status, (401, 403))
                         self.assertEqual(headers["Cache-Control"], "no-store")
 
@@ -347,10 +373,18 @@ class NoStoreTests(unittest.TestCase):
         self.assertEqual((hidden[0], hidden[1]["Cache-Control"]), (404, "no-store"))
 
     def test_public_and_machine_routes_keep_their_caching_headers(self) -> None:
-        for path in ("/health", "/api/v1/releases/agent", "/api/v1/collectors/policy?collector_id=collector-a"):
-            with self.subTest(path=path):
-                _, headers, _ = self.server.exchange("GET", path)
-                self.assertIsNone(headers["Cache-Control"])
+        collector = {"X-OpenAssetWatch-Collector-Token": "fixture-collector-token"}
+        # The policy lookup is stubbed so no database is reached; no assigned policy means the default.
+        with patch.dict("os.environ", {"OPENASSETWATCH_COLLECTOR_TOKEN": collector["X-OpenAssetWatch-Collector-Token"]}),                 patch("app.main.find_assigned_collector_policy", return_value=None) as lookup:
+            for path, headers, status in (("/health", None, 200), ("/api/v1/releases/agent", None, 200),
+                                          ("/api/v1/collectors/policy?collector_id=collector-a", None, 401),
+                                          ("/api/v1/collectors/policy?collector_id=collector-a", collector, 200)):
+                with self.subTest(path=path, credential=bool(headers)):
+                    answered, sent, body = self.server.exchange("GET", path, headers=headers)
+                    self.assertEqual(answered, status, body)
+                    self.assertIsNone(sent["Cache-Control"])
+        self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(body, main.default_collector_policy_payload())
 
 
 class PublicLegacyReadTests(unittest.TestCase):

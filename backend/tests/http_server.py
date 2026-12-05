@@ -59,13 +59,14 @@ class LiveServer:
         return status, decoded
 
     def exchange(self, method: str, path: str, *, token: str | None = None,
-                 session: bool = False, follow_redirects: bool = True) -> tuple[int, Any, Any]:
+                 session: bool = False, follow_redirects: bool = True,
+                 headers: dict[str, str] | None = None) -> tuple[int, Any, Any]:
         """Send one bodiless request; returns the status, the response headers and the decoded body.
 
         With ``follow_redirects=False`` a redirect is returned as it was sent.
         """
 
-        headers = {}
+        headers = dict(headers or {})
         if token is not None:
             headers["X-OpenAssetWatch-Admin-Token"] = token
         if session:
