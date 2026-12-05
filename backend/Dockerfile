@@ -32,7 +32,7 @@ RUN python -m compileall -q /app/app /opt/openassetwatch \
     && install -d -o 10001 -g 10001 -m 0700 /var/lib/openassetwatch
 
 USER 10001
-EXPOSE 8000 8443
+EXPOSE 8443
 ENTRYPOINT ["python", "/opt/openassetwatch/backend_serve.py"]
 CMD ["serve"]
 

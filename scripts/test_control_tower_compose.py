@@ -156,6 +156,47 @@ def _load_module(path: Path, name: str):
     return module
 
 
+def _edge_servers() -> dict[str, str]:
+    """Map each edge listen port to its server block, comments removed."""
+
+    config = "\n".join(line.split("#", 1)[0] for line in EDGE_CONFIG.read_text(encoding="utf-8").splitlines())
+    servers: dict[str, str] = {}
+    for start in [m.start() for m in re.finditer(r"(?m)^server \{", config)]:
+        depth, index = 0, config.index("{", start)
+        for index in range(index, len(config)):
+            depth += {"{": 1, "}": -1}.get(config[index], 0)
+            if depth == 0:
+                break
+        block = config[start:index + 1]
+        port = re.search(r"listen (\d+) ssl;", block)
+        if port is None:
+            raise AssertionError("every edge server must listen with TLS")
+        servers[port.group(1)] = block
+    return servers
+
+
+def _agent_ingress_routes(block: str) -> dict[str, set[str]]:
+    """Exact-match routes the ingress forwards and the methods each allows.
+
+    Any location other than exact matches and the catch-all refusal fails the
+    test, so a prefix or regular-expression route cannot widen the allowlist.
+    """
+
+    routes: dict[str, set[str]] = {}
+    for modifier, path, body in re.findall(r"location\s+(=\s+)?(\S+)\s*\{((?:[^{}]|\{[^{}]*\})*)\}", block):
+        if not modifier:
+            if path != "/" or not re.fullmatch(r"\s*return 404;\s*", body):
+                raise AssertionError(f"non-exact ingress location {path}")
+            continue
+        allowed = re.search(r"limit_except\s+([A-Z ]+?)\s*\{\s*deny all;\s*\}", body)
+        if allowed is None or "proxy_pass" not in body:
+            raise AssertionError(f"ingress route {path} must limit methods and proxy upstream")
+        routes[path] = set(allowed.group(1).split())
+    if len(re.findall(r"\blocation\b", block)) != len(routes) + 1:
+        raise AssertionError("ingress locations could not all be classified")
+    return routes
+
+
 class ControlTowerProductionComposeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -176,11 +217,13 @@ class ControlTowerProductionComposeTests(unittest.TestCase):
         mappings = [item for item in published if re.search(r":\d+$", item)]
         self.assertEqual(
             sorted(mappings),
-            sorted(["127.0.0.1:${OAW_EDGE_PORT:-8443}:8443", "127.0.0.1:${OAW_AGENT_PORT:-18000}:8000"]),
+            sorted(["127.0.0.1:${OAW_EDGE_PORT:-8443}:8443", "127.0.0.1:${OAW_AGENT_PORT:-18443}:9443"]),
         )
         self.assertNotIn("ports:", _service_block(self.text, "postgres"))
         self.assertNotIn("ports:", _service_block(self.text, "frontend"))
-        self.assertNotIn("8443:8443", _service_block(self.text, "backend"))
+        # The full API stays private: agents reach it only through the edge allowlist.
+        self.assertNotIn("ports:", _service_block(self.text, "backend"))
+        self.assertNotIn("expose:", _service_block(self.text, "backend"))
 
     def test_startup_waits_for_database_migrations_backend_and_nextjs(self) -> None:
         self.assertRegex(_service_block(self.text, "backend-migrate"),
@@ -192,7 +235,10 @@ class ControlTowerProductionComposeTests(unittest.TestCase):
         self.assertRegex(_service_block(self.text, "edge"),
                          r"(?s)depends_on:\s+frontend:\s+condition: service_healthy")
         self.assertIn("pg_isready -U openassetwatch -d openassetwatch", _service_block(self.text, "postgres"))
-        self.assertIn("http://127.0.0.1:8000/ready", _service_block(self.text, "backend"))
+        backend = _service_block(self.text, "backend")
+        self.assertIn("https://backend:8443/ready", backend)
+        self.assertIn("cafile='/etc/openassetwatch/tls/lab-ca.crt'", backend)
+        self.assertNotRegex(backend, r"http://[^\s'\"]*:8000")
         self.assertIn("http://127.0.0.1:3000/api/ready", _service_block(self.text, "frontend"))
         self.assertIn('"migrate"', _service_block(self.text, "backend-migrate"))
         self.assertIn('restart: "no"', _service_block(self.text, "backend-migrate"))
@@ -228,6 +274,9 @@ class ControlTowerProductionComposeTests(unittest.TestCase):
         self.assertNotIn("OPENASSETWATCH_CORS_ORIGINS", backend)
         edge = _service_block(self.text, "edge")
         self.assertIn("./docker/control-tower/edge.conf:/etc/nginx/conf.d/default.conf:ro", edge)
+        # The agent ingress verifies the backend certificate against the lab CA.
+        self.assertIn("${OAW_TLS_DIR:?}/lab-ca.crt:/etc/openassetwatch/tls/lab-ca.crt:ro", edge)
+        self.assertIn("${OAW_TLS_DIR:?}/lab-ca.crt:/etc/openassetwatch/tls/lab-ca.crt:ro", backend)
 
     def test_database_volume_is_named_and_durable(self) -> None:
         self.assertIn("postgres_data:/var/lib/postgresql/data", _service_block(self.text, "postgres"))
@@ -260,7 +309,9 @@ class ControlTowerProductionComposeTests(unittest.TestCase):
             (name, port.get("host_ip"), str(port.get("published")), int(port["target"]))
             for name, service in services.items() for port in service.get("ports", [])
         }
-        self.assertEqual(published, {("edge", "127.0.0.1", "8443", 8443), ("backend", "127.0.0.1", "18000", 8000)})
+        self.assertEqual(published, {("edge", "127.0.0.1", "8443", 8443), ("edge", "127.0.0.1", "18443", 9443)})
+        self.assertFalse(services["backend"].get("ports"))
+        self.assertFalse(services["backend"].get("expose"))
         for name, service in services.items():
             for mount in service.get("volumes", []):
                 with self.subTest(service=name, mount=mount.get("target")):
@@ -283,6 +334,7 @@ class ControlTowerProductionImageTests(unittest.TestCase):
         self.assertIn("COPY database ./database", stage)
         self.assertIn("COPY packaging/backend_serve.py /opt/openassetwatch/backend_serve.py", stage)
         self.assertRegex(stage, r"(?m)^USER 10001$")
+        self.assertEqual(re.findall(r"(?m)^EXPOSE (.+)$", stage), ["8443"])
         self.assertNotIn("--reload", stage)
         self.assertIn('LABEL org.opencontainers.image.revision="${OAW_SOURCE_COMMIT}"', stage)
         development = re.search(r"(?s)FROM base AS development\n(.*)$", dockerfile)
@@ -301,14 +353,55 @@ class ControlTowerProductionImageTests(unittest.TestCase):
         self.assertNotIn("NODE_TLS_REJECT_UNAUTHORIZED", dockerfile)
         self.assertIn('LABEL org.opencontainers.image.revision="${OAW_SOURCE_COMMIT}"', dockerfile)
 
-    def test_edge_terminates_tls_and_proxies_only_the_nextjs_service(self) -> None:
-        config = "\n".join(line.split("#", 1)[0] for line in EDGE_CONFIG.read_text(encoding="utf-8").splitlines())
-        self.assertIn("listen 8443 ssl;", config)
-        self.assertIn("ssl_protocols TLSv1.2 TLSv1.3;", config)
-        self.assertEqual(re.findall(r"proxy_pass\s+([^;]+);", config), ["http://frontend:3000"])
-        self.assertNotRegex(config, r"(?m)^\s*(root|alias)\s")
-        self.assertNotIn("backend", config)
-        self.assertIn("ssl_certificate_key /run/secrets/edge_tls_key;", config)
+    def test_edge_browser_server_terminates_tls_and_proxies_only_the_nextjs_service(self) -> None:
+        servers = _edge_servers()
+        browser = servers["8443"]
+        self.assertIn("listen 8443 ssl;", browser)
+        self.assertIn("ssl_protocols TLSv1.2 TLSv1.3;", browser)
+        self.assertEqual(re.findall(r"proxy_pass\s+([^;]+);", browser), ["http://frontend:3000"])
+        self.assertNotIn("backend", browser)
+        self.assertIn("ssl_certificate_key /run/secrets/edge_tls_key;", browser)
+        self.assertEqual(set(servers), {"8443", "9443"})
+        for block in servers.values():
+            self.assertNotRegex(block, r"(?m)^\s*(root|alias)\s")
+
+    def test_edge_agent_ingress_is_an_exact_machine_route_allowlist_over_verified_tls(self) -> None:
+        ingress = _edge_servers()["9443"]
+        self.assertIn("listen 9443 ssl;", ingress)
+        self.assertIn("ssl_certificate_key /run/secrets/edge_tls_key;", ingress)
+        self.assertIn("ssl_protocols TLSv1.2 TLSv1.3;", ingress)
+        self.assertEqual(_agent_ingress_routes(ingress), {
+            "/api/v1/agents/enroll": {"POST"},
+            "/api/v1/agents/check-in": {"POST"},
+            "/api/v1/agents/inventory": {"POST"},
+            "/health": {"GET"},
+        })
+        # Upstream TLS is verified against the lab CA for the backend name.
+        self.assertEqual(set(re.findall(r"proxy_pass\s+([^;]+);", ingress)), {"https://backend:8443"})
+        self.assertIn("proxy_ssl_verify on;", ingress)
+        self.assertIn("proxy_ssl_trusted_certificate /etc/openassetwatch/tls/lab-ca.crt;", ingress)
+        self.assertIn("proxy_ssl_name backend;", ingress)
+        self.assertNotIn("proxy_ssl_verify off", ingress)
+        # Browser and administrator credentials never travel through the agent ingress.
+        for header in ("Cookie", "X-OpenAssetWatch-Admin-Token", "X-OpenAssetWatch-CSRF", "Origin"):
+            self.assertIn(f'proxy_set_header {header} "";', ingress)
+        self.assertRegex(ingress, r"(?s)location / \{\s*return 404;\s*\}")
+
+    def test_agent_ingress_refuses_operator_admin_site_write_and_unauthenticated_ingestion(self) -> None:
+        routes = _agent_ingress_routes(_edge_servers()["9443"])
+        refused = [
+            ("POST", "/api/v1/sites"), ("GET", "/api/v1/sites"),
+            ("POST", "/api/v1/admin/agent-enrollments"), ("GET", "/api/v1/admin/operators"),
+            ("POST", "/api/v1/operator/session"), ("GET", "/api/v1/operator/session"),
+            ("GET", "/api/v1/assets"), ("POST", "/api/v1/collections/local-inventory"),
+            ("POST", "/api/v1/collectors/inventory"), ("POST", "/api/v1/observations/batches"),
+            ("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/ready"), ("GET", "/"),
+            ("GET", "/api/v1/agents/inventory"), ("POST", "/api/v1/agents/enroll/"),
+            ("POST", "/api/v1/agents/inventory/../../sites"), ("POST", "/health"),
+        ]
+        for method, path in refused:
+            with self.subTest(method=method, path=path):
+                self.assertNotIn(method, routes.get(path, set()))
 
     def test_lab_tls_issues_name_constrained_certificates_with_matching_sans(self) -> None:
         script = LAB_TLS_SCRIPT.read_text(encoding="utf-8")
@@ -373,6 +466,50 @@ class ControlTowerBackendLauncherTests(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     self.launcher.configure_environment({"OPENASSETWATCH_TRUSTED_ORIGINS": value},
                                                         secrets_dir=root)
+
+    def test_serve_runs_one_tls_listener_and_no_plaintext_listener(self) -> None:
+        import sys
+        import types
+
+        configs: list[dict] = []
+
+        class Config:
+            def __init__(self, app, **options):
+                configs.append(options)
+
+        class Server:
+            def __init__(self, config):
+                pass
+
+            async def serve(self):
+                return None
+
+        fake_uvicorn = types.SimpleNamespace(Config=Config, Server=Server)
+        fake_app = types.ModuleType("app.main")
+        fake_app.app = object()
+        fake_package = types.ModuleType("app")
+        fake_package.main = fake_app
+        saved = {name: sys.modules.get(name) for name in ("uvicorn", "app", "app.main")}
+        sys.modules.update({"uvicorn": fake_uvicorn, "app": fake_package, "app.main": fake_app})
+        try:
+            import asyncio
+
+            asyncio.run(self.launcher._serve())
+        finally:
+            for name, module in saved.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+        self.assertEqual(len(configs), 1, "the packaged API must run exactly one listener")
+        listener = configs[0]
+        self.assertEqual(listener["port"], 8443)
+        self.assertEqual(listener["ssl_certfile"], "/etc/openassetwatch/tls/backend.crt")
+        self.assertEqual(listener["ssl_keyfile"], "/run/secrets/backend_tls_key")
+        self.assertEqual(listener["lifespan"], "on")
+        self.assertFalse(listener["proxy_headers"])
+        source = BACKEND_LAUNCHER.read_text(encoding="utf-8")
+        self.assertNotRegex(source, r"port\s*=\s*8000")
 
     def test_database_url_supplied_by_environment_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -179,9 +179,10 @@ complete production pair as the dedicated Compose project
 | --- | --- | --- |
 | `postgres` | PostgreSQL 16 with the named volume `postgres_data` | the internal `data` network only |
 | `backend-migrate` | One-shot reviewed schema migration (`app.schema_migrations migrate`) | runs, then exits |
-| `backend` | FastAPI without reload. HTTPS on `8443` serves the frontend. Plain HTTP on `8000` serves endpoint-agent ingestion and the health check. | HTTPS: private `app` network. HTTP: `127.0.0.1:${OAW_AGENT_PORT:-18000}` |
+| `backend` | FastAPI without reload, on a single HTTPS listener (`8443`). It has no plaintext listener and is never published to the host. | private `app` network only |
 | `frontend` | Next.js production server (`next start`) on `3000` | private `app` network |
-| `edge` | TLS entry point that forwards everything to `frontend:3000` | `https://localhost:${OAW_EDGE_PORT:-8443}` |
+| `edge` | Browser entry point: TLS, forwards everything to `frontend:3000` | `https://localhost:${OAW_EDGE_PORT:-8443}` |
+| `edge` | Agent ingress: TLS, forwards only the endpoint-agent machine routes to the backend | `https://localhost:${OAW_AGENT_PORT:-18443}` |
 
 Startup order uses the existing readiness paths:
 1. PostgreSQL passes `pg_isready`.
@@ -225,9 +226,26 @@ Next.js application.
   - Its name constraints permit only `localhost`, `127.0.0.1` and `backend`.
   - Its private key is deleted after the two server certificates are issued.
   - It is never added to an operating-system trust store.
-- **Agent ingestion:** plain HTTP on host loopback, the transport the
-  endpoint agent accepts only for loopback. Every inventory submission still
-  requires a bound endpoint-agent credential.
+- **Backend API:** private. Its one listener is HTTPS. Operator,
+  administrator and site routes are reachable only through the frontend
+  bridges or from inside the private network.
+- **Agent ingress:**
+  - The edge's second TLS listener forwards exactly four routes:
+    - `POST /api/v1/agents/enroll`;
+    - `POST /api/v1/agents/check-in`;
+    - `POST /api/v1/agents/inventory`;
+    - `GET /health`.
+  - Every other path and method returns `404` or `403` at the edge,
+    including operator, administrator and site routes and unauthenticated
+    collection routes.
+  - The backend still enforces each route's own authentication. Inventory
+    requires a bound endpoint-agent credential.
+  - The edge strips cookies, `Authorization`, `Origin`, the administrator
+    token and CSRF headers before forwarding.
+  - It verifies the backend certificate against the lab authority for the
+    name `backend`.
+  - Agents verify the ingress certificate, which is valid for `localhost`
+    and `127.0.0.1`.
 
 ### Prerequisites
 
@@ -272,7 +290,7 @@ Write a private, non-secret deployment file, `$OAW_PRIVATE/deploy.env`:
 OAW_SECRETS_DIR=<absolute path>/secrets
 OAW_TLS_DIR=<absolute path>/tls
 OAW_EDGE_PORT=8443
-OAW_AGENT_PORT=18000
+OAW_AGENT_PORT=18443
 ```
 
 ### 2. Stage the exact sources
@@ -305,12 +323,14 @@ $COMPOSE build
 $COMPOSE up -d --wait
 $COMPOSE ps
 curl --cacert "$OAW_PRIVATE/tls/lab-ca.crt" https://localhost:8443/api/ready
-curl http://127.0.0.1:18000/ready
+curl --cacert "$OAW_PRIVATE/tls/lab-ca.crt" https://localhost:18443/health
 ```
 
 - `/api/ready` returns `{"status":"ready"}` through the trusted entry point.
-- The backend's `/ready` reports `schema_state`, `current_schema_version`
-  and `latest_schema_version`.
+- `/health` answers through the agent ingress. Other backend paths there
+  return `404`.
+- The backend's own `/ready` is checked by its health check, which verifies
+  the backend certificate. `$COMPOSE ps` shows it as `healthy`.
 - Image labels record the source revision and tree:
   `org.opencontainers.image.revision` and `org.openassetwatch.source.tree`.
 
@@ -332,24 +352,41 @@ operators must replace their temporary password at first sign-in.
 ### 5. Endpoint agent
 
 1. Create the site.
-2. Create a bound enrollment as the administrator. Send the admin token as
-   the `X-OpenAssetWatch-Admin-Token` header, read from the secret file
-   without echoing it, to
-   `POST http://127.0.0.1:18000/api/v1/admin/agent-enrollments`. Store the
-   returned one-time token in a protected file.
-3. Enroll the consented lab machine:
+2. Create a bound enrollment as the administrator. Administrator routes
+   are not published. Call them from inside the private network:
+   - target `POST https://backend:8443/api/v1/admin/agent-enrollments`;
+   - verify the certificate with `lab-ca.crt`;
+   - send the admin token as the `X-OpenAssetWatch-Admin-Token` header, read
+     from the secret file without echoing it.
+
+   `$COMPOSE exec backend` gives a suitable shell, with the token at
+   `/run/secrets/admin_token`. Store the returned one-time token in a
+   protected file.
+3. Enroll the consented lab machine through the agent ingress. The agent
+   verifies the ingress certificate, so it must trust `lab-ca.crt`:
+   - On Linux, point `SSL_CERT_FILE` at it for the agent process only.
+   - Go on Windows and macOS uses only the system store and ignores
+     `SSL_CERT_FILE`. Run the agent from a Linux container, or validate on
+     a Linux host. Never add the lab authority to the system store.
 
    ```bash
-   go run ./cmd/oaw-agent enroll --server-url http://127.0.0.1:18000 \
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent enroll --server-url https://localhost:18443 \
      --enrollment-token-file <token file> --identity-file <state>/identity.json --credential-file <state>/credential.json
    ```
 
-4. Check in, collect and submit with the existing helper. The enrolled state
-   is used in place:
+4. Check in, collect and submit with the same trust:
 
-   ```powershell
-   .\scripts\e2e\local_collect_submit.ps1 -ServerUrl http://127.0.0.1:18000 -IncludeCheckIn -IdentityFile <state>\identity.json -CredentialFile <state>\credential.json
+   ```bash
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent check-in --server-url https://localhost:18443 \
+     --identity-file <state>/identity.json --credential-file <state>/credential.json
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent collect --once --identity-file <state>/identity.json --output <state>/inventory.json
+   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent submit --file <state>/inventory.json --server-url https://localhost:18443 \
+     --credential-file <state>/credential.json
    ```
+
+   The Windows helper `scripts/e2e/local_collect_submit.ps1` accepts
+   `-ServerUrl https://localhost:18443`. It needs a host that already trusts
+   the lab authority.
 
 ### 6. Stop and restart
 

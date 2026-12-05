@@ -2,6 +2,10 @@
 # frontend behind a loopback HTTPS entry point. docker-compose.yml remains the
 # development stack. See docs/CONTROL_TOWER_DEPLOYMENT.md before starting.
 #
+# The backend API is never published. The edge publishes two loopback TLS
+# listeners: the browser entry point (Next.js only) and an agent ingress that
+# forwards only the endpoint-agent machine routes, over verified TLS.
+#
 # Prepare build contexts with scripts/control_tower_stage.py and pass its
 # build.env plus a private deployment env file:
 #   docker compose -f docker-compose.control-tower.yml \
@@ -84,11 +88,10 @@ services:
       - backend_tls_key
     volumes:
       - ${OAW_TLS_DIR:?Set OAW_TLS_DIR to the directory holding lab-ca.crt and the server certificates}/backend.crt:/etc/openassetwatch/tls/backend.crt:ro
+      - ${OAW_TLS_DIR:?}/lab-ca.crt:/etc/openassetwatch/tls/lab-ca.crt:ro
     tmpfs:
       - /var/lib/openassetwatch:mode=0700,uid=10001,gid=10001,size=16777216
-    ports:
-      # Endpoint-agent ingestion on host loopback only.
-      - "127.0.0.1:${OAW_AGENT_PORT:-18000}:8000"
+    # Never published: the full API is reachable only on the private networks.
     networks:
       - data
       - app
@@ -100,7 +103,8 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=2).read()"
+        # Verifies the backend certificate and its name against the lab CA.
+        - "import ssl, urllib.request; urllib.request.urlopen('https://backend:8443/ready', timeout=2, context=ssl.create_default_context(cafile='/etc/openassetwatch/tls/lab-ca.crt')).read()"
       interval: 5s
       timeout: 3s
       retries: 24
@@ -145,8 +149,11 @@ services:
     volumes:
       - ./docker/control-tower/edge.conf:/etc/nginx/conf.d/default.conf:ro
       - ${OAW_TLS_DIR:?}/edge.crt:/etc/openassetwatch/tls/edge.crt:ro
+      - ${OAW_TLS_DIR:?}/lab-ca.crt:/etc/openassetwatch/tls/lab-ca.crt:ro
     ports:
       - "127.0.0.1:${OAW_EDGE_PORT:-8443}:8443"
+      # Endpoint-agent ingress: allowlisted machine routes only (edge.conf).
+      - "127.0.0.1:${OAW_AGENT_PORT:-18443}:9443"
     networks:
       - app
     depends_on:

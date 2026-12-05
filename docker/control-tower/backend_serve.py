@@ -8,11 +8,11 @@ process environment from them, so no secret appears in the Compose file, the
 image, a command line or the container configuration. It then runs one of:
 
 ``serve``
-    The application without reload. The HTTPS listener on port 8443 serves
-    service-name routing from the frontend (certificate for ``backend``). The
-    HTTP listener on port 8000 is published on host loopback only, for
-    endpoint-agent ingestion, which accepts plain HTTP on loopback alone. It
-    also answers the container health check on ``/ready``.
+    The application without reload, on one HTTPS listener (port 8443,
+    certificate for ``backend``). There is no plaintext listener. The frontend
+    reaches it by service name; endpoint agents reach only the allowlisted
+    machine routes through the edge agent ingress, which verifies this
+    certificate. The listener is never published to the host.
 ``migrate``
     The reviewed schema migration runner (``app.schema_migrations migrate``).
 ``bootstrap-admin``
@@ -22,7 +22,6 @@ image, a command line or the container configuration. It then runs one of:
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
 import sys
@@ -83,13 +82,10 @@ async def _serve() -> None:
 
     from app.main import app
 
-    common = {"proxy_headers": False, "server_header": False, "date_header": True, "access_log": True}
-    service = uvicorn.Server(uvicorn.Config(
-        app, host="0.0.0.0", port=8443, ssl_certfile=str(TLS_CERTIFICATE), ssl_keyfile=str(TLS_KEY),
-        lifespan="on", **common))
-    # The application lifespan (schema readiness) runs once, on the HTTPS server.
-    agent = uvicorn.Server(uvicorn.Config(app, host="0.0.0.0", port=8000, lifespan="off", **common))
-    await asyncio.gather(service.serve(), agent.serve())
+    await uvicorn.Server(uvicorn.Config(
+        app, host="0.0.0.0", port=8443, ssl_certfile=TLS_CERTIFICATE.as_posix(), ssl_keyfile=TLS_KEY.as_posix(),
+        lifespan="on", proxy_headers=False, server_header=False, date_header=True, access_log=True,
+    )).serve()
 
 
 def main(argv: list[str]) -> int:
@@ -105,6 +101,8 @@ def main(argv: list[str]) -> int:
         from app.operator_bootstrap import main as bootstrap_main
 
         return bootstrap_main(argv[1:])
+    import asyncio
+
     asyncio.run(_serve())
     return 0
 

@@ -113,7 +113,7 @@ deletes them. It sends them with check-in and submit, as a backend that
 requires a bound endpoint-agent credential expects:
 
 ```powershell
-.\scripts\e2e\local_collect_submit.ps1 -ServerUrl http://127.0.0.1:18000 -IncludeCheckIn -IdentityFile <state>\identity.json -CredentialFile <state>\credential.json
+.\scripts\e2e\local_collect_submit.ps1 -ServerUrl https://localhost:18443 -IncludeCheckIn -IdentityFile <state>\identity.json -CredentialFile <state>\credential.json
 ```
 
 With `-UseConfig`, the helper creates a temporary `config.json`, runs
