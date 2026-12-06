@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useState, type FormEvent, type MouseEvent } from "react";
@@ -198,7 +199,9 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
   const unavailable = state.kind === "loading" || state.kind === "unavailable";
   const accountPassword = !!session && (session.account.must_change_password || changePassword);
 
-  return <section className="panel panel-pad operator-settings" aria-labelledby={heading}>
+  // Until a session is active, Account is the operator sign-in screen and carries the brand presentation.
+  const signIn = account && !session;
+  const content = <>
     {account && <p className="eyebrow">Secure workspace access</p>}
     <h2 id={heading}>{account ? "Operator account" : "Site access"}</h2>
     {unavailable && <p id={reason} className="muted" role="status">{state.kind === "loading"
@@ -253,5 +256,18 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
       </div>
       {notice && <p role="status">{notice}</p>}
     </DetailDrawer>}
+  </>;
+
+  if (!signIn) return <section className="panel panel-pad operator-settings" aria-labelledby={heading}>{content}</section>;
+  return <section className="panel operator-settings operator-signin" aria-labelledby={heading}>
+    <div className="signin-story">
+      <div className="signin-brand"><Image src="/brand/openassetwatch-icon.png" alt="" width={44} height={44} /><span>OpenAssetWatch</span></div>
+      <div>
+        <p className="signin-kicker">Asset intelligence workspace</p>
+        <p className="signin-display">Discover assets. See risk. <em>Stay ahead.</em></p>
+        <p className="signin-lede">Assets, exposure and owners in one workspace.</p>
+      </div>
+    </div>
+    <div className="signin-panel">{content}</div>
   </section>;
 }

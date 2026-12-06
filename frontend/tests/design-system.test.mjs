@@ -25,7 +25,7 @@ test("decorative motion is gated, glass has an opaque fallback, and spectrum col
   const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf-8");
   const outsideMotionQueries = css.replace(/@media \(prefers-reduced-motion: no-preference\) \{[\s\S]*?\n\}/g, "");
   assert.doesNotMatch(outsideMotionQueries, /(animation|transition)\s*:/, "Animation and transitions belong in no-preference blocks.");
-  assert.match(css, /@supports not \(\(backdrop-filter: blur\(1px\)\) or \(-webkit-backdrop-filter: blur\(1px\)\)\) \{\s*:root \{ --glass-surface: var\(--surface\); --glass-strong: var\(--surface\); --glass-sidebar: var\(--sidebar\); \}/);
+  assert.match(css, /@supports not \(\(backdrop-filter: blur\(1px\)\) or \(-webkit-backdrop-filter: blur\(1px\)\)\) \{\s*:root \{ --glass-surface: var\(--surface\); --glass-strong: var\(--surface\); --glass-sidebar: var\(--sidebar\);/);
   assert.match(css, /@media \(prefers-reduced-transparency: reduce\)/);
   // Spectrum tokens only decorate panel edges; text, marks and status keep their tested roles.
   const uses = Array.from(css.matchAll(/^[^\n]*var\(--spectrum-[a-z]+\)[^\n]*$/gm), ([line]) => line);
@@ -33,4 +33,23 @@ test("decorative motion is gated, glass has an opaque fallback, and spectrum col
   for (const line of uses) assert.match(line, /--panel-accent|\.panel::before/, line);
   // Form fields expose a boundary that meets the tested 3:1 control target.
   assert.doesNotMatch(css, /min-height: 44px; padding: 7px 9px; border: 1px solid var\(--line\)/);
+});
+
+test("the sticky topbar has its own surface role that turns opaque in both fallbacks", async () => {
+  const css = await readFile(new URL("../app/globals.css", import.meta.url), "utf-8");
+  const rule = (selector) => css.match(new RegExp(`^${selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\{([^}]*)\\}`, "m"))?.[1] ?? "";
+  const block = (opener) => css.slice(css.indexOf(opener)).match(/\{\s*:root \{([^}]*)\}/)?.[1] ?? "";
+  // The default keeps the translucent canvas treatment and the shared blur.
+  assert.match(css.slice(0, css.indexOf(":root[data-theme=\"dark\"]")), /--topbar-surface: color-mix\(in srgb, var\(--canvas\) 90%, transparent\);/);
+  assert.match(css, /--topbar-backdrop: blur\(var\(--glass-blur\)\);/);
+  const backdrop = rule(".topbar::before");
+  assert.match(backdrop, /background: var\(--topbar-surface\);/);
+  assert.match(backdrop, /backdrop-filter: var\(--topbar-backdrop\);/);
+  assert.doesNotMatch(backdrop, /color-mix|blur\(/, "The topbar paints only through its surface role.");
+  // Without blur support the surface is opaque canvas.
+  assert.match(block("@supports not ((backdrop-filter: blur(1px))"), /--topbar-surface: var\(--canvas\);/);
+  // With reduced transparency the surface is opaque canvas and the blur is off.
+  const reduced = block("@media (prefers-reduced-transparency: reduce)");
+  assert.match(reduced, /--topbar-surface: var\(--canvas\);/);
+  assert.match(reduced, /--topbar-backdrop: none;/);
 });

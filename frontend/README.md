@@ -41,13 +41,30 @@ Preferences offers the same choice. The choice is saved in this browser. System
 is the default and follows the device color scheme as it changes. If browser
 storage is unavailable, the choice applies to the open page only. Elevated
 surfaces use a translucent treatment and fall back to opaque surfaces where blur
-or transparency is unavailable or reduced. The sidebar and favicon share
-the official PNG in `public/brand/`.
+or transparency is unavailable or reduced. The sidebar, the Account sign-in
+screen and the favicon share the official PNG in `public/brand/`. Until an
+operator session is active, Settings > Account shows the existing sign-in form
+beside a brand panel; the two stack on narrow screens.
 
 Expand a section in the desktop sidebar to reach its operational workspaces.
 Use **Sections** in the compact rail or on a phone. The
 [workspace coverage matrix](WORKSPACE_COVERAGE.md) records connected reads,
 table interactions and the remaining backend contracts.
+
+Operations > Advisor is not yet available to any operator, including signed-in
+operators: the scope-safe Advisor query service is pending, and the page sends no
+question. `app/advisor-answer.tsx` is a prepared, unmounted answer view. It shows
+recorded evidence as deterministic facts, the generated text as advisory
+interpretation, and recommendations for human review, along with the provider
+and data state. `lib/advisor.ts` mirrors the backend Advisor response. It
+needs exactly one selected site, including for administrators, and accepts a
+response only when it matches that contract and every evidence item and
+affected entity is recorded for that site. Evidence without a recorded site is
+rejected until evidence carries explicit provenance. An accepted reading,
+including an empty one, is bound to the site it was requested for. The view
+and evidence links check that binding again against the current selection, so
+nothing is shown or linked after the site changes. Synthetic test data lives
+under `tests/` only.
 
 ## Reusable panel families
 

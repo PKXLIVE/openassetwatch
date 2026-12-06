@@ -80,6 +80,9 @@
   --field-inset: inset 0 1px 2px #233a4e12;
   --glass-border: #ffffffd9;
   --glass-blur: 10px;
+  /* The sticky topbar paints canvas, not surface, over scrolling content. */
+  --topbar-surface: color-mix(in srgb, var(--canvas) 90%, transparent);
+  --topbar-backdrop: blur(var(--glass-blur));
   /* Dimension: an inner highlight, a restrained border and three elevation steps. */
   --highlight: inset 0 1px 0 #ffffffcc;
   --highlight-strong: inset 0 1px 0 #ffffff66;
@@ -167,10 +170,10 @@
 
 /* Opaque fallback where blur is unavailable or reduced transparency is requested. */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root { --glass-surface: var(--surface); --glass-strong: var(--surface); --glass-sidebar: var(--sidebar); }
+  :root { --glass-surface: var(--surface); --glass-strong: var(--surface); --glass-sidebar: var(--sidebar); --topbar-surface: var(--canvas); }
 }
 @media (prefers-reduced-transparency: reduce) {
-  :root { --glass-surface: var(--surface); --glass-strong: var(--surface); --glass-sidebar: var(--sidebar); }
+  :root { --glass-surface: var(--surface); --glass-strong: var(--surface); --glass-sidebar: var(--sidebar); --topbar-surface: var(--canvas); --topbar-backdrop: none; }
 }
 
 * { box-sizing: border-box; }
@@ -201,7 +204,7 @@ h1, h2, h3, p { margin: 0; }
 .shell-content { container: shell / inline-size; min-width: 0; width: 100%; max-width: 1680px; padding: 21px clamp(22px, 4vw, 58px) 48px; margin: 0 auto; }
 .shell-loading { min-height: 100vh; }
 .topbar { position: sticky; top: 0; z-index: 4; display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; padding: 8px 0; color: var(--muted); font-size: 12px; }
-.topbar::before { content: ""; position: absolute; z-index: -1; inset: 0 -9px; border-radius: 0 0 12px 12px; background: color-mix(in srgb, var(--canvas) 90%, transparent); backdrop-filter: blur(var(--glass-blur)); box-shadow: inset 0 -1px 0 var(--glass-border); pointer-events: none; }
+.topbar::before { content: ""; position: absolute; z-index: -1; inset: 0 -9px; border-radius: 0 0 12px 12px; background: var(--topbar-surface); backdrop-filter: var(--topbar-backdrop); box-shadow: inset 0 -1px 0 var(--glass-border); pointer-events: none; }
 .header-context { display: flex; flex: 1; align-items: center; gap: 10px; min-width: 0; }
 .crumb { min-width: 0; overflow-wrap: anywhere; }
 .crumb > span[aria-hidden] { margin: 0 5px; }
@@ -550,6 +553,27 @@ tr:hover td { background: var(--interactive-hover); }
 .workspace-appearance h2 { font-size: 15px; }
 .operator-credentials, .operator-notice { margin: 12px 0; }
 .operator-settings .workspace-controls { margin-top: 12px; }
+/* Branded operator sign-in on Settings > Account: a brand story beside the existing operator panel. */
+.operator-signin { display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr); min-height: min(640px, 78svh); overflow: hidden; }
+.operator-signin::before { z-index: 1; }
+.signin-story { isolation: isolate; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: space-between; gap: 32px; padding: clamp(24px, 5cqi, 56px); border-inline-end: 1px solid var(--line); background: radial-gradient(ellipse 85% 55% at 8% 4%, var(--canvas-wash) 0, transparent 100%), radial-gradient(ellipse at 4% 92%, var(--canvas-glow), transparent 55%), linear-gradient(145deg, var(--surface-soft), var(--canvas)); }
+.signin-story::before { content: ""; position: absolute; z-index: -1; width: 46%; aspect-ratio: 1; right: -16%; top: 0; transform: translateY(-40%); border-radius: 50%; background: linear-gradient(135deg, var(--blue-ink), var(--indigo-ink)); }
+.signin-story::after { content: ""; position: absolute; z-index: -1; width: 60%; aspect-ratio: 1; bottom: -22%; left: -14%; border-radius: 50%; border: 1px solid var(--line); outline: 1px solid var(--glass-border); outline-offset: -32px; }
+.signin-brand { display: flex; align-items: center; gap: 12px; color: var(--ink); font-size: clamp(18px, 2.4cqi, 24px); font-weight: 750; letter-spacing: -.045em; }
+.signin-brand img { box-sizing: content-box; flex: none; width: 44px; height: 44px; padding: 6px; border: 1px solid var(--glass-border); border-radius: 15px; background: linear-gradient(145deg, var(--surface), var(--surface-soft)); box-shadow: inset 0 -1px 1px var(--line), var(--elevation-1); }
+.signin-kicker { color: var(--accent); font-size: 11px; font-weight: 750; text-transform: uppercase; letter-spacing: .18em; }
+.signin-display { max-width: 11ch; margin: 18px 0; color: var(--ink); font-size: clamp(36px, 6cqi, 72px); font-weight: 550; line-height: 1; letter-spacing: -.055em; }
+.signin-display em { color: var(--indigo-ink); font-style: normal; }
+.signin-lede { max-width: 34ch; color: var(--muted); font-size: 15px; }
+.signin-panel { display: grid; align-content: center; padding: clamp(24px, 5cqi, 64px); }
+.signin-panel > * { width: 100%; max-width: 26rem; margin-inline: auto; }
+.signin-panel > h2 { margin-block: 10px 8px; font-size: clamp(26px, 3.2cqi, 36px); line-height: 1.1; letter-spacing: -.04em; }
+.signin-panel .operator-credentials .primary-button { justify-self: stretch; }
+@container shell (max-width: 759px) {
+  .operator-signin { grid-template-columns: minmax(0, 1fr); min-height: 0; }
+  .signin-story { gap: 16px; border-inline-end: 0; border-block-end: 1px solid var(--line); }
+  .signin-display { margin: 10px 0; font-size: clamp(30px, 9cqi, 40px); }
+}
 .operator-grants { padding-inline-start: 20px; overflow-wrap: anywhere; }
 .operator-grants li + li { margin-top: 6px; }
 .workspace-pagination { justify-content: flex-end; margin-top: 12px; }
@@ -566,6 +590,21 @@ tr:hover td { background: var(--interactive-hover); }
 .workspace-review summary { min-height: 44px; padding-top: 10px; font-weight: 650; }
 .workspace-review ul { margin: 6px 0 10px; padding-inline-start: 20px; }
 .workspace-review li + li { margin-top: 8px; }
+/* Advisor answer: recorded facts, generated interpretation and human recommendations stay visibly separate. */
+.advisor-answer { display: grid; gap: 14px; overflow-wrap: anywhere; }
+.advisor-answer .panel-head { margin-bottom: 0; }
+.advisor-answer h2 { font-size: 18px; letter-spacing: -.03em; }
+.advisor-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+.advisor-part { display: grid; gap: 6px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-field); background: var(--surface); }
+.advisor-part h3 { font-size: 14px; }
+.advisor-part ul, .advisor-part ol { margin: 0; padding-inline-start: 20px; }
+.advisor-part li + li { margin-top: 8px; }
+.advisor-interpretation { border-inline-start: 3px solid var(--indigo-ink); background: var(--surface-soft); }
+.advisor-evidence li { display: grid; gap: 3px; }
+.advisor-evidence-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 10px; }
+.advisor-evidence-head strong { text-transform: capitalize; }
+.advisor-meta { font-size: 12px; }
+.advisor-rejected { min-height: 0; padding: 12px 14px; border: 1px dashed var(--control-border); border-radius: var(--radius-field); }
 .workspace-draft { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
 .workspace-draft summary { min-height: 32px; line-height: 32px; cursor: pointer; font-weight: 650; }
 .workspace-draft-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 10px 14px; max-width: 48rem; }
