@@ -1,5 +1,6 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useId, useState, type FormEvent, type MouseEvent } from "react";
@@ -198,7 +199,10 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
   const unavailable = state.kind === "loading" || state.kind === "unavailable";
   const accountPassword = !!session && (session.account.must_change_password || changePassword);
 
-  return <section className="panel panel-pad operator-settings" aria-labelledby={heading}>
+  // Until a session is active, Account is the operator sign-in screen and carries the brand presentation.
+  const signIn = account && !session;
+  const content = <>
+    {account && <p className="eyebrow">Secure workspace access</p>}
     <h2 id={heading}>{account ? "Operator account" : "Site access"}</h2>
     {unavailable && <p id={reason} className="muted" role="status">{state.kind === "loading"
       ? "Checking operator authentication…" : "The operator authentication service is unavailable."}</p>}
@@ -206,7 +210,7 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
     {account && state.kind === "anonymous" && <form method="post" className="workspace-draft-form operator-credentials" onSubmit={event => handleForm(event, "login")}>
       <label><span>Username</span><input name="username" autoComplete="username" required /></label>
       <label><span>Password</span><input name="password" type="password" autoComplete="current-password" required maxLength={256} /></label>
-      <button type="submit" className="shell-control workspace-button" disabled={blocked}>{busy ? "Signing in…" : "Sign in"}</button>
+      <button type="submit" className="primary-button workspace-button" disabled={blocked} aria-busy={busy}>{busy ? "Signing in…" : "Sign in"}</button>
     </form>}
     {account && session && <dl className="details-list">
       <dt>Operator</dt><dd>{session.account.display_name}</dd>
@@ -218,7 +222,7 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
       {session?.account.must_change_password && <p>You must change your temporary password before using protected features.</p>}
       <label><span>Current password</span><input name="current_password" type="password" autoComplete="current-password" required maxLength={256} /></label>
       <label><span>New password</span><input name="new_password" type="password" autoComplete="new-password" required minLength={12} maxLength={256} /></label>
-      <button type="submit" className="shell-control workspace-button" disabled={blocked}>Save new password</button>
+      <button type="submit" className="primary-button workspace-button" disabled={blocked} aria-busy={busy}>Save new password</button>
     </form>}
     {!account && session && (session.account.must_change_password ? <p>Change your temporary password in Account to continue.</p> : <>
       <h3>Authorized site grants</h3>
@@ -247,10 +251,23 @@ export function OperatorSettings({ tab, scope }: { tab: "account" | "access"; sc
     {confirmSignOut && session && <DetailDrawer title="Sign out?" subtitle="This will end the current operator session."
       eyebrow="Operator account" close={() => { if (!busy) setConfirmSignOut(false); }}>
       <div className="workspace-controls operator-credentials">
-        <button type="button" className="shell-control workspace-button" disabled={blocked} onClick={() => { void submit("logout"); }}>Confirm sign-out</button>
+        <button type="button" className="primary-button workspace-button" disabled={blocked} aria-busy={busy} onClick={() => { void submit("logout"); }}>Confirm sign-out</button>
         <button type="button" className="shell-control workspace-button" disabled={busy} onClick={() => setConfirmSignOut(false)}>Cancel</button>
       </div>
       {notice && <p role="status">{notice}</p>}
     </DetailDrawer>}
+  </>;
+
+  if (!signIn) return <section className="panel panel-pad operator-settings" aria-labelledby={heading}>{content}</section>;
+  return <section className="panel operator-settings operator-signin" aria-labelledby={heading}>
+    <div className="signin-story">
+      <div className="signin-brand"><Image src="/brand/openassetwatch-icon.png" alt="" width={44} height={44} /><span>OpenAssetWatch</span></div>
+      <div>
+        <p className="signin-kicker">Asset intelligence workspace</p>
+        <p className="signin-display">Discover assets. See risk. <em>Stay ahead.</em></p>
+        <p className="signin-lede">Assets, exposure and owners in one workspace.</p>
+      </div>
+    </div>
+    <div className="signin-panel">{content}</div>
   </section>;
 }
