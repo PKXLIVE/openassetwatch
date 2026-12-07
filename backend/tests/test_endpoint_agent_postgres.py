@@ -18,6 +18,7 @@ from app.advisory_catalog import load_catalog
 from app.advisory_store import SqlAdvisoryStore
 from app.ai_advisor import AdvisorQueryRequest, ProviderConfig, run_advisor
 from app.component_store import SqlComponentStore
+from app.vulnerability_service import evaluate_vulnerabilities
 from app.database import (
     EndpointInventoryAuthorizationRejected,
     LegacyAgentIdentityConflict,
@@ -107,7 +108,12 @@ class EndpointAgentPostgresTests(unittest.TestCase):
         self.admin_engine.dispose()
 
     def test_full_identity_replay_rotation_and_persistence_lifecycle(self) -> None:
-        now = datetime(2026, 8, 20, 12, 0, tzinfo=timezone.utc)
+        # Observation time follows the disposable database clock so the
+        # production freshness window classifies the fixture as current.
+        with self.database_engine.connect() as connection:
+            now = connection.execute(
+                text("SELECT date_trunc('second', NOW())")
+            ).scalar_one().astimezone(timezone.utc)
         with self.database_engine.begin() as connection:
             connection.execute(
                 text(
@@ -537,6 +543,23 @@ class EndpointAgentPostgresTests(unittest.TestCase):
         self.assertGreaterEqual(history, 6)
         self.assertGreaterEqual(evidence, 1)
         self.assertEqual(components, 1)
+
+        # Deliberate stale negative: evidence older than the unchanged
+        # 720-hour window must not support an affected conclusion.
+        with self.database_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "UPDATE asset_components SET last_seen_at = NOW() - INTERVAL '721 hours' "
+                    "WHERE site_id='site-agent-test' AND asset_id='fictional-host'"
+                )
+            )
+        evaluate_vulnerabilities(
+            trigger_type="endpoint-inventory", site_id="site-agent-test", asset_id="fictional-host"
+        )
+        stale_matches = SqlVulnerabilityStore().list_matches(
+            site_id="site-agent-test", asset_id="fictional-host"
+        )["items"]
+        self.assertEqual(stale_matches[0]["match_status"], "insufficient-evidence")
 
 
 if __name__ == "__main__":

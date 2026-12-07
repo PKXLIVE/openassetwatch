@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import NullPool
 
@@ -33,11 +33,67 @@ from app.hub_contracts import ObservationBatchRequest
 from app.main import CollectorInventoryRequest
 from app.schema_migrations import migrate_database_schema
 from app.component_store import SqlComponentStore
+from app.vulnerability_service import evaluate_vulnerabilities
 from app.vulnerability_store import SqlVulnerabilityStore
 
 
 ENABLED = os.getenv("OPENASSETWATCH_CANONICAL_INGESTION_POSTGRES_TEST") == "1"
 DATABASE_NAME = re.compile(r"^openassetwatch_canonical_test_[0-9a-f]{16}$")
+
+
+def _windows_lifecycle_catalog():
+    """Fictional generic advisory: Fictional Toolkit >=9.0.0,<10.0.0."""
+
+    return parse_catalog_bytes(
+        json.dumps(
+            {
+                "schema_version": "oaw.advisory-catalog.v1",
+                "catalog_version": "synthetic-windows-lifecycle-2026.1",
+                "source": {
+                    "name": "OpenAssetWatch Synthetic Windows Lifecycle Laboratory",
+                    "version": "2026.1",
+                    "license": "Apache-2.0",
+                    "provenance": "Fictional record for identity lifecycle tests.",
+                },
+                "generated_at": "2026-08-27T00:00:00Z",
+                "advisories": [
+                    {
+                        "id": "OAW-WINDOWS-DEMO-2099-0001",
+                        "aliases": [],
+                        "title": "Synthetic toolkit issue",
+                        "summary": "Fictional range for identity lifecycle tests.",
+                        "severity": "high",
+                        "cvss": 8.0,
+                        "known_exploited": False,
+                        "published_at": "2026-08-01T00:00:00Z",
+                        "modified_at": "2026-08-20T00:00:00Z",
+                        "affected": [
+                            {
+                                "ecosystem": "generic",
+                                "name": "Fictional Toolkit",
+                                "vendor": "Fictional Vendor",
+                                "ranges": [
+                                    {
+                                        "introduced": "9.0.0",
+                                        "introduced_inclusive": True,
+                                        "fixed": "10.0.0",
+                                        "fixed_inclusive": False,
+                                    }
+                                ],
+                                "fixed_versions": ["10.0.0"],
+                            }
+                        ],
+                        "references": [
+                            {
+                                "type": "advisory",
+                                "url": "https://advisories.example.invalid/OAW-WINDOWS-DEMO-2099-0001",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ).encode("utf-8")
+    )
 
 
 @unittest.skipUnless(
@@ -569,8 +625,10 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
         now: datetime,
         batch_id: str,
         records: tuple[tuple[str, str, str, str], ...],
-        status: str = "partial",
+        status: str | dict[str, str] = "partial",
+        asset_id: str = "windows-registry-host",
     ) -> EndpointInventoryRequest:
+        statuses = status if isinstance(status, dict) else {"32": status, "64": status}
         components = [
             {
                 "component_type": "application",
@@ -601,18 +659,24 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
                     {
                         "source_id": f"windows-uninstall-{view}",
                         "platform": "windows",
-                        "status": status,
+                        "status": statuses[view],
                         "observed_at": now.isoformat(),
                         "record_count": sum(1 for r in records if r[0] == view),
                         "truncated": False,
                         "limitations": ["machine-scope-only"],
+                        **(
+                            {"error_code": "registry-access-denied"}
+                            if statuses[view] == "failed"
+                            else {}
+                        ),
                     }
                     for view in ("32", "64")
+                    if view in statuses
                 ],
                 "assets": [
                     {
-                        "asset_id": "windows-registry-host",
-                        "hostname": "windows-registry-host.example.test",
+                        "asset_id": asset_id,
+                        "hostname": f"{asset_id}.example.test",
                         "os": "Fictional Windows 1",
                         "platform": "windows",
                         "architecture": "amd64",
@@ -745,56 +809,7 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
 
         now = datetime.now(timezone.utc).replace(microsecond=0)
         endpoint_context, _ = self._provision_bound_sources(now)
-        catalog, checksum = parse_catalog_bytes(
-            json.dumps(
-                {
-                    "schema_version": "oaw.advisory-catalog.v1",
-                    "catalog_version": "synthetic-windows-lifecycle-2026.1",
-                    "source": {
-                        "name": "OpenAssetWatch Synthetic Windows Lifecycle Laboratory",
-                        "version": "2026.1",
-                        "license": "Apache-2.0",
-                        "provenance": "Fictional record for identity lifecycle tests.",
-                    },
-                    "generated_at": "2026-08-27T00:00:00Z",
-                    "advisories": [
-                        {
-                            "id": "OAW-WINDOWS-DEMO-2099-0001",
-                            "aliases": [],
-                            "title": "Synthetic toolkit issue",
-                            "summary": "Fictional range for identity lifecycle tests.",
-                            "severity": "high",
-                            "cvss": 8.0,
-                            "known_exploited": False,
-                            "published_at": "2026-08-01T00:00:00Z",
-                            "modified_at": "2026-08-20T00:00:00Z",
-                            "affected": [
-                                {
-                                    "ecosystem": "generic",
-                                    "name": "Fictional Toolkit",
-                                    "vendor": "Fictional Vendor",
-                                    "ranges": [
-                                        {
-                                            "introduced": "9.0.0",
-                                            "introduced_inclusive": True,
-                                            "fixed": "10.0.0",
-                                            "fixed_inclusive": False,
-                                        }
-                                    ],
-                                    "fixed_versions": ["10.0.0"],
-                                }
-                            ],
-                            "references": [
-                                {
-                                    "type": "advisory",
-                                    "url": "https://advisories.example.invalid/OAW-WINDOWS-DEMO-2099-0001",
-                                }
-                            ],
-                        }
-                    ],
-                }
-            ).encode("utf-8")
-        )
+        catalog, checksum = _windows_lifecycle_catalog()
         SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
         lower = ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1")
         higher = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0")
@@ -970,6 +985,227 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
             )["items"],
             [],
         )
+
+    def _windows_harness(self, asset_id: str):
+        """Normal authenticated ingestion plus protected reads for one Windows asset."""
+
+        now = getattr(self, "_windows_harness_now", None)
+        if now is None:
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            self._windows_harness_now = now
+            self._windows_context, _ = self._provision_bound_sources(now)
+            catalog, checksum = _windows_lifecycle_catalog()
+            SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
+        scope = {"site_id": "site-canonical-a", "asset_id": asset_id}
+        engine = self.database_engine
+
+        def submit(step, records, status="complete"):
+            observed = now + timedelta(seconds=step)
+            accepted = ingest(
+                endpoint_envelope(
+                    payload=self._windows_registry_payload(
+                        now=observed,
+                        batch_id=f"{asset_id}-{step:04d}",
+                        records=records,
+                        status=status,
+                        asset_id=asset_id,
+                    ),
+                    context=self._windows_context,
+                    received_at=observed,
+                )
+            )
+            main._run_canonical_inventory_evaluation(
+                canonical_collection_id=accepted.canonical_collection_id
+            )
+            with engine.connect() as connection:
+                state = connection.execute(
+                    text(
+                        "SELECT evaluation_state FROM canonical_inventory_collections "
+                        "WHERE canonical_collection_id=:collection_id"
+                    ),
+                    {"collection_id": accepted.canonical_collection_id},
+                ).scalar_one()
+            self.assertEqual(state, "completed", (asset_id, step))
+            return observed
+
+        def components():
+            return {
+                item["component_id"]: (item["version"], item["active"])
+                for item in SqlComponentStore().list_components(**scope, active=None)["items"]
+            }
+
+        def matches():
+            return {
+                item["component_id"]: item
+                for item in SqlVulnerabilityStore().list_matches(**scope)["items"]
+            }
+
+        def presence():
+            with engine.connect() as connection:
+                return {
+                    (row[0], row[1]): row[2]
+                    for row in connection.execute(
+                        text(
+                            "SELECT component_id, collection_source_id, active "
+                            "FROM component_source_presence WHERE asset_id=:asset_id"
+                        ),
+                        {"asset_id": asset_id},
+                    ).all()
+                }
+
+        def evidence_window(evidence_ids):
+            with engine.connect() as connection:
+                return {
+                    row[0]: (row[1], row[2])
+                    for row in connection.execute(
+                        text(
+                            "SELECT evidence_id, first_seen_at, last_seen_at "
+                            "FROM component_evidence WHERE evidence_id IN :ids"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"ids": sorted(evidence_ids) or [""]},
+                    ).all()
+                }
+
+        return SimpleNamespace(
+            submit=submit,
+            components=components,
+            matches=matches,
+            presence=presence,
+            evidence_window=evidence_window,
+            engine=engine,
+        )
+
+    def test_partial_or_failed_registry_view_cannot_transfer_an_active_identity(self) -> None:
+        lower = ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1")
+        higher = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0")
+        h = self._windows_harness("windows-partial-host")
+        h.submit(1, (lower,))
+        (lower_id,) = h.components()
+        lower_match = h.matches()[lower_id]
+
+        # The 32-bit view is incomplete and omits the lower record; another view
+        # reports a higher version. The lower install must keep its identity.
+        h.submit(2, (higher,), status={"32": "partial", "64": "complete"})
+        current = h.components()
+        (higher_id,) = set(current) - {lower_id}
+        self.assertEqual(
+            current, {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+        self.assertTrue(h.presence()[(lower_id, "windows-uninstall-32")])
+        self.assertEqual(h.matches()[lower_id]["installed_version"], "9.8.1")
+        self.assertEqual(h.matches()[lower_id]["match_status"], lower_match["match_status"])
+
+        # Failed or omitted coverage cannot withdraw it either.
+        h.submit(3, (higher,), status={"32": "failed", "64": "complete"})
+        h.submit(4, (higher,), status={"64": "complete"})
+        self.assertEqual(
+            h.components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+        self.assertTrue(h.presence()[(lower_id, "windows-uninstall-32")])
+
+        # An explicitly complete empty view does withdraw it, and only it.
+        h.submit(5, (higher,), status={"32": "complete", "64": "complete"})
+        self.assertEqual(
+            h.components(), {lower_id: ("9.8.1", False), higher_id: ("10.2.0", True)}
+        )
+        self.assertFalse(h.presence()[(lower_id, "windows-uninstall-32")])
+        self.assertEqual(h.matches()[lower_id]["installed_version"], "9.8.1")
+
+    def test_single_install_version_changes_keep_version_specific_citations(self) -> None:
+        for label, upgraded_key in (("reused", "{TOOLKIT-64}"), ("changed", "{TOOLKIT-64-NEW}")):
+            with self.subTest(source_record=label):
+                asset_id = f"windows-upgrade-{label}"
+                h = self._windows_harness(asset_id)
+                lower = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+                higher = ("64", upgraded_key, "Fictional Toolkit", "10.2.0")
+                h.submit(1, (lower,))
+                (installation_id,) = h.components()
+                lower_citations = {
+                    value
+                    for value in h.matches()[installation_id]["evidence_ids"]
+                    if value.startswith(("cpe_", "cpv_"))
+                }
+                self.assertTrue(lower_citations)
+
+                upgraded_at = h.submit(2, (higher,))
+                # An ordinary upgrade keeps the installation identity...
+                self.assertEqual(h.components(), {installation_id: ("10.2.0", True)})
+                current = h.matches()[installation_id]
+                self.assertEqual(current["installed_version"], "10.2.0")
+                current_citations = {
+                    value
+                    for value in current["evidence_ids"]
+                    if value.startswith(("cpe_", "cpv_"))
+                }
+                # ...but the current match cites only observations of 10.2.0.
+                self.assertTrue(current_citations)
+                self.assertFalse(current_citations & lower_citations)
+                for first_seen, _ in h.evidence_window(current_citations).values():
+                    self.assertGreaterEqual(first_seen, upgraded_at)
+                # Prior citations still resolve to observations of the lower version only.
+                for first_seen, last_seen in h.evidence_window(lower_citations).values():
+                    self.assertLess(last_seen, upgraded_at)
+                with h.engine.connect() as connection:
+                    prior = connection.execute(
+                        text(
+                            "SELECT current_version, snapshot_json FROM vulnerability_match_history "
+                            "WHERE component_id=:component_id ORDER BY history_id"
+                        ),
+                        {"component_id": installation_id},
+                    ).all()
+                self.assertEqual(prior[0][0], "9.8.1")
+
+                downgraded_at = h.submit(3, (lower,))
+                self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+                downgraded = {
+                    value
+                    for value in h.matches()[installation_id]["evidence_ids"]
+                    if value.startswith(("cpe_", "cpv_"))
+                }
+                # The 9.8.1-specific citation is cited again; nothing from 10.2.0.
+                self.assertTrue(downgraded)
+                self.assertFalse(downgraded & current_citations)
+                for first_seen, _ in h.evidence_window(downgraded).values():
+                    self.assertTrue(first_seen < upgraded_at or first_seen >= downgraded_at)
+
+                h.submit(4, ())
+                self.assertEqual(h.components(), {installation_id: ("9.8.1", False)})
+                h.submit(5, (lower,))
+                self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+
+    def test_ambiguous_legacy_citation_is_insufficient_evidence(self) -> None:
+        h = self._windows_harness("windows-legacy-host")
+        lower = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        h.submit(1, (lower,))
+        (installation_id,) = h.components()
+        upgraded_at = h.submit(2, (("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.9.0"),))
+        self.assertEqual(h.matches()[installation_id]["installed_version"], "9.9.0")
+        # Recreate what an earlier writer stored: one reused citation spanning
+        # both versions and no observation specific to the current version.
+        with h.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM component_evidence "
+                    "WHERE component_id=:component_id AND first_seen_at >= :upgraded_at"
+                ),
+                {"component_id": installation_id, "upgraded_at": upgraded_at},
+            )
+            connection.execute(
+                text(
+                    "UPDATE component_evidence SET last_seen_at=:upgraded_at, "
+                    "evidence_id='cpe_' || substr(evidence_id, 5) "
+                    "WHERE component_id=:component_id"
+                ),
+                {"component_id": installation_id, "upgraded_at": upgraded_at},
+            )
+        evaluate_vulnerabilities(
+            trigger_type="canonical-inventory",
+            site_id="site-canonical-a",
+            asset_id="windows-legacy-host",
+        )
+        match = h.matches()[installation_id]
+        self.assertEqual(match["installed_version"], "9.9.0")
+        self.assertEqual(match["match_status"], "insufficient-evidence")
 
     def test_native_source_lifecycle_preserves_history_and_resolves_risk(self) -> None:
         now = datetime.now(timezone.utc).replace(microsecond=0)

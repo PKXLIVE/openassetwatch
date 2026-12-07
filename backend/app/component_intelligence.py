@@ -216,10 +216,17 @@ class NormalizedComponent:
     # Projection-only, like source_records.
     identity_family: str | None = None
     identity_alternate: NormalizedComponent | None = None
+    # Windows registry sources this batch reports completely for the asset.
+    complete_sources: frozenset[str] = frozenset()
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        for projection_only in ("source_records", "identity_family", "identity_alternate"):
+        for projection_only in (
+            "source_records",
+            "identity_family",
+            "identity_alternate",
+            "complete_sources",
+        ):
             data.pop(projection_only)
         return data
 
@@ -546,6 +553,7 @@ def _evidence_ids(
     source_id: str,
     identity: str,
     observed_at: datetime,
+    prefix: str = "cpe_",
 ) -> tuple[str, ...]:
     supplied = entry.get("evidence_ids")
     values: list[str] = []
@@ -566,7 +574,7 @@ def _evidence_ids(
             )
         )
         values.append(
-            "cpe_"
+            prefix
             + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
         )
     return tuple(dict.fromkeys(values))
@@ -745,6 +753,10 @@ def _normalized_component(
     if not all((collection_source_id, source_record_id, evidence_method)):
         collection_source_id = source_record_id = evidence_method = None
     else:
+        # A Windows registry key can survive an in-place upgrade, so its
+        # observations are cited per installed version (cpv_). Existing cpe_
+        # citations keep their meaning; other platforms are unchanged.
+        version_specific = collection_source_id in WINDOWS_REGISTRY_COLLECTION_SOURCES
         evidence_ids = _evidence_ids(
             entry,
             site_id=site_id,
@@ -756,9 +768,11 @@ def _normalized_component(
                     collection_source_id,
                     source_record_id,
                     evidence_method,
+                    *(("installed-version", version or "") if version_specific else ()),
                 )
             ),
             observed_at=observed_at,
+            prefix="cpv_" if version_specific else "cpe_",
         )
     if ecosystem not in SUPPORTED_ECOSYSTEMS:
         status: NormalizationStatus = "unsupported-ecosystem"
@@ -974,10 +988,38 @@ def normalize_components_for_asset(
             )
             continue
         _keep_preferred(components, component)
+    complete_sources = _complete_windows_sources(payload) if direct_source else frozenset()
     for group in native_groups.values():
         for component in _resolve_native_group(group, normalize=normalize):
+            if component.identity_alternate is not None:
+                component = replace(
+                    component,
+                    complete_sources=complete_sources,
+                    identity_alternate=replace(
+                        component.identity_alternate, complete_sources=complete_sources
+                    ),
+                )
             _keep_preferred(components, component)
     return tuple(components.values())
+
+
+def _complete_windows_sources(payload: Mapping[str, Any]) -> frozenset[str]:
+    """Windows registry views this batch declares complete, untruncated and error-free."""
+
+    raw_sources = payload.get("software_sources")
+    if not isinstance(raw_sources, Sequence) or isinstance(
+        raw_sources, (str, bytes, bytearray)
+    ):
+        return frozenset()
+    return frozenset(
+        str(raw.get("source_id"))
+        for raw in raw_sources[:8]
+        if isinstance(raw, Mapping)
+        and raw.get("source_id") in WINDOWS_REGISTRY_COLLECTION_SOURCES
+        and raw.get("status") == "complete"
+        and not raw.get("truncated")
+        and not raw.get("error_code")
+    )
 
 
 def _keep_preferred(
@@ -1143,19 +1185,25 @@ def native_identity_candidates(
 def resolve_native_identities(
     components: Sequence[NormalizedComponent],
     persisted_versions: Mapping[str, str | None],
+    active_sources: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[NormalizedComponent, ...]:
     """Keep persisted Windows install identities stable.
 
     ``persisted_versions`` maps already persisted component IDs among
-    ``native_identity_candidates`` to their stored version. An install that
-    already has a version-qualified component keeps it, and the base component
-    stays with the version it already describes, so findings and evidence
-    never move to a different installed version. A version without a
-    persisted identity takes the base component when no observed install
-    holds it (an in-place upgrade keeps its established component); any other
+    ``native_identity_candidates`` to their stored version, and
+    ``active_sources`` maps them to the registry views where they are still
+    actively present. An install that already has a version-qualified
+    component keeps it, and the base component stays with the version it
+    already describes, so findings and evidence never move to a different
+    installed version. A version without a persisted identity takes a
+    persisted base component only as an in-place change: every view where the
+    base is still present must report this version in a complete snapshot.
+    Partial, failed or omitted coverage cannot transfer it. Otherwise the
     version takes its version-qualified identity. The result is a fixpoint:
     resolving again after persisting it returns the same identities.
     """
+
+    active_sources = active_sources or {}
 
     families: dict[str, list[tuple[int, NormalizedComponent]]] = {}
     resolved = list(components)
@@ -1186,6 +1234,13 @@ def resolve_native_identities(
             base_version = _highest_version(
                 members[0][1].ecosystem, dict.fromkeys(open_versions)
             )
+            if held is not None:
+                _, candidate, _ = forms[base_version]
+                reporting = {record[0] for record in native_source_records(candidate)}
+                if not active_sources.get(family, frozenset()) <= (
+                    reporting & candidate.complete_sources
+                ):
+                    base_version = None
         else:
             base_version = None
         for version, (index, base_form, variant_form) in forms.items():

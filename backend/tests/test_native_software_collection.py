@@ -293,6 +293,7 @@ class NativeSoftwareNormalizationTests(unittest.TestCase):
 
 def windows_registry_payload(
     records: tuple[tuple[str, str, str, str], ...],
+    statuses: dict[str, str] | None = None,
 ) -> dict[str, object]:
     """Build a two-view Windows payload from (view, record id, name, version)."""
 
@@ -317,13 +318,19 @@ def windows_registry_payload(
         {
             "source_id": f"windows-uninstall-{view}",
             "platform": "windows",
-            "status": "partial",
+            "status": (statuses or {}).get(view, "partial"),
             "observed_at": NOW.isoformat(),
             "record_count": sum(1 for record in records if record[0] == view),
             "truncated": False,
             "limitations": ["machine-scope-only"],
+            **(
+                {"error_code": "registry-access-denied"}
+                if (statuses or {}).get(view) == "failed"
+                else {}
+            ),
         }
         for view in ("32", "64")
+        if statuses is None or view in statuses
     ]
     return {
         "schema_version": "oaw.endpoint-inventory.v1",
@@ -458,15 +465,15 @@ class NativeWindowsIdentityLifecycleTests(NativeWindowsRegistryIdentityTests):
     HIGHER = ("64", "{B-64}", "Fictional Toolkit", "10.2.0")
     BASE_ID = "cmp_950a5c0da60929adf3d59265c913168e"
 
-    def _resolve(self, records, persisted):
-        components, snapshots = self._normalize(windows_registry_payload(records))
+    def _resolve(self, records, persisted, active_sources=None, statuses=None):
+        components, snapshots = self._normalize(windows_registry_payload(records, statuses))
         candidates = native_identity_candidates(components)
         known = {
             component_id: version
             for component_id, version in persisted.items()
             if component_id in candidates
         }
-        resolved = resolve_native_identities(components, known)
+        resolved = resolve_native_identities(components, known, active_sources or {})
         self._assert_fully_accounted(resolved, snapshots)
         return {component.version: component.component_id for component in resolved}
 
@@ -500,6 +507,48 @@ class NativeWindowsIdentityLifecycleTests(NativeWindowsRegistryIdentityTests):
     def test_in_place_upgrade_of_a_single_install_keeps_the_base_identity(self) -> None:
         upgraded = self._resolve((self.HIGHER,), {self.BASE_ID: "9.8.1"})
         self.assertEqual(upgraded, {"10.2.0": self.BASE_ID})
+
+    def test_partial_view_cannot_hand_an_active_identity_to_another_version(self) -> None:
+        active_in_32 = {self.BASE_ID: frozenset({"windows-uninstall-32"})}
+        higher_64 = (("64", "{B-64}", "Fictional Toolkit", "10.2.0"),)
+        for statuses in (
+            {"32": "partial", "64": "complete"},
+            {"32": "failed", "64": "complete"},
+            {"64": "complete"},
+            {"32": "complete", "64": "complete"},
+        ):
+            with self.subTest(statuses=statuses):
+                resolved = self._resolve(
+                    higher_64, {self.BASE_ID: "9.8.1"}, active_in_32, statuses
+                )
+                self.assertNotEqual(resolved["10.2.0"], self.BASE_ID)
+
+    def test_complete_upgrade_in_the_reporting_view_keeps_the_identity(self) -> None:
+        upgraded = self._resolve(
+            (self.HIGHER,),
+            {self.BASE_ID: "9.8.1"},
+            {self.BASE_ID: frozenset({"windows-uninstall-64"})},
+            {"32": "complete", "64": "complete"},
+        )
+        self.assertEqual(upgraded, {"10.2.0": self.BASE_ID})
+        partial = self._resolve(
+            (self.HIGHER,),
+            {self.BASE_ID: "9.8.1"},
+            {self.BASE_ID: frozenset({"windows-uninstall-64"})},
+            {"32": "complete", "64": "partial"},
+        )
+        self.assertNotEqual(partial["10.2.0"], self.BASE_ID)
+
+    def test_windows_evidence_ids_are_version_specific_and_others_unchanged(self) -> None:
+        lower, _ = self._normalize(windows_registry_payload((("64", "{K}", "Fictional Toolkit", "9.8.1"),)))
+        higher, _ = self._normalize(windows_registry_payload((("64", "{K}", "Fictional Toolkit", "10.2.0"),)))
+        self.assertEqual(lower[0].component_id, higher[0].component_id)
+        self.assertRegex(lower[0].evidence_ids[0], r"^cpv_[0-9a-f]{32}$")
+        self.assertNotEqual(lower[0].evidence_ids, higher[0].evidence_ids)
+        again, _ = self._normalize(windows_registry_payload((("64", "{K}", "Fictional Toolkit", "9.8.1"),)))
+        self.assertEqual(again[0].evidence_ids, lower[0].evidence_ids)
+        linux, _ = self._normalize(endpoint_payload())
+        self.assertRegex(linux[0].evidence_ids[0], r"^cpe_[0-9a-f]{32}$")
 
     def test_previously_persisted_mixed_candidates_keep_their_identities(self) -> None:
         # State written by the stateless rule: the highest version holds the base ID.

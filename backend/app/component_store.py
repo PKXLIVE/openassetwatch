@@ -254,7 +254,25 @@ def _resolve_persisted_native_identities(
             statement, {"candidate_ids": sorted(candidates)}
         ).mappings()
     }
-    return resolve_native_identities(components, persisted)
+    presence_statement = text(
+        """
+        SELECT component_id, collection_source_id
+        FROM component_source_presence
+        WHERE component_id IN :candidate_ids AND active
+        """
+    ).bindparams(bindparam("candidate_ids", expanding=True))
+    active_sources: dict[str, set[str]] = {}
+    for row in connection.execute(
+        presence_statement, {"candidate_ids": sorted(candidates)}
+    ).mappings():
+        active_sources.setdefault(str(row["component_id"]), set()).add(
+            str(row["collection_source_id"])
+        )
+    return resolve_native_identities(
+        components,
+        persisted,
+        {key: frozenset(value) for key, value in active_sources.items()},
+    )
 
 
 def _persist_source_snapshot(
