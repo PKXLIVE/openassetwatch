@@ -14,7 +14,7 @@ const dataStates: Record<AdvisorResponse["data_state"], string> = { live: "Live 
 const authorities: Record<NonNullable<AdvisorEvidenceItem["authority"]>, string> = { "deterministic-engine": "Deterministic engine", "normalized-evidence": "Normalized evidence" };
 const sourceAuthorities: Record<NonNullable<AdvisorEvidenceItem["source_authority"]>, string> = { "authenticated-endpoint": "authenticated endpoint", "untrusted-legacy": "untrusted legacy source" };
 
-function providerLabel({ mode, provider }: AdvisorResponse) {
+export function providerLabel({ mode, provider }: AdvisorResponse) {
   if (mode === "demo") return "Deterministic demo mode · no language model";
   if (mode === "local") return `Local model · ${provider}`;
   return `External provider · ${provider} · evidence left this deployment`;
@@ -24,7 +24,7 @@ function EvidenceEntry({ item, scope }: { item: AdvisorEvidenceItem; scope: Scop
   const href = advisorEvidenceHref(scope, item);
   const authority = authorities[item.authority ?? "normalized-evidence"] + (item.source_authority ? ` · ${sourceAuthorities[item.source_authority]}` : "");
   return <li>
-    <p className="advisor-evidence-head"><strong>{item.evidence_type.replaceAll("-", " ")}</strong><span className="workspace-status">{authority}</span></p>
+    <p className="advisor-evidence-head"><strong>{item.evidence_type.replace(/[-_]/g, " ")}</strong><span className="workspace-status">{authority}</span></p>
     <p>{item.summary}</p>
     <p className="muted">{item.source} · {item.freshness} · {item.observed_at ? <>Observed {utc(item.observed_at)}</> : "Observation time unknown"}{item.site_id ? ` · Site ${item.site_id}` : ""}</p>
     {href && <Link className="text-link" href={href} prefetch={false}>{item.finding_id ? `Open finding ${item.finding_id}` : `Open asset ${item.asset_id}`}</Link>}

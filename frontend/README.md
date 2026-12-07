@@ -51,19 +51,39 @@ Use **Sections** in the compact rail or on a phone. The
 [workspace coverage matrix](WORKSPACE_COVERAGE.md) records connected reads,
 table interactions and the remaining backend contracts.
 
-Operations > Advisor is not yet available to any operator, including signed-in
-operators: the scope-safe Advisor query service is pending, and the page sends no
-question. `app/advisor-answer.tsx` is a prepared, unmounted answer view. It shows
-recorded evidence as deterministic facts, the generated text as advisory
-interpretation, and recommendations for human review, along with the provider
-and data state. `lib/advisor.ts` mirrors the backend Advisor response. It
-needs exactly one selected site, including for administrators, and accepts a
-response only when it matches that contract and every evidence item and
-affected entity is recorded for that site. Evidence without a recorded site is
-rejected until evidence carries explicit provenance. An accepted reading,
-including an empty one, is bound to the site it was requested for. The view
-and evidence links check that binding again against the current selection, so
-nothing is shown or linked after the site changes. Synthetic test data lives
+Operations > Advisor asks the deterministic local Advisor about one selected
+site (implemented; validated locally against an isolated backend, not yet in a
+shared deployment). An operator with `advisor.query` on that site, or an
+administrator, can select a recorded finding and ask a question of 3 to 500
+characters. The browser posts only to the fixed same-origin operation
+`/api/operator/advisor-query`, with the session CSRF token, the question, the
+selected site and an optional explicit `finding_id`. The server operation
+rebuilds that body from an allowlist, forwards only the operator session
+cookie, origin and CSRF token to the backend Advisor query, refuses redirects
+and caches nothing. It relays a refusal only as a generic message and code.
+Anonymous, denied, password-change and no-site states are explained without
+sending a question. The view re-reads the session before each question and
+when it regains focus; only the latest of overlapping reads applies. A change
+of operator, sign-in, administrator flag, global permissions or site grants
+resets the question, finding selection and finding options, discards any reply
+still in flight and reloads the findings that session may read. A site switch
+or new question also discards a reply in flight and clears the previous answer. Offline or
+unavailable service shows a fallback message and no answer. Only the
+deterministic local provider can be chosen; hosted providers stay disabled
+until a separate owner approval.
+
+`app/advisor-answer.tsx` shows recorded evidence as deterministic facts, the
+generated text as advisory interpretation, and recommendations for human
+review, with the requested and effective provider, fallback and data state.
+`lib/advisor.ts` mirrors the backend Advisor contracts. A reading needs exactly
+one selected site, including for administrators. A response is accepted only
+when it matches the contract and every evidence item and affected entity is
+recorded for that site. Evidence without a recorded site is rejected until
+evidence carries explicit provenance. An accepted reading, including an empty
+one, is bound to the site it was requested for. The view and evidence links
+check that binding again against the current selection, so nothing is shown or
+linked after the site changes. A finding citation opens the existing Findings
+view for that site; an asset citation opens Inventory > Assets. Synthetic test data lives
 under `tests/` only.
 
 ## Reusable panel families
@@ -146,6 +166,19 @@ responses and a fixed clock to check cutoff boundaries, empty enrollment versus
 no matching status, keyboard activation, modal focus and Back restoration.
 It captures console errors, browser log errors and uncaught page exceptions.
 This does not validate a real backend or authorized session.
+
+`tests/advisor.browser.mjs` validates the Advisor against a real backend and an
+isolated, disposable database. It is skipped unless `OAW_ADVISOR_LIVE_API`,
+`OAW_ADVISOR_CREDENTIALS` and `OAW_ADVISOR_FINDING` name that backend, generated
+test credentials and a seeded sensor finding. It serves the production build on
+port 3311, whose origin the backend must trust. It signs in, asks with the
+keyboard about a selected sensor finding while naming another asset of the same
+site, and checks that the first visible citation is that finding. It also covers
+anonymous, invalid-CSRF and unauthorized-site refusals, a discarded late reply
+after a site switch, the offline fallback, clearing on grant change and
+sign-out, a reset after an account switch in another tab and after an
+administrator is demoted with unchanged site grants, ignoring a stale
+overlapping session read, narrow and desktop light and dark layouts, and no secrets in the page.
 
 With the validation API running, use `node tests/workspaces.browser.mjs` to
 check nested navigation, live site-scoped collector records, search, selection

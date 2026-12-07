@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { advisorEvidenceHref, readAdvisorResponse } from "../lib/advisor.ts";
+import { advisorAuthorityKey, advisorEntitlement, advisorEvidenceHref, advisorQueryFailure, advisorReplyIsCurrent, advisorSequence,
+  readAdvisorFindings, readAdvisorQueryBody, readAdvisorResponse } from "../lib/advisor.ts";
 import { readScope } from "../lib/dashboard.ts";
 import { workspaceSections } from "../lib/workspaces.ts";
 import { advisorFixture } from "./advisor-fixture.ts";
@@ -11,18 +12,124 @@ const scope = readScope(new URLSearchParams("site=site-a&range=7d&asOf=2026-11-2
 const allSites = readScope(new URLSearchParams("range=7d"));
 const copy = () => structuredClone(advisorFixture);
 const render = (reading, at = scope) => renderToStaticMarkup(h(advisorAnswer.AdvisorAnswer, { reading, scope: at }));
+const finding = "fnd_" + "5".repeat(32);
+const instant = seconds => new Date(Date.now() + seconds * 1000).toISOString();
+const session = (overrides = {}) => ({
+  account: { operator_id: "opr_" + "1".repeat(32), username: "rita", display_name: "Rita", must_change_password: false },
+  administrator: false, global_permissions: [], csrf_token: "session-csrf",
+  sites: [{ site_id: "site-a", name: "Site A", role: "responder", permissions: ["inventory.read", "advisor.query"] },
+    { site_id: "site-v", name: "Site V", role: "viewer", permissions: ["inventory.read"] }],
+  authenticated_at: instant(0), idle_expires_at: instant(1800), expires_at: instant(28800), ...overrides,
+});
 
-test("the Advisor page states that asking is unavailable for every operator until the scope-safe service exists", () => {
+test("the Advisor page asks the deterministic service for one selected site and reads no list data", () => {
   const page = workspaceSections.find(({ id }) => id === "operations").pages.find(({ id }) => id === "advisor");
-  assert.equal(page.blocked.action, "Ask Advisor");
-  assert.match(page.blocked.reason, /scope-safe Advisor query service is pending/);
-  assert.match(page.blocked.reason, /including signed-in operators/);
-  assert.match(page.blocked.reason, /No question is sent/);
-  assert.doesNotMatch(page.blocked.reason, /needs an authorized server-side session/, "Signing in alone does not enable the Advisor.");
-  assert.equal(page.read, undefined, "The page reads no Advisor data.");
-  // The description is visible on load, while the reason sits with the disabled action in the collapsed draft.
-  assert.match(page.description, /not available yet/);
-  assert.match(page.description, /scope-safe query service/);
+  assert.equal(page.blocked, undefined, "Asking is available to an entitled operator.");
+  assert.equal(page.read, undefined, "The page reads no Advisor list data.");
+  assert.match(page.description, /selected site/);
+  assert.match(page.description, /recorded/);
+});
+
+test("the request body carries only the question, the selected site and an explicit finding", () => {
+  assert.deepEqual(readAdvisorQueryBody({ question: "  Does this affect host-b?  ", site_id: "site-a", finding_id: finding }),
+    { question: "Does this affect host-b?", site_id: "site-a", finding_id: finding });
+  assert.deepEqual(readAdvisorQueryBody({ question: "Summarize this site.", site_id: "site-a" }),
+    { question: "Summarize this site.", site_id: "site-a" });
+  for (const body of [
+    null, [], "question", { question: "Why?", site_id: "site-a", asset_id: "host-b" },
+    { question: "Why?", site_id: "site-a", provider: "external" }, { question: "Why?", site_id: "site-a", base_url: "https://x.invalid" },
+    { question: "Why?", site_id: "site-a", tools: ["x"] }, { question: "Why?", site_id: "site-a", api_key: "k" },
+    { question: "Why?" }, { question: "Why?", site_id: "" }, { question: "Why?", site_id: "site a" }, { question: "Why?", site_id: "x".repeat(129) },
+    { question: "x", site_id: "site-a" }, { question: "x".repeat(501), site_id: "site-a" }, { question: 7, site_id: "site-a" },
+    { question: "Why?", site_id: "site-a", finding_id: "fnd_" + "A".repeat(32) }, { question: "Why?", site_id: "site-a", finding_id: "finding-1" },
+    { question: "Why?", site_id: "site-a", finding_id: "" }, Object.assign(Object.create({ asset_id: "x" }), { question: "Why?", site_id: "site-a" }),
+  ]) assert.equal(readAdvisorQueryBody(body), undefined, JSON.stringify(body));
+});
+
+test("asking requires the advisor permission on the one selected site; administrators hold it globally", () => {
+  assert.equal(advisorEntitlement(session(), "site-a"), "entitled");
+  assert.equal(advisorEntitlement(session(), "site-v"), "denied", "a viewer grant does not include asking");
+  assert.equal(advisorEntitlement(session(), "site-x"), "denied", "an ungranted site is denied");
+  assert.equal(advisorEntitlement(session(), ""), "no-site");
+  assert.equal(advisorEntitlement(undefined, "site-a"), "anonymous");
+  assert.equal(advisorEntitlement(session({ sites: [], administrator: true, global_permissions: ["advisor.query"] }), "site-x"), "entitled");
+  assert.equal(advisorEntitlement(session({ sites: [], administrator: true, global_permissions: [] }), "site-x"), "denied");
+  assert.equal(advisorEntitlement(session({ account: { ...session().account, must_change_password: true } }), "site-a"), "password-change");
+});
+
+test("failures map to a state without relaying server detail", () => {
+  assert.equal(advisorQueryFailure(401, { code: "authentication_required", detail: "x" }), "anonymous");
+  assert.equal(advisorQueryFailure(401, { code: "session_expired" }), "expired");
+  assert.equal(advisorQueryFailure(403, { code: "csrf_failed" }), "csrf");
+  assert.equal(advisorQueryFailure(403, { code: "permission_denied" }), "denied");
+  assert.equal(advisorQueryFailure(404, { detail: "site not found" }), "not-found");
+  assert.equal(advisorQueryFailure(400, { code: "ambiguous_scope" }), "invalid");
+  assert.equal(advisorQueryFailure(422, {}), "invalid");
+  assert.equal(advisorQueryFailure(429, {}), "unavailable");
+  assert.equal(advisorQueryFailure(502, { detail: "private upstream" }), "unavailable");
+  assert.equal(advisorQueryFailure(0, undefined), "offline");
+});
+
+test("the authority key changes with identity, sign-in or any grant, and ignores session timing", () => {
+  const base = session();
+  const key = advisorAuthorityKey(base);
+  assert.equal(advisorAuthorityKey(undefined), "anonymous");
+  // Reading the session again moves its idle deadline and keeps its token; neither is an authority change.
+  assert.equal(advisorAuthorityKey({ ...base, idle_expires_at: instant(1700), csrf_token: "same-session-other-read" }), key);
+  assert.equal(advisorAuthorityKey({ ...base, global_permissions: ["b", "a"] }), advisorAuthorityKey({ ...base, global_permissions: ["a", "b"] }));
+  for (const [label, changed] of [
+    ["another operator", { ...base, account: { ...base.account, operator_id: "opr_" + "2".repeat(32), username: "omar" } }],
+    ["a new sign-in", { ...base, authenticated_at: instant(5) }],
+    ["administrator demoted", { ...session({ administrator: true, global_permissions: ["advisor.query"] }) }],
+    ["global permission removed", { ...base, administrator: true }],
+    ["global permissions changed", { ...base, global_permissions: ["audit.read"] }],
+    ["password change required", { ...base, account: { ...base.account, must_change_password: true } }],
+    ["site role changed", { ...base, sites: [{ ...base.sites[0], role: "viewer", permissions: ["inventory.read"] }, base.sites[1]] }],
+    ["site grant removed", { ...base, sites: [base.sites[1]] }],
+    ["site permission changed", { ...base, sites: [{ ...base.sites[0], permissions: ["inventory.read"] }, base.sites[1]] }],
+  ]) assert.notEqual(advisorAuthorityKey(changed), key, label);
+  // An administrator demoted with unchanged site grants is a change.
+  const admin = session({ administrator: true, global_permissions: ["advisor.query", "operators.manage"] });
+  assert.notEqual(advisorAuthorityKey({ ...admin, administrator: false, global_permissions: [] }), advisorAuthorityKey(admin));
+});
+
+test("only the latest session refresh may apply, whichever finishes last", () => {
+  const sequence = advisorSequence();
+  const focus = sequence.begin();
+  const visible = sequence.begin();
+  assert.equal(sequence.isLatest(focus), false, "an older refresh that resolves late is ignored");
+  assert.equal(sequence.isLatest(visible), true);
+  const ask = sequence.begin();
+  assert.equal(sequence.isLatest(visible), false);
+  assert.equal(sequence.isLatest(ask), true);
+  sequence.invalidate();
+  assert.equal(sequence.isLatest(ask), false, "unmounting or an authority change invalidates every pending refresh");
+});
+
+test("a reply is used only for the latest request, for the site and authority that are current", () => {
+  const request = { generation: 3, site: "site-a", authority: advisorAuthorityKey(session()) };
+  assert.equal(advisorReplyIsCurrent(request, { ...request }), true);
+  assert.equal(advisorReplyIsCurrent(request, { ...request, generation: 4 }), false, "a newer question supersedes it");
+  assert.equal(advisorReplyIsCurrent(request, { ...request, site: "site-b" }), false, "a site switch discards it");
+  assert.equal(advisorReplyIsCurrent(request, { ...request, authority: advisorAuthorityKey(session({ administrator: true })) }), false,
+    "an authority change discards it");
+  assert.equal(advisorReplyIsCurrent(request, undefined), false, "signing out discards it");
+});
+
+test("the finding selector lists only well-formed findings recorded for the selected site", () => {
+  const items = [
+    { finding_id: finding, site_id: "site-a", title: "Sensor stopped reporting", asset_id: null, sensor_id: "sensor-1", severity: "low", status: "active" },
+    { finding_id: "fnd_" + "6".repeat(32), site_id: "site-a", title: "Unknown asset", asset_id: "host-a", sensor_id: null, severity: "medium", status: "active" },
+    { finding_id: "fnd_" + "7".repeat(32), site_id: "site-b", title: "Foreign", asset_id: "host-b", sensor_id: null },
+    { finding_id: "finding-8", site_id: "site-a", title: "Malformed" },
+    { finding_id: "fnd_" + "9".repeat(32), site_id: "site-a", title: "" },
+  ];
+  assert.deepEqual(readAdvisorFindings({ items }, "site-a"), [
+    { id: finding, title: "Sensor stopped reporting", subject: "Sensor sensor-1", severity: "low" },
+    { id: "fnd_" + "6".repeat(32), title: "Unknown asset", subject: "Asset host-a", severity: "medium" },
+  ]);
+  assert.deepEqual(readAdvisorFindings({ items: "x" }, "site-a"), []);
+  assert.deepEqual(readAdvisorFindings(null, "site-a"), []);
 });
 
 test("Advisor responses are accepted only when they match the contract and the requested site", () => {
@@ -192,20 +299,27 @@ test("a rejected response shows the reason and none of its content", () => {
   assert.match(render({ kind: "rejected", reason: "invalid" }), /did not match the Advisor response contract/);
 });
 
-test("the application sends no Advisor request and mounts no fixture answer", async () => {
+test("one fixed server operation reaches the Advisor service, and only the query view mounts the answer", async () => {
   const root = new URL("../", import.meta.url);
   const files = [];
   for (const dir of ["app", "lib"]) {
     for (const entry of await readdir(new URL(dir + "/", root), { recursive: true })) if (/\.(ts|tsx)$/.test(entry)) files.push(`${dir}/${entry.replaceAll("\\", "/")}`);
   }
+  const callers = [], clients = [], importers = [];
   for (const file of files) {
     const source = await readFile(new URL(file, root), "utf8");
-    assert.doesNotMatch(source, /ai\/advisor|advisor\/query|provider-status/, `${file} must not call the Advisor service`);
+    if (/ai\/advisor/.test(source)) callers.push(file);
+    if (/\/api\/operator\/advisor-query/.test(source)) clients.push(file);
+    assert.doesNotMatch(source, /provider-status|providers\/status/, `${file} must not read hosted provider status`);
     assert.doesNotMatch(source, /advisor-fixture/, `${file} must not import synthetic Advisor data`);
+    if (file !== "app/advisor-answer.tsx" && /from "[^"]*advisor-answer"/.test(source)) importers.push(file);
   }
-  const importers = [];
-  for (const file of files) if (file !== "app/advisor-answer.tsx" && /from "[^"]*advisor-answer"/.test(await readFile(new URL(file, root), "utf8"))) importers.push(file);
-  assert.deepEqual(importers, [], "The answer view is not mounted until a validated in-scope source exists.");
+  assert.deepEqual(callers, ["app/api/operator/advisor-query/route.ts"], "Only the server operation calls the Advisor service.");
+  assert.deepEqual(clients, ["app/workspaces/advisor-query.tsx"], "Only the query view posts to the operation.");
+  assert.deepEqual(importers, ["app/workspaces/advisor-query.tsx"]);
+  const route = await readFile(new URL("app/api/operator/advisor-query/route.ts", root), "utf8");
+  assert.match(route, /`\$\{origin\}\/api\/v1\/ai\/advisor\/query`/, "The upstream path is fixed.");
+  assert.doesNotMatch(route, /export (async )?function (GET|PUT|PATCH|DELETE)/, "The operation accepts POST only.");
 });
 
 test("the Advisor answer styles use palette tokens and add no motion or blur", async () => {

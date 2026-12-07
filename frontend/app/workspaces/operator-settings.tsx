@@ -9,10 +9,10 @@ import { operatorErrorCode, operatorReadFailure, operatorSessionExpiry, readLogi
 import { operatorReturnFromSearch, operatorSignInHref, workspaceHref } from "../../lib/workspaces";
 import { DetailDrawer } from "../detail-drawer";
 
-type SessionState = { kind: "loading" | "unavailable" } | { kind: "anonymous"; expired: boolean }
+export type SessionState = { kind: "loading" | "unavailable" } | { kind: "anonymous"; expired: boolean }
   | { kind: "active"; session: OperatorSession; pendingReturn?: string };
 
-async function readSession(signal?: AbortSignal): Promise<SessionState> {
+export async function readSession(signal?: AbortSignal): Promise<SessionState> {
   try {
     const response = await fetch("/api/operator/session", { cache: "no-store", redirect: "error", signal });
     const body: unknown = await response.json();
