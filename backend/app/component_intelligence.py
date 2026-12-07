@@ -209,10 +209,18 @@ class NormalizedComponent:
     # (collection_source_id, source_record_id, evidence_method, record_count).
     # Projection-only: persisted rows and history snapshots are unchanged.
     source_records: tuple[tuple[str, str, str, int], ...] = ()
+    # Windows registry installs only: the base component ID of the product, and
+    # the same install under its other candidate identity (base or
+    # version-qualified). The store picks one against persisted identities so
+    # an existing component never moves to a different installed version.
+    # Projection-only, like source_records.
+    identity_family: str | None = None
+    identity_alternate: NormalizedComponent | None = None
 
     def as_dict(self) -> dict[str, Any]:
         data = asdict(self)
-        data.pop("source_records")
+        for projection_only in ("source_records", "identity_family", "identity_alternate"):
+            data.pop(projection_only)
         return data
 
 
@@ -994,9 +1002,11 @@ def _resolve_native_group(
 
     Records with the same version are one observation, present in every source
     that reported it. Concurrent Windows registry installs of different
-    versions stay distinct: the highest version keeps the base identity, and
-    each other version receives an additive version-qualified identity. Other
-    platforms keep their established single-component behavior, so a
+    versions stay distinct: without persisted state the highest version takes
+    the base identity and each other version an additive version-qualified
+    identity. Every Windows install carries both candidate identities so the
+    store can keep already persisted assignments (resolve_native_identities).
+    Other platforms keep their established single-component behavior, so a
     multi-version collision there still fails closed at source accounting.
     """
 
@@ -1009,16 +1019,27 @@ def _resolve_native_group(
         component.collection_source_id in WINDOWS_REGISTRY_COLLECTION_SOURCES
         for _, component in group
     )
-    if len(by_version) == 1 or not windows:
+    if not windows:
         return [_merge_equivalent([c for _, c in members]) for members in by_version.values()]
     base_version = _highest_version(group[0][1].ecosystem, by_version)
     resolved: list[NormalizedComponent] = []
     for version, members in by_version.items():
-        if version == base_version:
-            resolved.append(_merge_equivalent([c for _, c in members]))
-            continue
+        base_form = _merge_equivalent([c for _, c in members])
         variants = [normalize(entry, version) for entry, _ in members]
-        resolved.append(_merge_equivalent([c for c in variants if c is not None]))
+        variant_form = _merge_equivalent([c for c in variants if c is not None])
+        chosen, other = (
+            (base_form, variant_form)
+            if version == base_version
+            else (variant_form, base_form)
+        )
+        family = base_form.component_id
+        resolved.append(
+            replace(
+                chosen,
+                identity_family=family,
+                identity_alternate=replace(other, identity_family=family),
+            )
+        )
     return resolved
 
 
@@ -1092,6 +1113,93 @@ def native_source_record_accounting(
             )
             accounting[scope] = accounting.get(scope, 0) + count
     return accounting
+
+
+def _identity_forms(
+    component: NormalizedComponent,
+) -> tuple[NormalizedComponent, NormalizedComponent]:
+    alternate = component.identity_alternate
+    if alternate is None:
+        return component, component
+    if component.component_id == component.identity_family:
+        return component, alternate
+    return alternate, component
+
+
+def native_identity_candidates(
+    components: Sequence[NormalizedComponent],
+) -> frozenset[str]:
+    """Return every component ID a Windows install could be persisted under."""
+
+    candidates: set[str] = set()
+    for component in components:
+        if component.identity_family and component.identity_alternate is not None:
+            candidates.update(
+                form.component_id for form in _identity_forms(component)
+            )
+    return frozenset(candidates)
+
+
+def resolve_native_identities(
+    components: Sequence[NormalizedComponent],
+    persisted_versions: Mapping[str, str | None],
+) -> tuple[NormalizedComponent, ...]:
+    """Keep persisted Windows install identities stable.
+
+    ``persisted_versions`` maps already persisted component IDs among
+    ``native_identity_candidates`` to their stored version. An install that
+    already has a version-qualified component keeps it, and the base component
+    stays with the version it already describes, so findings and evidence
+    never move to a different installed version. A version without a
+    persisted identity takes the base component when no observed install
+    holds it (an in-place upgrade keeps its established component); any other
+    version takes its version-qualified identity. The result is a fixpoint:
+    resolving again after persisting it returns the same identities.
+    """
+
+    families: dict[str, list[tuple[int, NormalizedComponent]]] = {}
+    resolved = list(components)
+    for index, component in enumerate(components):
+        if component.identity_family and component.identity_alternate is not None:
+            families.setdefault(component.identity_family, []).append(
+                (index, component)
+            )
+    for family, members in families.items():
+        forms = {
+            (component.version or "").casefold(): (index, *_identity_forms(component))
+            for index, component in members
+        }
+        variant_versions = {
+            version
+            for version, (_, _, variant_form) in forms.items()
+            if variant_form.component_id in persisted_versions
+        }
+        open_versions = [version for version in forms if version not in variant_versions]
+        held = (
+            (persisted_versions[family] or "").casefold()
+            if family in persisted_versions
+            else None
+        )
+        if held is not None and held in open_versions:
+            base_version: str | None = held
+        elif open_versions:
+            base_version = _highest_version(
+                members[0][1].ecosystem, dict.fromkeys(open_versions)
+            )
+        else:
+            base_version = None
+        for version, (index, base_form, variant_form) in forms.items():
+            chosen, other = (
+                (base_form, variant_form)
+                if version == base_version
+                else (variant_form, base_form)
+            )
+            resolved[index] = replace(
+                chosen,
+                identity_family=family,
+                identity_alternate=replace(other, identity_alternate=None),
+            )
+    return tuple(resolved)
 
 
 def complete_component_inventory_scope(

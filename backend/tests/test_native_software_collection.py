@@ -9,8 +9,10 @@ from pydantic import ValidationError
 from app.component_intelligence import (
     ComponentSourceSnapshot,
     component_source_snapshots_for_asset,
+    native_identity_candidates,
     native_source_record_accounting,
     normalize_components_for_asset,
+    resolve_native_identities,
 )
 from app.component_store import _apply_complete_source_snapshot
 from app.endpoint_agent_contracts import EndpointInventoryRequest
@@ -447,6 +449,83 @@ class NativeWindowsRegistryIdentityTests(NativeSoftwareNormalizationTests):
         self.assertEqual(len(components), 1)
         accounting = native_source_record_accounting(components)
         self.assertLess(sum(accounting.values()), snapshots[0].record_count)
+
+
+class NativeWindowsIdentityLifecycleTests(NativeWindowsRegistryIdentityTests):
+    """Persisted identities decide which concurrent install keeps the base ID."""
+
+    LOWER = ("32", "{B-32}", "Fictional Toolkit", "9.8.1")
+    HIGHER = ("64", "{B-64}", "Fictional Toolkit", "10.2.0")
+    BASE_ID = "cmp_950a5c0da60929adf3d59265c913168e"
+
+    def _resolve(self, records, persisted):
+        components, snapshots = self._normalize(windows_registry_payload(records))
+        candidates = native_identity_candidates(components)
+        known = {
+            component_id: version
+            for component_id, version in persisted.items()
+            if component_id in candidates
+        }
+        resolved = resolve_native_identities(components, known)
+        self._assert_fully_accounted(resolved, snapshots)
+        return {component.version: component.component_id for component in resolved}
+
+    def _states(self):
+        lower = self._resolve((self.LOWER,), {})
+        both = self._resolve((self.LOWER, self.HIGHER), {lower["9.8.1"]: "9.8.1"})
+        return lower, both
+
+    def test_persisted_lower_version_keeps_its_identity_when_higher_arrives(self) -> None:
+        lower, both = self._states()
+        self.assertEqual(lower["9.8.1"], self.BASE_ID)
+        self.assertEqual(both["9.8.1"], lower["9.8.1"])
+        self.assertNotEqual(both["10.2.0"], both["9.8.1"])
+
+    def test_lifecycle_identities_are_stable_through_replay_removal_and_return(self) -> None:
+        lower, both = self._states()
+        persisted = {both["9.8.1"]: "9.8.1", both["10.2.0"]: "10.2.0"}
+        replay = self._resolve((self.HIGHER, self.LOWER), persisted)
+        self.assertEqual(replay, both)
+        removed = self._resolve((self.LOWER,), persisted)
+        self.assertEqual(removed, {"9.8.1": lower["9.8.1"]})
+        returned = self._resolve((self.LOWER, self.HIGHER), persisted)
+        self.assertEqual(returned, both)
+
+    def test_lower_removal_keeps_higher_on_its_own_identity(self) -> None:
+        _, both = self._states()
+        persisted = {both["9.8.1"]: "9.8.1", both["10.2.0"]: "10.2.0"}
+        retained = self._resolve((self.HIGHER,), persisted)
+        self.assertEqual(retained, {"10.2.0": both["10.2.0"]})
+
+    def test_in_place_upgrade_of_a_single_install_keeps_the_base_identity(self) -> None:
+        upgraded = self._resolve((self.HIGHER,), {self.BASE_ID: "9.8.1"})
+        self.assertEqual(upgraded, {"10.2.0": self.BASE_ID})
+
+    def test_previously_persisted_mixed_candidates_keep_their_identities(self) -> None:
+        # State written by the stateless rule: the highest version holds the base ID.
+        first = self._resolve((self.LOWER, self.HIGHER), {})
+        self.assertEqual(first["10.2.0"], self.BASE_ID)
+        persisted = {first["9.8.1"]: "9.8.1", first["10.2.0"]: "10.2.0"}
+        self.assertEqual(self._resolve((self.HIGHER, self.LOWER), persisted), first)
+        self.assertEqual(
+            self._resolve((self.LOWER,), persisted), {"9.8.1": first["9.8.1"]}
+        )
+
+    def test_equivalent_views_and_non_windows_components_are_not_reassigned(self) -> None:
+        both_views = (
+            ("32", "{A-32}", "Fictional Runtime", "14.40.1"),
+            ("64", "{A-64}", "Fictional Runtime", "14.40.1"),
+        )
+        stateless = self._resolve(both_views, {})
+        self.assertEqual(self._resolve(both_views, {stateless["14.40.1"]: "14.40.1"}), stateless)
+        components, _ = self._normalize(endpoint_payload())
+        self.assertEqual(native_identity_candidates(components), frozenset())
+        resolved = resolve_native_identities(
+            components, {components[0].component_id: "0.1"}
+        )
+        self.assertEqual(
+            [c.component_id for c in resolved], ["cmp_85e182fff966584b523f9f836790da18"]
+        )
 
 
 class _Result:

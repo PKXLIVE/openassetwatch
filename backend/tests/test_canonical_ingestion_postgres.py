@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -14,7 +15,7 @@ from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import NullPool
 
 from app import main
-from app.advisory_catalog import load_catalog
+from app.advisory_catalog import load_catalog, parse_catalog_bytes
 from app.advisory_store import SqlAdvisoryStore
 from app.ai_advisor import AdvisorQueryRequest, ProviderConfig, run_advisor
 from app.canonical_ingestion import (
@@ -568,6 +569,7 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
         now: datetime,
         batch_id: str,
         records: tuple[tuple[str, str, str, str], ...],
+        status: str = "partial",
     ) -> EndpointInventoryRequest:
         components = [
             {
@@ -599,7 +601,7 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
                     {
                         "source_id": f"windows-uninstall-{view}",
                         "platform": "windows",
-                        "status": "partial",
+                        "status": status,
                         "observed_at": now.isoformat(),
                         "record_count": sum(1 for r in records if r[0] == view),
                         "truncated": False,
@@ -730,6 +732,237 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
         self.assertEqual(
             sorted(item["component_id"] for item in repeated_items),
             sorted(item["component_id"] for item in items),
+        )
+        self.assertEqual(
+            component_store.list_components(
+                site_id="site-canonical-b", asset_id="windows-registry-host", active=None
+            )["items"],
+            [],
+        )
+
+    def test_windows_version_lifecycle_never_reassigns_findings_or_evidence(self) -> None:
+        """Fixture provenance: fictional records modelled on the real-cycle Git pair."""
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        endpoint_context, _ = self._provision_bound_sources(now)
+        catalog, checksum = parse_catalog_bytes(
+            json.dumps(
+                {
+                    "schema_version": "oaw.advisory-catalog.v1",
+                    "catalog_version": "synthetic-windows-lifecycle-2026.1",
+                    "source": {
+                        "name": "OpenAssetWatch Synthetic Windows Lifecycle Laboratory",
+                        "version": "2026.1",
+                        "license": "Apache-2.0",
+                        "provenance": "Fictional record for identity lifecycle tests.",
+                    },
+                    "generated_at": "2026-08-27T00:00:00Z",
+                    "advisories": [
+                        {
+                            "id": "OAW-WINDOWS-DEMO-2099-0001",
+                            "aliases": [],
+                            "title": "Synthetic toolkit issue",
+                            "summary": "Fictional range for identity lifecycle tests.",
+                            "severity": "high",
+                            "cvss": 8.0,
+                            "known_exploited": False,
+                            "published_at": "2026-08-01T00:00:00Z",
+                            "modified_at": "2026-08-20T00:00:00Z",
+                            "affected": [
+                                {
+                                    "ecosystem": "generic",
+                                    "name": "Fictional Toolkit",
+                                    "vendor": "Fictional Vendor",
+                                    "ranges": [
+                                        {
+                                            "introduced": "9.0.0",
+                                            "introduced_inclusive": True,
+                                            "fixed": "10.0.0",
+                                            "fixed_inclusive": False,
+                                        }
+                                    ],
+                                    "fixed_versions": ["10.0.0"],
+                                }
+                            ],
+                            "references": [
+                                {
+                                    "type": "advisory",
+                                    "url": "https://advisories.example.invalid/OAW-WINDOWS-DEMO-2099-0001",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+        )
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
+        lower = ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1")
+        higher = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0")
+        component_store = SqlComponentStore()
+        vulnerability_store = SqlVulnerabilityStore()
+        finding_store = SqlFindingStore()
+        asset = {"site_id": "site-canonical-a", "asset_id": "windows-registry-host"}
+
+        def submit(step: int, records):
+            observed = now + timedelta(seconds=step)
+            envelope = endpoint_envelope(
+                payload=self._windows_registry_payload(
+                    now=observed,
+                    batch_id=f"windows-lifecycle-{step:04d}",
+                    records=records,
+                    status="complete",
+                ),
+                context=endpoint_context,
+                received_at=observed,
+            )
+            accepted = ingest(envelope)
+            main._run_canonical_inventory_evaluation(
+                canonical_collection_id=accepted.canonical_collection_id
+            )
+            with self.database_engine.connect() as connection:
+                state = connection.execute(
+                    text(
+                        "SELECT evaluation_state FROM canonical_inventory_collections "
+                        "WHERE canonical_collection_id=:collection_id"
+                    ),
+                    {"collection_id": accepted.canonical_collection_id},
+                ).scalar_one()
+            self.assertEqual(state, "completed", step)
+            return envelope
+
+        def components():
+            return {
+                item["component_id"]: (item["version"], item["active"])
+                for item in component_store.list_components(**asset, active=None)["items"]
+            }
+
+        def matches():
+            return {
+                item["component_id"]: (item["installed_version"], item["match_status"])
+                for item in vulnerability_store.list_matches(**asset)["items"]
+            }
+
+        def findings():
+            return {
+                item["finding_id"]: (item["description"], item["status"])
+                for item in finding_store.list_findings(
+                    **asset, rule_id="advisory-identity-uncertain"
+                )["items"]
+            }
+
+        def evidence_and_history():
+            with self.database_engine.connect() as connection:
+                evidence = sorted(
+                    tuple(row)
+                    for row in connection.execute(
+                        text(
+                            "SELECT e.component_id, e.evidence_id FROM component_evidence e "
+                            "JOIN asset_components c ON c.component_id = e.component_id "
+                            "WHERE c.asset_id='windows-registry-host'"
+                        )
+                    ).all()
+                )
+                history = sorted(
+                    tuple(row)
+                    for row in connection.execute(
+                        text(
+                            "SELECT component_id, event_type, COALESCE(current_version, '') "
+                            "FROM asset_component_history "
+                            "WHERE asset_id='windows-registry-host'"
+                        )
+                    ).all()
+                )
+            return evidence, history
+
+        # 1. A lower version is persisted with a finding, evidence and history.
+        submit(1, (lower,))
+        (lower_id,) = components()
+        self.assertEqual(components(), {lower_id: ("9.8.1", True)})
+        self.assertEqual(matches(), {lower_id: ("9.8.1", "identity-uncertain")})
+        lower_findings = findings()
+        self.assertEqual(len(lower_findings), 1)
+        (lower_finding_id,) = lower_findings
+        self.assertIn(lower_id, lower_findings[lower_finding_id][0])
+        lower_evidence, _ = evidence_and_history()
+        self.assertTrue(lower_evidence)
+
+        # 2. A higher version is installed side by side.
+        both = submit(2, (lower, higher))
+        current = components()
+        (higher_id,) = set(current) - {lower_id}
+        self.assertEqual(
+            current, {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+        self.assertEqual(matches()[lower_id], ("9.8.1", "identity-uncertain"))
+        self.assertEqual(findings()[lower_finding_id][1], "active")
+        evidence, history = evidence_and_history()
+        self.assertTrue(set(lower_evidence) <= set(evidence))
+
+        # 3. Replay is idempotent; a reordered observation keeps both identities.
+        with self.database_engine.connect() as connection:
+            counts = {
+                table: int(connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one())
+                for table in (
+                    "asset_components",
+                    "component_evidence",
+                    "asset_component_history",
+                    "vulnerability_matches",
+                    "findings",
+                )
+            }
+        self.assertEqual(ingest(both).status, "duplicate")
+        with self.database_engine.connect() as connection:
+            self.assertEqual(
+                {
+                    table: int(
+                        connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
+                    )
+                    for table in counts
+                },
+                counts,
+            )
+        submit(3, (higher, lower))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+
+        # 4. The higher version is removed; the lower finding still resolves to it.
+        submit(4, (lower,))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", False)}
+        )
+        self.assertEqual(matches()[lower_id], ("9.8.1", "identity-uncertain"))
+        self.assertEqual(findings()[lower_finding_id][1], "active")
+
+        # 5. The higher version returns on its original identity.
+        submit(5, (higher, lower))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+
+        # 6. Removing the lower version retires only the lower installation.
+        submit(6, (higher,))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", False), higher_id: ("10.2.0", True)}
+        )
+        # Same removal outcome as test_native_source_lifecycle_preserves_history_and_resolves_risk.
+        self.assertEqual(matches()[lower_id], ("9.8.1", "not-affected"))
+        self.assertNotEqual(findings()[lower_finding_id][1], "active")
+        self.assertEqual(matches()[higher_id], ("10.2.0", "identity-uncertain"))
+
+        # History never moves an identity between versions, and evidence stays attached.
+        evidence, history = evidence_and_history()
+        self.assertTrue(set(lower_evidence) <= set(evidence))
+        self.assertEqual(
+            {version for component_id, _, version in history if component_id == lower_id and version},
+            {"9.8.1"},
+        )
+        self.assertEqual(
+            {version for component_id, _, version in history if component_id == higher_id and version},
+            {"10.2.0"},
+        )
+        self.assertNotIn(
+            "version-changed", {event for _, event, _ in history}
         )
         self.assertEqual(
             component_store.list_components(

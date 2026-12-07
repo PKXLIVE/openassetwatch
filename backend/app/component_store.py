@@ -14,8 +14,10 @@ from .component_intelligence import (
     MAX_COMPONENTS_PER_ASSET,
     ComponentSourceSnapshot,
     NormalizedComponent,
+    native_identity_candidates,
     native_source_record_accounting,
     native_source_records,
+    resolve_native_identities,
 )
 
 
@@ -228,6 +230,31 @@ def _prune_component_rows(connection: Any, *, component_id: str) -> None:
         ),
         {"component_id": component_id, "keep": MAX_COMPONENT_EVIDENCE_ROWS},
     )
+
+
+def _resolve_persisted_native_identities(
+    connection: Any,
+    components: Sequence[NormalizedComponent],
+) -> tuple[NormalizedComponent, ...]:
+    """Bind Windows install identities to the components already persisted."""
+
+    candidates = native_identity_candidates(components)
+    if not candidates:
+        return tuple(components)
+    statement = text(
+        """
+        SELECT component_id, version
+        FROM asset_components
+        WHERE component_id IN :candidate_ids
+        """
+    ).bindparams(bindparam("candidate_ids", expanding=True))
+    persisted = {
+        str(row["component_id"]): row["version"]
+        for row in connection.execute(
+            statement, {"candidate_ids": sorted(candidates)}
+        ).mappings()
+    }
+    return resolve_native_identities(components, persisted)
 
 
 def _persist_source_snapshot(
@@ -522,6 +549,7 @@ def persist_components(
 
     inserted = updated = removed = 0
     observed_by_asset: dict[tuple[str, str, str], set[str]] = {}
+    components = _resolve_persisted_native_identities(connection, components)
     for component in components[: MAX_COMPONENTS_PER_ASSET * 500]:
         previous_row = connection.execute(
             text(
@@ -933,6 +961,9 @@ def persist_authenticated_endpoint_source_presence(
 
     observed_by_source: dict[tuple[str, str, str, str], set[str]] = {}
     presence: list[tuple[NormalizedComponent, tuple[str, str, str, str]]] = []
+    # Same resolution as persist_components; it is a fixpoint, so the rows
+    # that call just wrote resolve to the identities it used.
+    components = _resolve_persisted_native_identities(connection, components)
     for component in components:
         for collection_source_id, record_id, method, _ in native_source_records(component):
             scope = (
