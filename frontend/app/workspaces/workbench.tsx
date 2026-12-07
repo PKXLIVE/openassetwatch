@@ -12,10 +12,12 @@ import { workflowDrafts } from "../../lib/workflow-drafts";
 import { AppShell } from "../app-shell";
 import { DetailDrawer } from "../detail-drawer";
 import { useSource } from "../data";
-import { ThemeToggle } from "../theme-toggle";
+import { ThemeSelector } from "../theme-toggle";
+import { TableSkeleton } from "../table-skeleton";
 import { DraftForm } from "./draft-form";
 import { SavedViews } from "./saved-views";
 import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
+import { AdvisorQuery } from "./advisor-query";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
 
@@ -299,7 +301,10 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
         paginate(0);
         router.push(workspaceViewHref(baseHref, filters), { scroll: false });
       }} />}
-    {!result && <p className="message" role="status">Loading records…</p>}
+    {!result && <div className="workspace-loading" aria-busy="true">
+      <p className="muted" role="status">Loading records…</p>
+      <TableSkeleton columns={["", "Record", ...columns.map(({ label }) => label)]} />
+    </div>}
     {result && "error" in result && <>
       <OperatorReadFailure status={result.error} scope={scope}
         fallback={`Records are unavailable (HTTP ${result.error}). Use Refresh to retry.`} />
@@ -417,7 +422,12 @@ export function Workbench({ section }: { section: string }) {
     {page.read && page.id !== "metrics" && scope.asOf !== null && <p className="muted">This table shows current records for the selected site scope.</p>}
     {page.read && <WorkspaceRecords key={JSON.stringify([page.id, scope.site, scope.range, scope.asOf])}
       page={page} scope={scope} baseHref={baseHref} filterQuery={filterQuery} assetSelection={assetSelection} />}
-    {page.id === "preferences" && <section className="panel panel-pad" aria-label="Appearance"><p>Appearance</p><ThemeToggle /></section>}
+    {page.id === "preferences" && <section className="panel panel-pad workspace-appearance" aria-labelledby="appearance-heading">
+      <h2 id="appearance-heading">Appearance</h2>
+      <p className="muted">Choose Light, Dark or System. System follows your device setting as it changes.</p>
+      <ThemeSelector />
+    </section>}
     {operatorTab && <OperatorSettings tab={operatorTab} scope={scope} />}
+    {page.id === "advisor" && <AdvisorQuery key={scope.site} scope={scope} />}
   </AppShell>;
 }

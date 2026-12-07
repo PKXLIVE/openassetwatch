@@ -67,3 +67,15 @@ export function readLoginChallenge(value: unknown) {
 export function operatorErrorCode(value: unknown) {
   return object(value) && typeof value.code === "string" ? value.code : undefined;
 }
+
+const sessionCookie = "__Host-oaw_session";
+
+// The one operator session the backend authorizes, read from a request's Cookie header. Any other cookie stays
+// behind; a duplicate, empty or malformed session value yields no credential at all.
+export function operatorSessionCookie(cookieHeader: string | null) {
+  const values = (cookieHeader ?? "").split(";").flatMap(part => {
+    const separator = part.indexOf("=");
+    return separator > 0 && part.slice(0, separator).trim() === sessionCookie ? [part.slice(separator + 1).trim()] : [];
+  });
+  return values.length === 1 && /^[A-Za-z0-9_-]{1,512}$/.test(values[0]) ? `${sessionCookie}=${values[0]}` : undefined;
+}
