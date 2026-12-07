@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
-import { advisorEntitlement, advisorEvidenceHref, advisorQueryFailure, advisorReplyIsCurrent, readAdvisorFindings,
-  readAdvisorQueryBody, readAdvisorResponse } from "../lib/advisor.ts";
+import { advisorAuthorityKey, advisorEntitlement, advisorEvidenceHref, advisorQueryFailure, advisorReplyIsCurrent, advisorSequence,
+  readAdvisorFindings, readAdvisorQueryBody, readAdvisorResponse } from "../lib/advisor.ts";
 import { readScope } from "../lib/dashboard.ts";
 import { workspaceSections } from "../lib/workspaces.ts";
 import { advisorFixture } from "./advisor-fixture.ts";
@@ -70,13 +70,49 @@ test("failures map to a state without relaying server detail", () => {
   assert.equal(advisorQueryFailure(0, undefined), "offline");
 });
 
-test("a reply is used only for the latest request, for the site and session that are current", () => {
-  const request = { generation: 3, site: "site-a", operator: "opr_1", session: "2026-12-07T00:00:00Z" };
+test("the authority key changes with identity, sign-in or any grant, and ignores session timing", () => {
+  const base = session();
+  const key = advisorAuthorityKey(base);
+  assert.equal(advisorAuthorityKey(undefined), "anonymous");
+  // Reading the session again moves its idle deadline and keeps its token; neither is an authority change.
+  assert.equal(advisorAuthorityKey({ ...base, idle_expires_at: instant(1700), csrf_token: "same-session-other-read" }), key);
+  assert.equal(advisorAuthorityKey({ ...base, global_permissions: ["b", "a"] }), advisorAuthorityKey({ ...base, global_permissions: ["a", "b"] }));
+  for (const [label, changed] of [
+    ["another operator", { ...base, account: { ...base.account, operator_id: "opr_" + "2".repeat(32), username: "omar" } }],
+    ["a new sign-in", { ...base, authenticated_at: instant(5) }],
+    ["administrator demoted", { ...session({ administrator: true, global_permissions: ["advisor.query"] }) }],
+    ["global permission removed", { ...base, administrator: true }],
+    ["global permissions changed", { ...base, global_permissions: ["audit.read"] }],
+    ["password change required", { ...base, account: { ...base.account, must_change_password: true } }],
+    ["site role changed", { ...base, sites: [{ ...base.sites[0], role: "viewer", permissions: ["inventory.read"] }, base.sites[1]] }],
+    ["site grant removed", { ...base, sites: [base.sites[1]] }],
+    ["site permission changed", { ...base, sites: [{ ...base.sites[0], permissions: ["inventory.read"] }, base.sites[1]] }],
+  ]) assert.notEqual(advisorAuthorityKey(changed), key, label);
+  // An administrator demoted with unchanged site grants is a change.
+  const admin = session({ administrator: true, global_permissions: ["advisor.query", "operators.manage"] });
+  assert.notEqual(advisorAuthorityKey({ ...admin, administrator: false, global_permissions: [] }), advisorAuthorityKey(admin));
+});
+
+test("only the latest session refresh may apply, whichever finishes last", () => {
+  const sequence = advisorSequence();
+  const focus = sequence.begin();
+  const visible = sequence.begin();
+  assert.equal(sequence.isLatest(focus), false, "an older refresh that resolves late is ignored");
+  assert.equal(sequence.isLatest(visible), true);
+  const ask = sequence.begin();
+  assert.equal(sequence.isLatest(visible), false);
+  assert.equal(sequence.isLatest(ask), true);
+  sequence.invalidate();
+  assert.equal(sequence.isLatest(ask), false, "unmounting or an authority change invalidates every pending refresh");
+});
+
+test("a reply is used only for the latest request, for the site and authority that are current", () => {
+  const request = { generation: 3, site: "site-a", authority: advisorAuthorityKey(session()) };
   assert.equal(advisorReplyIsCurrent(request, { ...request }), true);
   assert.equal(advisorReplyIsCurrent(request, { ...request, generation: 4 }), false, "a newer question supersedes it");
   assert.equal(advisorReplyIsCurrent(request, { ...request, site: "site-b" }), false, "a site switch discards it");
-  assert.equal(advisorReplyIsCurrent(request, { ...request, operator: "opr_2" }), false, "another operator discards it");
-  assert.equal(advisorReplyIsCurrent(request, { ...request, session: "2026-12-07T00:05:00Z" }), false, "a new sign-in discards it");
+  assert.equal(advisorReplyIsCurrent(request, { ...request, authority: advisorAuthorityKey(session({ administrator: true })) }), false,
+    "an authority change discards it");
   assert.equal(advisorReplyIsCurrent(request, undefined), false, "signing out discards it");
 });
 

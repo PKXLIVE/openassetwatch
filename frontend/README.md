@@ -63,8 +63,11 @@ cookie, origin and CSRF token to the backend Advisor query, refuses redirects
 and caches nothing. It relays a refusal only as a generic message and code.
 Anonymous, denied, password-change and no-site states are explained without
 sending a question. The view re-reads the session before each question and
-when it regains focus. A site switch, sign-out, grant change or new question
-discards any reply still in flight and clears the previous answer. Offline or
+when it regains focus; only the latest of overlapping reads applies. A change
+of operator, sign-in, administrator flag, global permissions or site grants
+resets the question, finding selection and finding options, discards any reply
+still in flight and reloads the findings that session may read. A site switch
+or new question also discards a reply in flight and clears the previous answer. Offline or
 unavailable service shows a fallback message and no answer. Only the
 deterministic local provider can be chosen; hosted providers stay disabled
 until a separate owner approval.
@@ -173,7 +176,9 @@ keyboard about a selected sensor finding while naming another asset of the same
 site, and checks that the first visible citation is that finding. It also covers
 anonymous, invalid-CSRF and unauthorized-site refusals, a discarded late reply
 after a site switch, the offline fallback, clearing on grant change and
-sign-out, narrow and desktop light and dark layouts, and no secrets in the page.
+sign-out, a reset after an account switch in another tab and after an
+administrator is demoted with unchanged site grants, ignoring a stale
+overlapping session read, narrow and desktop light and dark layouts, and no secrets in the page.
 
 With the validation API running, use `node tests/workspaces.browser.mjs` to
 check nested navigation, live site-scoped collector records, search, selection

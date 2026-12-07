@@ -177,11 +177,30 @@ export function advisorQueryFailure(status: number, body: unknown): AdvisorFailu
   return "unavailable";
 }
 
-// A reply belongs to one request: the latest question, for the site, operator and sign-in current when it returns.
-export type AdvisorRequestKey = { generation: number; site: string; operator: string; session: string };
+// Everything that decides what an operator may ask and see: the operator, the sign-in, the password state, the
+// administrator flag, global permissions and every site grant. Session timing and the CSRF token are not authority.
+export function advisorAuthorityKey(session: OperatorSession | undefined) {
+  if (!session) return "anonymous";
+  const sorted = (values: string[]) => [...values].sort();
+  return JSON.stringify([session.account.operator_id, session.authenticated_at, session.account.must_change_password,
+    session.administrator, sorted(session.global_permissions),
+    [...session.sites].sort((a, b) => a.site_id.localeCompare(b.site_id)).map(grant => [grant.site_id, grant.role, sorted(grant.permissions)])]);
+}
+
+// Orders overlapping session reads: only the most recently started one may apply its result.
+export function advisorSequence() {
+  let latest = 0;
+  return {
+    begin: () => ++latest,
+    isLatest: (token: number) => token === latest,
+    invalidate: () => { latest += 1; },
+  };
+}
+
+// A reply belongs to one request: the latest question, for the site and operator authority current when it returns.
+export type AdvisorRequestKey = { generation: number; site: string; authority: string };
 export function advisorReplyIsCurrent(request: AdvisorRequestKey, current: AdvisorRequestKey | undefined) {
-  return !!current && request.generation === current.generation && request.site === current.site
-    && request.operator === current.operator && request.session === current.session;
+  return !!current && request.generation === current.generation && request.site === current.site && request.authority === current.authority;
 }
 
 export type AdvisorFindingOption = { id: string; title: string; subject: string; severity?: string };

@@ -2,16 +2,19 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { advisorEntitlement, advisorQueryFailure, advisorReplyIsCurrent, readAdvisorFindings, readAdvisorResponse,
-  type AdvisorFailure, type AdvisorFindingOption, type AdvisorReading, type AdvisorRequestKey } from "../../lib/advisor";
+import { advisorAuthorityKey, advisorEntitlement, advisorQueryFailure, advisorReplyIsCurrent, advisorSequence, readAdvisorFindings,
+  readAdvisorResponse, type AdvisorFailure, type AdvisorFindingOption, type AdvisorReading, type AdvisorRequestKey } from "../../lib/advisor";
 import type { Scope } from "../../lib/dashboard";
+import type { OperatorSession } from "../../lib/operator-access";
 import { checkWorkflowDraft, workflowDrafts } from "../../lib/workflow-drafts";
 import { workspaceHref } from "../../lib/workspaces";
 import { AdvisorAnswer, providerLabel } from "../advisor-answer";
 import { OperatorReadFailure, readSession, type SessionState } from "./operator-settings";
 
-// Asks the deterministic local Advisor about the one selected site. The view is remounted when the site changes;
-// a reply is shown only for the latest question asked by the operator and sign-in that are still current.
+// Asks the deterministic local Advisor about the one selected site. The view is remounted when the site changes.
+// The form holds everything operator-specific (question, selection, finding options, answer) and is keyed by the
+// operator's authority, so a different operator, a new sign-in, or any change to the administrator flag, global
+// permissions or site grants discards it, aborts its request in flight and loads the findings again.
 
 type Phase = { kind: "idle" } | { kind: "asking" } | { kind: "answer"; reading: AdvisorReading } | { kind: "failed"; failure: AdvisorFailure };
 type Findings = { kind: "loading" } | { kind: "ready"; options: AdvisorFindingOption[] } | { kind: "failed" };
@@ -27,14 +30,62 @@ const failures: Record<AdvisorFailure, string> = {
   offline: "You appear to be offline. No answer is shown; recorded findings stay available when you reconnect.",
 };
 
-function sessionKey(state: SessionState) {
-  return state.kind === "active" ? `${state.session.account.operator_id}|${state.session.authenticated_at}|${JSON.stringify(state.session.sites)}` : state.kind;
-}
+type Refresh = (signal?: AbortSignal) => Promise<SessionState | undefined>;
 
 export function AdvisorQuery({ scope }: { scope: Scope }) {
   const site = scope.site;
-  const ids = { question: useId(), hosted: useId(), status: useId() };
   const [session, setSession] = useState<SessionState>({ kind: "loading" });
+  const sequence = useRef(advisorSequence());
+  const loaded = useRef(false);
+
+  const accept = useCallback((next: SessionState) => {
+    // An unreachable session check (offline, backend down) keeps the last known state; the next question re-checks.
+    if (next.kind === "unavailable" && loaded.current) return;
+    loaded.current = true;
+    setSession(next);
+  }, []);
+
+  // Every session read goes through one sequence: a read that a later one overtook never applies its result.
+  const refresh = useCallback<Refresh>(async (signal) => {
+    const token = sequence.current.begin();
+    const next = await readSession(signal);
+    if (signal?.aborted || !sequence.current.isLatest(token)) return undefined;
+    accept(next);
+    return next;
+  }, [accept]);
+
+  useEffect(() => {
+    const local = new AbortController();
+    const current = sequence.current;
+    const onFocus = () => { if (document.visibilityState === "visible") void refresh(local.signal); };
+    onFocus();
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      local.abort();
+      current.invalidate();
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, [refresh]);
+
+  const entitlement = session.kind === "active" ? advisorEntitlement(session.session, site) : undefined;
+  if (!site) return <p className="message workspace-access-message" role="status">Select one site to ask the Advisor. Answers use evidence recorded for that site only.</p>;
+  if (session.kind === "loading") return <p className="muted" role="status">Checking operator access…</p>;
+  if (session.kind === "unavailable") return <p className="message workspace-access-message" role="status">Operator access could not be checked. Reload the page to try again.</p>;
+  if (session.kind === "anonymous") return <OperatorReadFailure status={401} scope={scope} fallback="" />;
+  if (entitlement === "password-change") return <div className="message workspace-access-message" role="status"><p>Change your password before asking the Advisor.</p>
+    <Link className="text-link" href={workspaceHref(scope, "settings", "account")} prefetch={false}>Open operator account</Link></div>;
+  if (entitlement !== "entitled" || session.kind !== "active") return <OperatorReadFailure status={403} scope={scope} fallback="" />;
+  const authority = advisorAuthorityKey(session.session);
+  return <AdvisorQueryForm key={authority} authority={authority} session={session.session} scope={scope} refresh={refresh} accept={accept} />;
+}
+
+function AdvisorQueryForm({ authority, session, scope, refresh, accept }: {
+  authority: string; session: OperatorSession; scope: Scope; refresh: Refresh; accept: (next: SessionState) => void;
+}) {
+  const site = scope.site;
+  const ids = { question: useId(), hosted: useId(), status: useId() };
   const [findings, setFindings] = useState<Findings>({ kind: "loading" });
   const [finding, setFinding] = useState("");
   const [question, setQuestion] = useState("");
@@ -43,9 +94,7 @@ export function AdvisorQuery({ scope }: { scope: Scope }) {
   const current = useRef<AdvisorRequestKey | undefined>(undefined);
   const controller = useRef<AbortController | undefined>(undefined);
   const generation = useRef(0);
-  const known = useRef("loading");
   const result = useRef<HTMLDivElement>(null);
-  const entitlement = session.kind === "active" ? advisorEntitlement(session.session, site) : undefined;
 
   // Disregard any reply in flight and clear what was shown.
   const discard = useCallback(() => {
@@ -55,38 +104,24 @@ export function AdvisorQuery({ scope }: { scope: Scope }) {
     setPhase({ kind: "idle" });
   }, []);
 
-  const accept = useCallback((next: SessionState) => {
-    // An unreachable session check (offline, backend down) keeps the last known state; the next question re-checks.
-    if (next.kind === "unavailable" && known.current !== "loading") return;
-    const key = sessionKey(next);
-    if (key !== known.current && known.current !== "loading") discard();
-    known.current = key;
-    setSession(next);
-  }, [discard]);
+  // This form belongs to one authority; leaving it (unmount) abandons whatever it was waiting for.
+  useEffect(() => () => {
+    controller.current?.abort();
+    current.current = undefined;
+    generation.current += 1;
+  }, []);
 
+  // The authorized findings for this operator and site, loaded afresh for every authority.
   useEffect(() => {
-    const local = new AbortController();
-    const refresh = () => { if (document.visibilityState === "visible") void readSession(local.signal).then(next => { if (!local.signal.aborted) accept(next); }); };
-    refresh();
-    window.addEventListener("focus", refresh);
-    document.addEventListener("visibilitychange", refresh);
-    return () => {
-      local.abort();
-      controller.current?.abort();
-      current.current = undefined;
-      window.removeEventListener("focus", refresh);
-      document.removeEventListener("visibilitychange", refresh);
-    };
-  }, [accept]);
-
-  useEffect(() => {
-    if (entitlement !== "entitled") return;
     const local = new AbortController();
     fetch(`/api/dashboard/findings-list?${new URLSearchParams({ site })}`, { cache: "no-store", redirect: "error", signal: local.signal })
-      .then(async response => response.ok ? setFindings({ kind: "ready", options: readAdvisorFindings(await response.json(), site) }) : setFindings({ kind: "failed" }))
+      .then(async response => {
+        const options = response.ok ? readAdvisorFindings(await response.json(), site) : undefined;
+        if (!local.signal.aborted) setFindings(options ? { kind: "ready", options } : { kind: "failed" });
+      })
       .catch(() => { if (!local.signal.aborted) setFindings({ kind: "failed" }); });
     return () => local.abort();
-  }, [entitlement, site]);
+  }, [site]);
 
   useEffect(() => { if (phase.kind === "answer" || phase.kind === "failed") result.current?.focus(); }, [phase]);
 
@@ -100,16 +135,16 @@ export function AdvisorQuery({ scope }: { scope: Scope }) {
     controller.current = request;
     const mine = generation.current;
     setPhase({ kind: "asking" });
-    // A fresh session read supplies the current CSRF token and confirms the grant before anything is sent.
-    const fresh = await readSession(request.signal);
+    // A fresh session read supplies the current CSRF token and confirms the authority before anything is sent.
+    const fresh = await refresh(request.signal);
     if (request.signal.aborted || mine !== generation.current) return;
-    accept(fresh);
-    if (request.signal.aborted) return;
-    if (fresh.kind !== "active" || advisorEntitlement(fresh.session, site) !== "entitled") {
-      setPhase(fresh.kind === "unavailable" ? { kind: "failed", failure: navigator.onLine ? "unavailable" : "offline" } : { kind: "idle" });
+    if (!fresh || fresh.kind === "unavailable") {
+      setPhase(fresh ? { kind: "failed", failure: navigator.onLine ? "unavailable" : "offline" } : { kind: "idle" });
       return;
     }
-    const key = { generation: mine, site, operator: fresh.session.account.operator_id, session: fresh.session.authenticated_at };
+    // A different authority remounts this form through the parent; nothing is sent under the old one.
+    if (fresh.kind !== "active" || advisorAuthorityKey(fresh.session) !== authority) return;
+    const key = { generation: mine, site, authority };
     current.current = key;
     const reply = (status: number, body: unknown) => {
       if (!advisorReplyIsCurrent(key, current.current)) return;
@@ -134,14 +169,6 @@ export function AdvisorQuery({ scope }: { scope: Scope }) {
       if (!request.signal.aborted) reply(0, undefined);
     }
   }
-
-  if (!site) return <p className="message workspace-access-message" role="status">Select one site to ask the Advisor. Answers use evidence recorded for that site only.</p>;
-  if (session.kind === "loading") return <p className="muted" role="status">Checking operator access…</p>;
-  if (session.kind === "unavailable") return <p className="message workspace-access-message" role="status">Operator access could not be checked. Reload the page to try again.</p>;
-  if (session.kind === "anonymous") return <OperatorReadFailure status={401} scope={scope} fallback="" />;
-  if (entitlement === "password-change") return <div className="message workspace-access-message" role="status"><p>Change your password before asking the Advisor.</p>
-    <Link className="text-link" href={workspaceHref(scope, "settings", "account")} prefetch={false}>Open operator account</Link></div>;
-  if (entitlement !== "entitled") return <OperatorReadFailure status={403} scope={scope} fallback="" />;
 
   const answer = phase.kind === "answer" && phase.reading.kind === "answer" ? phase.reading.response : undefined;
   return <section className="panel panel-pad advisor-query" aria-label="Ask the Advisor">

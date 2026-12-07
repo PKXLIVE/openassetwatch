@@ -27,10 +27,11 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
   const credentials = JSON.parse(await readFile(process.env.OAW_ADVISOR_CREDENTIALS, "utf8"));
   const sensorFinding = process.env.OAW_ADVISOR_FINDING;
   assert.match(sensorFinding, /^fnd_[0-9a-f]{32}$/);
-  const secrets = [credentials.admin.password, credentials.rita.password];
+  const secrets = [credentials.admin.password, credentials.rita.password, credentials.omar?.password, credentials.ada?.password].filter(Boolean);
   const profile = await mkdtemp(join(await realpath(tmpdir()), "oaw-advisor-browser-"));
-  const failures = [], advisorRequests = [], extraInfo = new Map();
+  const failures = [], advisorRequests = [], findingsRequests = [], extraInfo = new Map();
   let chrome, next, ws, paused, inspect;
+  const pausedSessions = [];
   const report = { steps: [] };
   const step = (name, detail = {}) => report.steps.push({ name, ...detail });
   try {
@@ -56,10 +57,13 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
         failures.push(JSON.stringify(message.params).slice(0, 300));
       } else if (message.method === "Network.requestWillBeSent" && message.params.request.url.includes("/api/operator/advisor-query")) {
         advisorRequests.push({ id: message.params.requestId, ...message.params.request });
+      } else if (message.method === "Network.requestWillBeSent" && message.params.request.url.includes("/api/dashboard/findings-list")) {
+        findingsRequests.push(message.params.request.url);
       } else if (message.method === "Network.requestWillBeSentExtraInfo") {
         extraInfo.set(message.params.requestId, message.params.headers);
       } else if (message.method === "Fetch.requestPaused") {
-        paused = message.params.requestId;
+        if (message.params.request.url.includes("/api/operator/session")) pausedSessions.push(message.params.requestId);
+        else paused = message.params.requestId;
       }
     });
     const call = (method, params = {}) => new Promise((resolve, reject) => {
@@ -247,9 +251,12 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     await admin.grant(credentials.rita.operator_id, "site-a", "responder");
     await evaluate("window.dispatchEvent(new Event('focus'))");
     await waitFor(() => evaluate("!!document.querySelector('.advisor-query-form')"), "regranted");
+    assert.equal(await evaluate("document.querySelector('.advisor-query-form textarea').value"), "", "a grant change starts a new form");
     step("grant-change-clears");
 
     // Signing out (here from another tab) clears the answer when the view regains focus.
+    await evaluate("document.querySelector('.advisor-query-form textarea').focus()");
+    await call("Input.insertText", { text: "Summarize this site." });
     await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
     await waitFor(answerShown, "answer before sign-out");
     const signedOut = await evaluate(`fetch("/api/operator/logout", { method: "POST", headers: { "X-OpenAssetWatch-CSRF": ${JSON.stringify(await sessionCsrf())} } }).then(r => r.status)`);
@@ -258,6 +265,82 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     await waitText("An operator session is required.", "anonymous after sign-out");
     assert.equal(await answerShown(), false);
     step("sign-out-clears");
+
+    // Another operator signs in from a second tab: nothing of the previous operator's work survives.
+    const signInFromPage = (username, password) => evaluate(`(async () => {
+      const challenge = await fetch("/api/operator/login-challenge", { cache: "no-store" }).then(r => r.json());
+      const reply = await fetch("/api/operator/login", { method: "POST", headers: { "Content-Type": "application/json",
+        "X-OpenAssetWatch-CSRF": challenge.login_token }, body: JSON.stringify({ username: ${JSON.stringify(username)}, password: ${JSON.stringify(password)} }) });
+      return reply.status; })()`);
+    const signOutFromPage = async () => evaluate(`fetch("/api/operator/logout", { method: "POST", headers: { "X-OpenAssetWatch-CSRF": ${JSON.stringify(await sessionCsrf())} } }).then(r => r.status)`);
+    const formState = () => evaluate(`(() => { const form = document.querySelector('.advisor-query-form'); return form && {
+      question: form.querySelector('textarea').value, finding: form.querySelector('select').value,
+      options: [...form.querySelectorAll('select option')].map(o => o.value) }; })()`);
+    const prepareQuestion = async (text) => {
+      await waitFor(() => evaluate(`!!document.querySelector('.advisor-query-form select option[value="${sensorFinding}"]')`), "finding options");
+      await evaluate(`(() => { const s = document.querySelector('.advisor-query-form select'); const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; set.call(s, ${JSON.stringify(sensorFinding)}); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
+      await evaluate("document.querySelector('.advisor-query-form textarea').focus()");
+      await call("Input.insertText", { text });
+    };
+    const ritaQuestion = "Rita asks whether host-b is affected";
+    assert.equal(await signInFromPage("rita", credentials.rita.password), 200);
+    await open(advisorUrl("site-a"));
+    await prepareQuestion(ritaQuestion);
+    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await waitFor(answerShown, "rita's answer");
+    let loads = findingsRequests.length;
+    assert.equal(await signOutFromPage(), 204);
+    assert.equal(await signInFromPage("omar", credentials.omar.password), 200);
+    await evaluate("window.dispatchEvent(new Event('focus'))");
+    await waitFor(async () => { const state = await formState(); return state && state.question === "" && !(await answerShown()); }, "reset after account switch");
+    const switched = await formState();
+    assert.equal(switched.finding, "", "the previous operator's finding selection is cleared");
+    assert.equal(await evaluate(`document.body.innerText.includes(${JSON.stringify(ritaQuestion)})`), false);
+    await waitFor(() => findingsRequests.length > loads, "findings reloaded for the new operator");
+    await waitFor(async () => (await formState())?.options.includes(sensorFinding), "omar's authorized findings");
+    step("account-switch-resets", { findingsReloads: findingsRequests.length - loads });
+
+    // An administrator demoted with unchanged site grants: the answer given under administrator authority is cleared.
+    const admin2 = await adminSession(api, origin, credentials.admin.password);
+    // Reviewer grants on every site match the site list an administrator session shows, so demotion changes only
+    // the administrator flag and global permissions.
+    for (const site of ["site-a", "site-b", "site-c", "site-d"]) await admin2.grant(credentials.ada.operator_id, site, "reviewer");
+    await admin2.administrator(credentials.ada.operator_id, true);
+    assert.equal(await signOutFromPage(), 204);
+    assert.equal(await signInFromPage("ada", credentials.ada.password), 200);
+    await open(advisorUrl("site-a"));
+    await prepareQuestion("Ada asks about this site as an administrator");
+    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await waitFor(answerShown, "administrator answer");
+    loads = findingsRequests.length;
+    const before = await evaluate(`fetch("/api/operator/session", { cache: "no-store" }).then(r => r.json()).then(b => JSON.stringify(b.sites))`);
+    await admin2.administrator(credentials.ada.operator_id, false);
+    const after = await evaluate(`fetch("/api/operator/session", { cache: "no-store" }).then(r => r.json()).then(b => JSON.stringify(b.sites))`);
+    assert.equal(after, before, "site grants are unchanged by the demotion");
+    await evaluate("window.dispatchEvent(new Event('focus'))");
+    await waitFor(async () => { const state = await formState(); return state && state.question === "" && !(await answerShown()); }, "reset after demotion");
+    assert.equal((await formState()).finding, "");
+    await waitFor(() => findingsRequests.length > loads, "findings reloaded after demotion");
+    assert.equal(await evaluate("document.body.innerText.includes('Ada asks about this site')"), false);
+    step("demotion-resets", { findingsReloads: findingsRequests.length - loads });
+
+    // Overlapping session refreshes: an older read that finishes last never overrides the newer one.
+    await call("Fetch.enable", { patterns: [{ urlPattern: "*/api/operator/session*", requestStage: "Request" }] });
+    await evaluate("window.dispatchEvent(new Event('focus'))");
+    await waitFor(() => pausedSessions.length === 1, "first session refresh");
+    await evaluate("window.dispatchEvent(new Event('focus'))");
+    await waitFor(() => pausedSessions.length === 2, "second session refresh");
+    const [older, newer] = pausedSessions;
+    await call("Fetch.continueRequest", { requestId: newer });
+    await delay(500);
+    await call("Fetch.fulfillRequest", { requestId: older, responseCode: 401, responseHeaders: [{ name: "Content-Type", value: "application/json" },
+      { name: "Cache-Control", value: "no-store" }], body: Buffer.from(JSON.stringify({ detail: "authentication required", code: "authentication_required" })).toString("base64") });
+    await call("Fetch.disable");
+    await delay(1000);
+    assert.equal(await evaluate("!!document.querySelector('.advisor-query-form')"), true, "the stale signed-out read is ignored");
+    assert.equal(await evaluate("document.body.innerText.includes('An operator session is required.')"), false);
+    step("overlapping-refreshes-sequenced");
+    await admin2.close();
 
     // No secrets in the page, its storage or its URL.
     const page = await evaluate("document.documentElement.outerHTML + JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }) + location.href");
@@ -313,6 +396,7 @@ async function adminSession(api, origin, password) {
   const revision = async (id) => (await call("GET", `/admin/operators/${id}`)).revision;
   return {
     revoke: async (id, site) => call("POST", `/admin/operators/${id}/site-grants/${site}/revoke`, { expected_revision: await revision(id) }),
+    administrator: async (id, value) => call("POST", `/admin/operators/${id}/administrator`, { expected_revision: await revision(id), administrator: value }),
     grant: async (id, site, role) => call("POST", `/admin/operators/${id}/site-grants`, { expected_revision: await revision(id), site_id: site, role }),
     close: async () => { await call("POST", "/auth/logout").catch(() => undefined); cookies = {}; },
   };
