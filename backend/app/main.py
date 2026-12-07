@@ -9,10 +9,9 @@ from collections import OrderedDict, deque
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
-from uuid import uuid4
+from typing import Any, Iterable, Literal
 
-from fastapi import BackgroundTasks, Body, Header, HTTPException, FastAPI, Path as ApiPath, Query, Request
+from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, FastAPI, Path as ApiPath, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -23,13 +22,12 @@ from . import database as database_module
 from .ai_advisor import (
     AdvisorQueryRequest,
     AdvisorResponse,
+    DeterministicDemoProvider,
     ProviderOutputError,
     ProviderStatusResponse,
-    ProviderUnavailableError,
     ReadOnlyHubTools,
     provider_status,
     run_advisor,
-    select_tools,
 )
 
 from .database import (
@@ -257,10 +255,15 @@ from .kev_store import SqlKevStore
 from .operator_access import OperatorAccessError
 from .operator_access_api import (
     ProtectedReadNoStoreMiddleware,
+    mark_protected_request,
     operator_access_error_response,
     operator_admin_read,
     operator_read_held,
     operator_read_sites,
+    operator_site_done,
+    operator_site_post,
+    operator_site_reconfirm,
+    record_site_action,
     router as operator_access_router,
     site_visible,
 )
@@ -4002,24 +4005,130 @@ def _record_advisor_audit(
     )
 
 
-@app.post("/api/v1/ai/advisor/query", response_model=AdvisorResponse)
+def _in_site(rows: Iterable[Any], site_id: str) -> list[dict[str, Any]]:
+    """Rows of ``site_id`` only: a second check over reads already narrowed at the store."""
+
+    return [dict(row) for row in rows if isinstance(row, dict) and row.get("site_id") == site_id]
+
+
+def _site_kev_status(status: dict[str, Any]) -> dict[str, Any]:
+    """Public catalog freshness only: no catalog-wide counts and no import administration identity."""
+
+    active = status.get("active_catalog") if isinstance(status.get("active_catalog"), dict) else {}
+    return {
+        "status": status.get("status"),
+        "source_id": status.get("source_id"),
+        "freshness": status.get("freshness"),
+        "active_catalog": {
+            "catalog_version": active.get("catalog_version"),
+            "catalog_date_released": active.get("catalog_date_released"),
+        },
+    }
+
+
+def build_site_advisor_tools(
+    site_id: str,
+    *,
+    administrator: bool,
+    finding: dict[str, Any] | None = None,
+) -> ReadOnlyHubTools:
+    """Advisor tools for exactly one site.
+
+    Every read names the site at the store, so row limits, ordering, counts and
+    timestamps see only that site, and a busy foreign site cannot displace it.
+    A site operator also reads through their grant, which withholds unproven
+    site claims; an administrator keeps the administrator projection.
+    Signed advisory feed administration is never included, and the KEV catalog
+    status carries no catalog-wide counts. ``finding`` is a finding of this
+    site that the caller already authorized, added when it is not open.
+    """
+
+    granted = None if administrator else (site_id,)
+    store = _finding_store()
+    findings: list[dict[str, Any]] = []
+    for status in ("active", "acknowledged"):
+        findings.extend(
+            store.list_findings(site_id=site_id, status=status, limit=200, authorized_sites=granted)["items"]
+        )
+    findings = _in_site(findings, site_id)
+    if (
+        finding is not None
+        and finding.get("site_id") == site_id
+        and all(item.get("finding_id") != finding.get("finding_id") for item in findings)
+    ):
+        findings.append(dict(finding))
+    risk = store.risk_summary(site_id=site_id, limit=200, authorized_sites=granted)
+    return ReadOnlyHubTools(
+        sites=_in_site(list_sites(site_id=site_id, authorized_sites=granted), site_id),
+        sensors=_in_site(list_agent_enrollments(site_id=site_id, authorized_sites=granted), site_id),
+        assets=_in_site(list_control_tower_assets(site_id=site_id, authorized_sites=granted), site_id),
+        findings=findings,
+        asset_risks=_in_site(risk["assets"], site_id),
+        site_risks=_in_site(risk["sites"], site_id),
+        classification_evidence=_in_site(
+            _classification_store().evidence_snapshot(site_id=site_id, limit=1_000), site_id
+        ),
+        components=_in_site(_component_store().component_snapshot(site_id=site_id, limit=2_000), site_id),
+        vulnerability_matches=_in_site(
+            _vulnerability_store().active_match_snapshot(site_id=site_id, limit=20_000), site_id
+        ),
+        advisory_feed_evidence=[],
+        kev_status=_site_kev_status(_kev_store().status()),
+    )
+
+
+ADVISOR_PERMISSION = "advisor.query"
+
+
+@app.post(
+    "/api/v1/ai/advisor/query",
+    response_model=AdvisorResponse,
+    dependencies=[Depends(mark_protected_request)],
+)
 def api_ai_advisor_query(
     payload: AdvisorQueryRequest,
-    admin_token: str | None = Header(default=None, alias=ADMIN_TOKEN_HEADER),
+    request: Request,
 ):
-    require_admin_token(admin_token)
-    status = provider_status()
+    """A deterministic Advisor answer about one site the operator selects.
+
+    Needs one operator session, a trusted origin, the session's CSRF token and
+    ``advisor.query`` on ``site_id``; the administrative token is never a
+    credential. Evidence is read for that site only, and the answer comes from
+    the deterministic local provider whatever provider the environment
+    configures. A foreign or missing asset or finding is refused alike.
+    Access is checked again before the answer is disclosed, and the operator
+    and site are audited.
+    """
+
+    context = operator_site_post(request, ADVISOR_PERMISSION, payload.site_id)
+    site_id = context["site_id"]
     try:
-        expected_admin_token = os.getenv(ADMIN_TOKEN_ENV)
-        include_advisory_feed_evidence = bool(
-            expected_admin_token
-            and isinstance(admin_token, str)
-            and secrets.compare_digest(admin_token, expected_admin_token)
-        )
-        tools = build_read_only_hub_tools(
-            include_advisory_feed_evidence=include_advisory_feed_evidence
-        )
-        response = run_advisor(request=payload, tools=tools)
+        finding = None
+        if payload.finding_id:
+            store = _finding_store()
+            if store.finding_site(payload.finding_id) != site_id:
+                raise HTTPException(status_code=404, detail="finding not found")
+            finding = store.get_finding(payload.finding_id)
+            if finding is None or finding.get("site_id") != site_id:
+                raise HTTPException(status_code=404, detail="finding not found")
+            if payload.asset_id and finding.get("asset_id") != payload.asset_id:
+                raise OperatorAccessError(400, "ambiguous_scope", "the finding and the asset do not match")
+        tools = build_site_advisor_tools(site_id, administrator=bool(context["administrator"]), finding=finding)
+        if payload.asset_id and not any(asset["asset_id"] == payload.asset_id for asset in tools.assets):
+            raise HTTPException(status_code=404, detail="asset not found")
+        scoped = payload.model_copy(update={"asset_id": payload.asset_id or (finding or {}).get("asset_id")})
+        response = run_advisor(request=scoped, tools=tools, provider=DeterministicDemoProvider())
+    except ProviderOutputError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail="failed to load AI Advisor evidence") from exc
+    try:
+        operator_site_reconfirm(request, context, ADVISOR_PERMISSION)
+    except OperatorAccessError:
+        record_site_action(request, context, event_type="advisor-query", outcome="refused",
+                           reason=f"run {response.run_id} withheld: access ended before disclosure")
+        raise
+    try:
         _record_advisor_audit(
             run_id=response.run_id,
             request=payload,
@@ -4029,37 +4138,12 @@ def api_ai_advisor_query(
             evidence_count=len(response.evidence),
             status="completed",
         )
-        return response
-    except ProviderUnavailableError as exc:
-        try:
-            _record_advisor_audit(
-                run_id=str(uuid4()),
-                request=payload,
-                provider=status.provider,
-                mode=status.mode,
-                tool_names=select_tools(payload.question),
-                evidence_count=0,
-                status="provider-unavailable",
-            )
-        except SQLAlchemyError:
-            pass
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except ProviderOutputError as exc:
-        try:
-            _record_advisor_audit(
-                run_id=str(uuid4()),
-                request=payload,
-                provider=status.provider,
-                mode=status.mode,
-                tool_names=select_tools(payload.question),
-                evidence_count=0,
-                status="invalid-provider-output",
-            )
-        except SQLAlchemyError:
-            pass
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
     except SQLAlchemyError as exc:
-        raise HTTPException(status_code=500, detail="failed to load or audit AI Advisor evidence") from exc
+        raise HTTPException(status_code=500, detail="failed to audit AI Advisor query") from exc
+    record_site_action(request, context, event_type="advisor-query", outcome="succeeded",
+                       reason=f"run {response.run_id}")
+    operator_site_done(context)
+    return response
 
 
 @app.get("/api/v1/releases/agent", response_model=ReleaseStatusResponse)
