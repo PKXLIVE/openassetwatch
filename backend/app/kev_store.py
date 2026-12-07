@@ -875,6 +875,36 @@ class SqlKevStore:
         ensure_schema_ready(self._engine())
         self._schema_ready = True
 
+    def public_catalog_status(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Freshness of the active catalog only, for site-scoped readers.
+
+        Reads one row of catalog identity. It does not count priority factors,
+        matches or import history across sites, and returns no import
+        administration identity.
+        """
+
+        self.ensure_schema()
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self._engine().begin() as connection:
+            active = connection.execute(
+                text(
+                    "SELECT catalog_version, catalog_date_released FROM kev_catalog_imports "
+                    "WHERE source_id = :source_id AND active = TRUE"
+                ),
+                {"source_id": CISA_KEV_SOURCE_ID},
+            ).mappings().one_or_none()
+        if active is None:
+            return {"status": "KEV data unavailable", "source_id": CISA_KEV_SOURCE_ID, "freshness": "unavailable",
+                    "active_catalog": None}
+        freshness = catalog_freshness(active["catalog_date_released"], now=current)
+        return {
+            "status": "KEV catalog stale" if freshness == "stale" else "available",
+            "source_id": CISA_KEV_SOURCE_ID,
+            "freshness": freshness,
+            "active_catalog": {"catalog_version": active["catalog_version"],
+                               "catalog_date_released": active["catalog_date_released"]},
+        }
+
     def status(self, *, now: datetime | None = None) -> dict[str, Any]:
         self.ensure_schema()
         current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
