@@ -402,6 +402,9 @@ class ControlTowerProductionImageTests(unittest.TestCase):
             "/api/v1/agents/enroll": {"POST"},
             "/api/v1/agents/check-in": {"POST"},
             "/api/v1/agents/inventory": {"POST"},
+            "/api/v1/sensors/enroll": {"POST"},
+            "/api/v1/sensors/check-in": {"POST"},
+            "/api/v1/observations/batches": {"POST"},
             "/health": {"GET"},
         })
         # Upstream TLS is verified against the lab CA for the backend name.
@@ -428,6 +431,23 @@ class ControlTowerProductionImageTests(unittest.TestCase):
         # The presented credential reaches the backend, which validates it.
         self.assertNotRegex(ingress, r"(?i)proxy_set_header\s+X-OpenAssetWatch-Agent-Credential")
 
+    def test_sensor_ingress_requires_a_bound_sensor_credential_for_check_in_and_batches(self) -> None:
+        ingress = _edge_servers()["9443"]
+        bodies = _agent_ingress_bodies(ingress)
+        # Only enrolled, site-bound sensor credentials pass; the shared
+        # development collector token the backend also accepts never does.
+        guard = (r'if \(\$http_x_openassetwatch_collector_token !~ "\^oaw_sensor_v1\\\."\) '
+                 r'\{\s*return 401;\s*\}')
+        for path in ("/api/v1/sensors/check-in", "/api/v1/observations/batches"):
+            with self.subTest(path=path):
+                self.assertRegex(bodies[path], guard)
+        # Enrollment presents its one-time token in the body instead.
+        self.assertNotIn("http_x_openassetwatch_collector_token", bodies["/api/v1/sensors/enroll"])
+        # The presented credential reaches the backend, which validates it.
+        self.assertNotRegex(ingress, r"(?i)proxy_set_header\s+X-OpenAssetWatch-Collector-Token")
+        # The server-wide body limit covers the largest sensor route (2 MiB).
+        self.assertIn("client_max_body_size 4m;", ingress)
+
     def test_agent_ingress_refuses_operator_admin_site_write_and_unauthenticated_ingestion(self) -> None:
         routes = _agent_ingress_routes(_edge_servers()["9443"])
         refused = [
@@ -435,7 +455,10 @@ class ControlTowerProductionImageTests(unittest.TestCase):
             ("POST", "/api/v1/admin/agent-enrollments"), ("GET", "/api/v1/admin/operators"),
             ("POST", "/api/v1/operator/session"), ("GET", "/api/v1/operator/session"),
             ("GET", "/api/v1/assets"), ("POST", "/api/v1/collections/local-inventory"),
-            ("POST", "/api/v1/collectors/inventory"), ("POST", "/api/v1/observations/batches"),
+            ("POST", "/api/v1/collectors/inventory"), ("GET", "/api/v1/observations/batches"),
+            ("GET", "/api/v1/sensors"), ("POST", "/api/v1/sensors/enrollments"),
+            ("POST", "/api/v1/admin/sensor-enrollments"), ("GET", "/api/v1/sensors/check-in"),
+            ("POST", "/api/v1/sensors/enroll/"), ("POST", "/api/v1/observations/batches/x"),
             ("GET", "/docs"), ("GET", "/openapi.json"), ("GET", "/ready"), ("GET", "/"),
             ("GET", "/api/v1/agents/inventory"), ("POST", "/api/v1/agents/enroll/"),
             ("POST", "/api/v1/agents/inventory/../../sites"), ("POST", "/health"),

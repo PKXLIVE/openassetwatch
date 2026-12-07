@@ -182,7 +182,7 @@ complete production pair as the dedicated Compose project
 | `backend` | FastAPI without reload, on a single HTTPS listener (`8443`). It has no plaintext listener and is never published to the host. | private `app` network only |
 | `frontend` | Next.js production server (`next start`) on `3000` | private `app` network |
 | `edge` | Browser entry point: TLS, forwards everything to `frontend:3000` | `https://localhost:${OAW_EDGE_PORT:-8443}` |
-| `edge` | Agent ingress: TLS, forwards only the endpoint-agent machine routes to the backend | `https://localhost:${OAW_AGENT_PORT:-18443}` |
+| `edge` | Machine ingress: TLS, forwards only the endpoint-agent routes and the passive-sensor routes (`POST /api/v1/sensors/enroll`, `/api/v1/sensors/check-in`, `/api/v1/observations/batches`) to the backend. Sensor check-in and batches need an enrolled sensor credential; the shared development collector token is refused with `401`. | `https://localhost:${OAW_AGENT_PORT:-18443}` |
 
 Startup order uses the existing readiness paths:
 1. PostgreSQL passes `pg_isready`.
@@ -231,16 +231,22 @@ Next.js application.
 - **Backend API:** private. Its one listener is HTTPS. Operator,
   administrator and site routes are reachable only through the frontend
   bridges or from inside the private network.
-- **Agent ingress:**
-  - The edge's second TLS listener forwards exactly four routes:
+- **Machine ingress:**
+  - The edge's second TLS listener forwards these seven routes:
     - `POST /api/v1/agents/enroll`;
     - `POST /api/v1/agents/check-in`;
     - `POST /api/v1/agents/inventory`;
+    - `POST /api/v1/sensors/enroll`;
+    - `POST /api/v1/sensors/check-in`;
+    - `POST /api/v1/observations/batches`;
     - `GET /health`.
-  - Every other path and method returns `404` or `403` at the edge,
-    including operator, administrator and site routes and unauthenticated
-    collection routes.
-  - Check-in and inventory must present an endpoint-agent credential in
+  - Other paths return `404`, including operator, administrator and site
+    routes. Method restrictions and credential checks reject other requests.
+  - Sensor check-in and observation batches require an enrolled sensor
+    credential in `X-OpenAssetWatch-Collector-Token`. The edge rejects
+    values without the sensor credential prefix; the backend validates the
+    credential and its site binding. The shared development token is refused.
+  - Agent check-in and inventory must present an endpoint-agent credential in
     `X-OpenAssetWatch-Agent-Credential`; without one the edge answers `401`.
     Credential-less legacy check-in is therefore not accepted at this entry
     point, although the backend still supports it on the private network.
