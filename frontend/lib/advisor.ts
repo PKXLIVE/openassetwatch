@@ -1,7 +1,7 @@
-// Typed mirror of the backend AdvisorResponse contract (backend/app/ai_advisor.py) and a strict,
-// scope-checked reader. Nothing here fetches: the scope-safe Advisor query service is pending, and the
-// answer view is mounted only once that service can supply data validated by readAdvisorResponse.
+// Typed mirror of the backend Advisor query and response contracts (backend/app/ai_advisor.py), a strict,
+// scope-checked reader, and the pure rules the query view and its server operation share. Nothing here fetches.
 import { dashboardUrl, type Scope } from "./dashboard.ts";
+import type { OperatorSession } from "./operator-access.ts";
 import { workspaceViewHref } from "./workspace-filters.ts";
 import { workspaceHref } from "./workspaces.ts";
 
@@ -132,4 +132,69 @@ export function advisorEvidenceHref(scope: Scope, item: AdvisorEvidenceItem) {
   if (item.finding_id) return dashboardUrl(scope, { view: "findings", finding: item.finding_id });
   if (item.asset_id) return workspaceViewHref(workspaceHref(scope, "inventory", "assets"), new URLSearchParams({ asset: item.asset_id }).toString());
   return undefined;
+}
+
+// The one request shape the Advisor operation forwards: a question, the selected site and, optionally, the
+// finding the operator selected. Any other key (an asset, a provider, tools, credentials) refuses the request.
+export type AdvisorQueryBody = { question: string; site_id: string; finding_id?: string };
+export const advisorQuestionLimits = { minimum: 3, maximum: 500 } as const;
+const siteIdPattern = /^[A-Za-z0-9._-]{1,128}$/;
+const findingIdPattern = /^fnd_[0-9a-f]{32}$/;
+
+export function readAdvisorQueryBody(value: unknown): AdvisorQueryBody | undefined {
+  if (!record(value) || !Object.keys(value).every(key => ["question", "site_id", "finding_id"].includes(key))) return;
+  const { question, site_id, finding_id } = value;
+  if (typeof question !== "string" || typeof site_id !== "string" || !siteIdPattern.test(site_id)) return;
+  const trimmed = question.trim();
+  if (trimmed.length < advisorQuestionLimits.minimum || trimmed.length > advisorQuestionLimits.maximum) return;
+  if (finding_id === undefined) return { question: trimmed, site_id };
+  if (typeof finding_id !== "string" || !findingIdPattern.test(finding_id)) return;
+  return { question: trimmed, site_id, finding_id };
+}
+
+export const advisorPermission = "advisor.query";
+export type AdvisorEntitlement = "entitled" | "anonymous" | "no-site" | "denied" | "password-change";
+
+// Mirrors the backend grant so the view can explain a refusal before asking; the backend still decides.
+export function advisorEntitlement(session: OperatorSession | undefined, site: string): AdvisorEntitlement {
+  if (!session) return "anonymous";
+  if (!site) return "no-site";
+  if (session.account.must_change_password) return "password-change";
+  if (session.administrator && session.global_permissions.includes(advisorPermission)) return "entitled";
+  return session.sites.some(grant => grant.site_id === site && grant.permissions.includes(advisorPermission)) ? "entitled" : "denied";
+}
+
+export type AdvisorFailure = "anonymous" | "expired" | "csrf" | "denied" | "not-found" | "invalid" | "unavailable" | "offline";
+
+// Maps a refusal to a state the view explains in its own words; server detail is never shown.
+export function advisorQueryFailure(status: number, body: unknown): AdvisorFailure {
+  const code = record(body) && typeof body.code === "string" ? body.code : undefined;
+  if (status === 0) return "offline";
+  if (status === 401) return code === "session_expired" ? "expired" : "anonymous";
+  if (status === 403) return code === "csrf_failed" ? "csrf" : "denied";
+  if (status === 404) return "not-found";
+  if (status === 400 || status === 413 || status === 415 || status === 422) return "invalid";
+  return "unavailable";
+}
+
+// A reply belongs to one request: the latest question, for the site, operator and sign-in current when it returns.
+export type AdvisorRequestKey = { generation: number; site: string; operator: string; session: string };
+export function advisorReplyIsCurrent(request: AdvisorRequestKey, current: AdvisorRequestKey | undefined) {
+  return !!current && request.generation === current.generation && request.site === current.site
+    && request.operator === current.operator && request.session === current.session;
+}
+
+export type AdvisorFindingOption = { id: string; title: string; subject: string; severity?: string };
+
+// Findings the operator can select for the selected site; anything malformed or recorded elsewhere is left out.
+export function readAdvisorFindings(body: unknown, site: string): AdvisorFindingOption[] {
+  const items = record(body) && Array.isArray(body.items) ? body.items : [];
+  return items.flatMap((item: unknown) => {
+    if (!record(item) || item.site_id !== site || typeof item.finding_id !== "string" || !findingIdPattern.test(item.finding_id)
+      || typeof item.title !== "string" || !item.title.trim()) return [];
+    const subject = typeof item.sensor_id === "string" && item.sensor_id ? `Sensor ${item.sensor_id}`
+      : typeof item.asset_id === "string" && item.asset_id ? `Asset ${item.asset_id}` : "Site";
+    const severity = typeof item.severity === "string" ? item.severity : undefined;
+    return [{ id: item.finding_id, title: item.title.trim(), subject, ...(severity ? { severity } : {}) }];
+  });
 }

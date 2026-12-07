@@ -12,7 +12,7 @@ drawer. Section links retain the selected site, date range and cutoff.
 | Scoping and prioritization | Site selection, scope expiry and evidence reference, deterministic decision reasons | External scope, finding decisions | Authorized scope changes, approval and service exposure reads | Route and local draft tests, live scoped results pending |
 | Remediation and validation | Work-item list, verification quick views, before/after and resolution evidence, source finding links | Finding work items, unverified work | Protected owner/status changes, evidence submission and actor-scoped queues | Adapter and fixture-backed evidence tests, live authorized results pending |
 | Insights | Metric catalog and result drawer, including window or site scope and measurement state | Outcome metric catalog and results | Scoped report generation and report history | Browser fixtures for UTC windows and measured zero, local report draft checks |
-| Operations and settings | Endpoint identities, appearance, operator sign-in, sign-out, password change, session deadlines and site grant display | Agent registry and accepted authentication routes | Operator backend validation, access administration, Advisor, tool and knowledge catalogs | Fixture-backed operator lifecycle and denial checks, live operator integration pending |
+| Operations and settings | Endpoint identities, appearance, operator sign-in, sign-out, password change, session deadlines, site grant display and site-scoped deterministic Advisor questions | Agent registry, accepted authentication routes and the operator Advisor query | Operator backend validation, access administration, hosted Advisor providers, tool and knowledge catalogs | Fixture-backed operator lifecycle and denial checks; live Advisor sign-in, citation, refusal, stale-reply and offline checks against an isolated backend |
 | Deployment | Existing production build, read-only adapter and frontend readiness probe | Backend `/ready` | Delegated authentication and server-enforced site scope before shared use | Production build and fixture-backed readiness, protected lab refresh validation pending |
 
 Backend-paged lists search and sort the retrieved page. Next and Previous
@@ -32,7 +32,7 @@ response matches the requested site and time scope.
 The read adapter projects public inventory and collector fields and filters
 the selected site before returning workspace rows. Shared deployments still
 need server-enforced operator access. Draft forms for scope, service exposure,
-finding review, work status, verification, reports and Advisor validate locally.
+finding review, work status, verification and reports validate locally.
 Their submit actions stay disabled until the required backend contract or
 operator session is available.
 
@@ -62,13 +62,12 @@ operator session is available.
   evidence. Work completion and finding resolution remain separate.
 - **Reports, Advisor and administration.** A report request needs a site,
   date window and format. Return a scoped job ID and status before offering
-  any download. Asking the Advisor stays unavailable for every operator,
-  signed in or not, until a scope-safe query service accepts the operator
-  session and returns evidence-bound answers for authorized sites only. The
-  prepared answer view in `app/advisor-answer.tsx` is not mounted. It needs
-  exactly one selected site, also for administrators, and renders only a
-  reading that `readAdvisorResponse` bound to that site. Evidence without a
-  recorded site is rejected until evidence carries explicit provenance.
+  any download. The Advisor
+  accepts one operator question for one authorized site through the fixed
+  operator Advisor operation, and the answer view renders only a reading that
+  `readAdvisorResponse` bound to that site. Evidence without a recorded site is
+  rejected until evidence carries explicit provenance. Hosted providers stay
+  disabled until a separate owner approval.
   Tool and knowledge catalogs need stable
   IDs, capability metadata and scope. Access settings need a verified account
   and its effective permissions.

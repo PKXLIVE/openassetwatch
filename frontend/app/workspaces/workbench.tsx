@@ -17,6 +17,7 @@ import { TableSkeleton } from "../table-skeleton";
 import { DraftForm } from "./draft-form";
 import { SavedViews } from "./saved-views";
 import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
+import { AdvisorQuery } from "./advisor-query";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
 
@@ -427,5 +428,6 @@ export function Workbench({ section }: { section: string }) {
       <ThemeSelector />
     </section>}
     {operatorTab && <OperatorSettings tab={operatorTab} scope={scope} />}
+    {page.id === "advisor" && <AdvisorQuery key={scope.site} scope={scope} />}
   </AppShell>;
 }

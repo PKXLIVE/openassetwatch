@@ -1,6 +1,7 @@
 import { maxWorkspaceOffset, workspaceLimit } from "../../../../lib/workspaces.ts";
 import { workspaceFilters } from "../../../../lib/workspace-filters.ts";
 import { apiOrigin } from "../../../../lib/api-origin.ts";
+import { operatorSessionCookie } from "../../../../lib/operator-access.ts";
 
 const sources = {
   assets: "/api/v1/control-tower/assets",
@@ -42,17 +43,6 @@ const workspaceSources: Record<string, WorkspaceSource> = {
 };
 
 const noCache = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
-const sessionCookie = "__Host-oaw_session";
-
-// The one operator session the backend authorizes. Any other cookie or header stays behind;
-// a duplicate, empty or malformed session value sends no credential at all.
-function operatorSession(request: Request) {
-  const values = (request.headers.get("Cookie") ?? "").split(";").flatMap(part => {
-    const separator = part.indexOf("=");
-    return separator > 0 && part.slice(0, separator).trim() === sessionCookie ? [part.slice(separator + 1).trim()] : [];
-  });
-  return values.length === 1 && /^[A-Za-z0-9_-]{1,512}$/.test(values[0]) ? `${sessionCookie}=${values[0]}` : undefined;
-}
 
 function projectSiteRows(body: unknown, projection: NonNullable<WorkspaceSource["projection"]>, site: string | null) {
   const source = body && typeof body === "object" ? (body as Record<string, unknown>)[projection.key] : undefined;
@@ -90,7 +80,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
     }
     const upstreamUrl = new URL(metricRead ? `/api/v1/metrics/${metricId}` : workspace?.path ?? sources[source as keyof typeof sources], apiOrigin());
     const headers = new Headers({ Accept: "application/json" });
-    const session = operatorSession(request);
+    const session = operatorSessionCookie(request.headers.get("Cookie"));
     if (session) headers.set("Cookie", session);
     if (metricRead) {
       const start = query.get("start");

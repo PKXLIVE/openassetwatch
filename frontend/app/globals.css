@@ -605,6 +605,18 @@ tr:hover td { background: var(--interactive-hover); }
 .advisor-evidence-head strong { text-transform: capitalize; }
 .advisor-meta { font-size: 12px; }
 .advisor-rejected { min-height: 0; padding: 12px 14px; border: 1px dashed var(--control-border); border-radius: var(--radius-field); }
+.advisor-query { display: grid; gap: 14px; min-width: 0; }
+.advisor-query > *, .advisor-result > * { min-width: 0; }
+.advisor-provider { display: grid; gap: 6px; min-inline-size: 0; margin: 0; padding: 10px 14px; border: 1px solid var(--line); border-radius: var(--radius-field); }
+.advisor-provider legend { padding: 0 4px; font-weight: 600; }
+.workspace-draft-form .advisor-provider label { display: flex; align-items: center; gap: 8px; }
+.workspace-draft-form .advisor-provider input[type="radio"] { flex: none; width: 18px; height: 18px; min-height: 0; padding: 0; border: 0; box-shadow: none; background: none; accent-color: var(--accent); }
+.advisor-provider label:has(input:disabled) { color: var(--muted); }
+.advisor-result { display: grid; gap: 10px; outline-offset: 4px; }
+.advisor-provenance { display: flex; flex-wrap: wrap; gap: 6px 18px; margin: 0; font-size: 13px; }
+.advisor-provenance div { display: flex; gap: 6px; }
+.advisor-provenance dt { color: var(--muted); }
+.advisor-provenance dd { margin: 0; }
 .workspace-draft { margin: 0 0 16px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 9px; background: var(--surface); }
 .workspace-draft summary { min-height: 32px; line-height: 32px; cursor: pointer; font-weight: 650; }
 .workspace-draft-form { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 10px 14px; max-width: 48rem; }
