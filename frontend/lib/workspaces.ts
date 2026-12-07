@@ -126,7 +126,7 @@ export function workspaceHref(scope: Scope, section: string, tab?: string) {
   return `/workspaces/${encodeURIComponent(section)}${query.size ? "?" + query.toString() : ""}`;
 }
 
-function operatorReturnPath(value: string) {
+export function operatorReturnPath(value: string) {
   if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
   const path = value.split(/[?#]/, 1)[0];
   const section = /^\/workspaces\/([a-z]+)$/.exec(path)?.[1];

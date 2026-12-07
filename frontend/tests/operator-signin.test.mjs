@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { h, operatorSettings, renderToStaticMarkup, scope } from "./panel-fixture.mjs";
+import { h, operatorSettings, operatorSignIn, renderToStaticMarkup, scope } from "./panel-fixture.mjs";
 
 const render = (tab) => renderToStaticMarkup(h(operatorSettings.OperatorSettings, { tab, scope }));
 
-test("Account sign-in uses the branded presentation around the existing operator panel", () => {
-  const html = render("account");
-  assert.match(html, /^<section class="panel operator-settings operator-signin" aria-labelledby="[^"]+">/);
+test("the standalone sign-in is the one branded presentation, around the operator credentials", () => {
+  const html = renderToStaticMarkup(h(operatorSignIn.OperatorSignIn, { target: "/", reason: "anonymous" }));
+  assert.match(html, /^<main class="operator-entry" id="main-content"><section class="panel operator-settings operator-signin" aria-labelledby="[^"]+">/);
   const story = html.match(/<div class="signin-story">([\s\S]*?)<\/div><div class="signin-panel">/)?.[1];
   assert.ok(story, "The brand story precedes the sign-in panel.");
   // The existing OpenAssetWatch mark is decorative; the visible name carries the brand.
@@ -16,10 +16,11 @@ test("Account sign-in uses the branded presentation around the existing operator
   // The story adds no headings, landmarks or focus stops, so the heading order and tab order stay the panel's.
   assert.doesNotMatch(story, /<h[1-6]|<a |<button|<input|tabindex|role=/);
   const panel = html.slice(html.indexOf('<div class="signin-panel">'));
-  assert.match(panel, /<p class="eyebrow">Secure workspace access<\/p><h2 id="[^"]+">Operator account<\/h2>/);
-  assert.equal(html.match(/<h2/g).length, 1);
-  assert.ok((html.match(/<form/g) ?? []).length <= 1, "The sign-in form is not duplicated.");
-  assert.match(panel, /Checking operator authentication/);
+  assert.match(panel, /<p class="eyebrow">Secure workspace access<\/p><h1 id="[^"]+">Operator sign-in<\/h1>/);
+  assert.equal(html.match(/<h[1-6]/g).length, 1);
+  assert.equal((html.match(/<form/g) ?? []).length, 1, "The sign-in form is not duplicated.");
+  // Settings Account no longer repeats the brand story or a sign-in form.
+  assert.doesNotMatch(render("account"), /signin-|operator-signin|name="username"/);
 });
 
 test("Site access keeps the standard panel without the sign-in brand story", () => {
