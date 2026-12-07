@@ -1026,6 +1026,31 @@ class AIAdvisorTests(unittest.TestCase):
         )
         self.assertEqual(response.evidence[0].evidence_id, f"finding:{chosen}")
 
+    def test_a_selected_sensor_finding_is_kept_when_the_question_names_a_verified_asset(self) -> None:
+        sensor_finding = "fnd_" + "5" * 32
+        tools = ReadOnlyHubTools(
+            now=NOW, sites=[{"site_id": "site-a", "name": "A"}], sensors=[],
+            assets=[{"asset_id": "host-1", "site_id": "site-a", "observed_at": NOW, "confidence": 0.9,
+                     "source_authority": "authenticated-endpoint"}],
+            findings=[
+                {"finding_id": "fnd_" + "1" * 32, "site_id": "site-a", "asset_id": "host-1", "sensor_id": None,
+                 "rule_id": "unknown-asset", "title": "Asset finding", "severity": "critical", "confidence": 0.9,
+                 "status": "active", "evidence_observed_at": NOW, "evidence_freshness": "fresh"},
+                {"finding_id": sensor_finding, "site_id": "site-a", "asset_id": None, "sensor_id": "sensor-1",
+                 "rule_id": "sensor-offline", "title": "Sensor stopped reporting", "severity": "low",
+                 "confidence": 0.8, "status": "active", "evidence_observed_at": NOW, "evidence_freshness": "fresh"},
+            ],
+            asset_risks=[], site_risks=[],
+        )
+        # The question names host-1, which asset inference would otherwise make the scope.
+        request = AdvisorQueryRequest(question="Does this finding affect host-1?", site_id="site-a",
+                                      finding_id=sensor_finding)
+        response = run_advisor(request=request, tools=tools, provider=DeterministicDemoProvider())
+        self.assertEqual(response.evidence[0].evidence_id, f"finding:{sensor_finding}")
+        self.assertEqual(response.evidence[0].sensor_id, "sensor-1")
+        self.assertIn("Sensor stopped reporting", response.answer)
+        self.assertNotIn("Asset finding", response.answer)
+
     def test_a_selected_finding_stays_selected_when_risk_contributions_are_listed(self) -> None:
         def finding(suffix: str, severity: str) -> dict[str, object]:
             return {"finding_id": "fnd_" + suffix * 32, "site_id": "site-a", "asset_id": "host-1", "sensor_id": None,

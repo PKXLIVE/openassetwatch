@@ -358,6 +358,29 @@ class AdvisorRouteTests(unittest.TestCase):
         self.assertNotIn("answer", body)
         self.assertEqual(headers["Cache-Control"], "no-store")
 
+    def test_a_selected_sensor_finding_is_answered_even_when_the_question_names_an_asset(self) -> None:
+        sensor_finding = {
+            "finding_id": FINDING_A, "site_id": "site-a", "asset_id": None, "sensor_id": "sensor-1",
+            "rule_id": "sensor-offline", "title": "Sensor stopped reporting", "severity": "low", "confidence": 0.8,
+            "status": "active", "evidence_observed_at": NOW, "evidence_freshness": "fresh", "category": "sensor",
+        }
+        tools = site_a_tools()
+        tools = ReadOnlyHubTools(
+            now=NOW, sites=tools.sites, sensors=[],
+            assets=[{**tools.assets[0], "source_authority": "authenticated-endpoint"}],
+            findings=[sensor_finding], asset_risks=[], site_risks=[],
+        )
+        self.builder.return_value = tools
+        self.finding_site.return_value.get_finding.return_value = sensor_finding
+        with Session(grants={"site-a": "responder"}).active():
+            status, _, body = self.post({"question": "Does this finding affect shared-host?", "site_id": "site-a",
+                                         "finding_id": FINDING_A})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["evidence"][0]["finding_id"], FINDING_A)
+        self.assertIn("Sensor stopped reporting", body["answer"])
+        self.assertEqual(body["mode"], "demo")
+        self.assertNoTransport()
+
     def test_an_administrator_demoted_before_disclosure_is_not_given_the_administrator_answer(self) -> None:
         # The demoted operator still holds a responder grant, so only the change of authority refuses.
         session = Session(administrator=True, grants={"site-a": "responder"})
@@ -389,10 +412,11 @@ class ScopedToolBuilderTests(unittest.TestCase):
         classification.evidence_snapshot.return_value = []
         component.component_snapshot.return_value = []
         vulnerability.active_match_snapshot.return_value = []
-        kev.status.return_value = {
+        # The tenant-wide status aggregates every site's priority factors; only catalog freshness may be read.
+        kev.status.side_effect = AssertionError("tenant-wide KEV status read")
+        kev.public_catalog_status.return_value = {
             "status": "current", "source_id": "cisa-kev-official", "freshness": "fresh",
-            "current_factor_count": 99, "current_match_count": 77,
-            "active_catalog": {"catalog_version": "2026.12.01", "import_id": "kimp_private", "payload_sha256": "f" * 64},
+            "active_catalog": {"catalog_version": "2026.12.01", "catalog_date_released": "2026-12-01"},
         }
         with patch("app.main._finding_store", return_value=finding_store), \
                 patch("app.main._classification_store", return_value=classification), \
@@ -424,8 +448,11 @@ class ScopedToolBuilderTests(unittest.TestCase):
                 self.assertEqual(call.kwargs["site_id"], "site-a")
         feeds.assert_not_called()
         self.assertEqual(tools.advisory_feed_evidence, [])
+        kev.status.assert_not_called()
+        self.assertEqual(kev.public_catalog_status.call_count, 2)
         status = tools.run("kev_catalog_status")
-        self.assertEqual((status["catalog_version"], status["status"]), ("2026.12.01", "current"))
+        self.assertEqual((status["catalog_version"], status["status"], status["freshness"]),
+                         ("2026.12.01", "current", "fresh"))
         for withheld in ("catalog_import_id", "payload_sha256", "current_factor_count", "current_match_count"):
             self.assertIsNone(status[withheld], withheld)
 

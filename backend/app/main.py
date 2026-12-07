@@ -4073,7 +4073,7 @@ def build_site_advisor_tools(
             _vulnerability_store().active_match_snapshot(site_id=site_id, limit=20_000), site_id
         ),
         advisory_feed_evidence=[],
-        kev_status=_site_kev_status(_kev_store().status()),
+        kev_status=_site_kev_status(_kev_store().public_catalog_status()),
     )
 
 

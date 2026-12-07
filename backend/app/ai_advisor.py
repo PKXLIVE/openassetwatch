@@ -3355,7 +3355,9 @@ def run_advisor(
     """
 
     resolved_asset_id = request.asset_id
-    if not resolved_asset_id:
+    # An explicit finding is authoritative: its own asset (or none, for a sensor or
+    # site finding) is the scope, and no asset is inferred from the question text.
+    if not resolved_asset_id and not request.finding_id:
         question_text = request.question.lower()
         inferred: list[tuple[str, str]] = []
         for asset in tools.assets:

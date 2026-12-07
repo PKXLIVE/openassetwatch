@@ -2317,6 +2317,164 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual([(event["operator_id"], event["site_id"], event["outcome"]) for event in events],
                          [(rita_summary["operator_id"], "site-a", "refused")])
 
+    def seed_kev_factors(self) -> tuple[dict[str, Any], Any]:
+        """The two-site pipeline plus a KEV catalog that correlates with its advisory, so both sites hold
+        current priority factors derived by the production import path."""
+
+        import hashlib
+        from pathlib import Path
+
+        from app.kev_catalog import canonical_kev_bytes, normalize_cisa_kev_catalog, parse_cisa_kev_bytes
+        from app.kev_store import import_kev_catalog
+
+        seeded = self.seed_pipeline()
+        fixture = Path(__file__).resolve().parent / "fixtures" / "cisa-kev" / "catalog-v1.json"
+        catalog = normalize_cisa_kev_catalog(parse_cisa_kev_bytes(fixture.read_bytes()))
+        with self.database_engine.begin() as connection:
+            connection.execute(text("INSERT INTO advisory_aliases (advisory_id, alias) "
+                                    "SELECT DISTINCT advisory_id, :cve FROM vulnerability_matches"),
+                               {"cve": catalog.records[0].cve_id})
+            import_kev_catalog(connection, catalog=catalog,
+                               checksum=hashlib.sha256(canonical_kev_bytes(catalog)).hexdigest(),
+                               imported_at=seeded["now"], catalog_sequence=1, source_digest="c" * 64,
+                               provenance={"source": catalog.source.model_dump(mode="json")})
+        return seeded, catalog
+
+    def site_vulnerability_rows(self) -> dict[str, dict[str, set[str]]]:
+        """Current matches and priority factors held by each site."""
+
+        held: dict[str, dict[str, set[str]]] = {}
+        for row in self.rows("SELECT vm.site_id, vm.match_id, vpf.factor_id FROM vulnerability_matches vm "
+                             "LEFT JOIN vulnerability_priority_factors vpf "
+                             "ON vpf.match_id = vm.match_id AND vpf.current = TRUE"):
+            site = held.setdefault(row["site_id"], {"matches": set(), "factors": set()})
+            site["matches"].add(row["match_id"])
+            if row["factor_id"]:
+                site["factors"].add(row["factor_id"])
+        return held
+
+    def executed_vulnerability_reads(self, statements: list[tuple[str, Any]]) -> list[dict[str, Any]]:
+        """Each executed read of site vulnerability data, with its bound values and the sites of the rows
+        it returns when run again with those values. A row that names no site or match counts as the
+        unattributable site ``None``."""
+
+        owner = {row["match_id"]: row["site_id"] for row in self.rows(
+            "SELECT match_id, site_id FROM vulnerability_matches")}
+        factor_owner = {row["factor_id"]: owner.get(row["match_id"]) for row in self.rows(
+            "SELECT factor_id, match_id FROM vulnerability_priority_factors")}
+        reads = []
+        for statement, parameters in statements:
+            if not re.search(r"\b(vulnerability_matches|vulnerability_priority_factors)\b", statement):
+                continue
+            result = self.execute_again(statement, parameters)
+            sites = set()
+            for row in result:
+                if "site_id" in row:
+                    sites.add(row["site_id"])
+                elif "match_id" in row:
+                    sites.add(owner.get(row["match_id"]))
+                elif "factor_id" in row:
+                    sites.add(factor_owner.get(row["factor_id"]))
+                else:
+                    sites.add(None)
+            bound = parameters if isinstance(parameters, dict) else {}
+            site_keys = [key for key, value in bound.items() if "site" in key and value]
+            # The same statement with its site values pointed at a site that does not exist: a read that
+            # really filters on the bound site returns something different.
+            elsewhere = self.execute_again(statement, {**bound, **{key: "site-absent" for key in site_keys}})
+            reads.append({
+                "statement": " ".join(statement.split()),
+                "site_values": sorted({str(bound[key]) for key in site_keys}),
+                "match_values": sorted({str(value) for key, value in bound.items() if key.startswith("match_id")}),
+                "result_sites": sites,
+                "row_count": len(result),
+                "result": result,
+                "site_value_filters": bool(site_keys) and elsewhere != result,
+            })
+        return reads
+
+    def execute_again(self, statement: str, parameters: Any) -> list[dict[str, Any]]:
+        raw = self.database_engine.raw_connection()
+        try:
+            cursor = raw.cursor()
+            cursor.execute(statement, parameters)
+            columns = [column[0] for column in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        finally:
+            raw.rollback()
+            raw.close()
+
+    def assert_reads_restricted_to(self, reads: list[dict[str, Any]], site: str,
+                                   matches: set[str]) -> None:
+        self.assertTrue(reads, "no vulnerability read was executed")
+        for read in reads:
+            with self.subTest(statement=read["statement"][:160]):
+                self.assertTrue(read["statement"].lstrip().upper().startswith(("SELECT", "WITH")), read)
+                # The read is restricted by a bound value: the site itself, or match identifiers of the site.
+                self.assertTrue(read["site_values"] or read["match_values"], read)
+                self.assertLessEqual(set(read["site_values"]), {site}, read)
+                self.assertLessEqual(set(read["match_values"]), matches, read)
+                # Run again with the same bound values, every row is attributable to the site; a row that
+                # names no site or match (an aggregate) is accepted only when the bound site value filters it.
+                attributable = read["result_sites"] - {None}
+                self.assertLessEqual(attributable, {site}, read)
+                if None in read["result_sites"]:
+                    self.assertEqual(read["site_values"], [site], read)
+                    self.assertTrue(read["site_value_filters"], read)
+
+    def test_kev_reads_on_an_operator_request_are_restricted_to_the_authorized_site(self) -> None:
+        from sqlalchemy import event
+
+        from app import main
+
+        _, catalog = self.seed_kev_factors()
+        held = self.site_vulnerability_rows()
+        # Both sites hold distinct, nonempty matches and current KEV factors.
+        for site in ("site-a", "site-b"):
+            self.assertTrue(held[site]["matches"], site)
+            self.assertTrue(held[site]["factors"], site)
+        self.assertFalse(held["site-a"]["matches"] & held["site-b"]["matches"])
+        self.assertFalse(held["site-a"]["factors"] & held["site-b"]["factors"])
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        statements: list[tuple[str, Any]] = []
+
+        def record(_connection: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+            statements.append((statement, dict(parameters) if isinstance(parameters, dict) else parameters))
+
+        event.listen(self.database_engine, "before_cursor_execute", record)
+        try:
+            with self.no_provider_transport() as calls:
+                reply = self.ask(rita, {"question": "Which known exploited components need attention? "
+                                                    "What is the kev catalog status?", "site_id": "site-a"})
+        finally:
+            event.remove(self.database_engine, "before_cursor_execute", record)
+        self.assertEqual(calls, [])
+        self.assertEqual(reply.status, 200, reply.body)
+        reads = self.executed_vulnerability_reads(statements)
+        self.assert_reads_restricted_to(reads, "site-a", held["site-a"]["matches"])
+        # Site A's own matches and factors were read; none of site B's.
+        self.assertTrue(any(read["row_count"] and "vulnerability_priority_factors" in read["statement"]
+                            for read in reads))
+        self.assertTrue(any(read["row_count"] and read["site_values"] == ["site-a"] for read in reads))
+        flat = [" ".join(statement.split()) for statement, _ in statements]
+        self.assertEqual([s for s in flat if "FROM kev_catalog_imports" in s and "COUNT(" in s], [])
+        self.assertNotIn("site-b", json.dumps(reply.body))
+        self.assertNotIn("host-b", json.dumps(reply.body))
+        # Permitted catalog freshness is kept; catalog-wide counts and import identity are not.
+        status = main.build_site_advisor_tools("site-a", administrator=False).run("kev_catalog_status")
+        self.assertEqual(status["catalog_version"], catalog.catalog_version)
+        self.assertNotIn(status["freshness"], {None, "unavailable"})
+        for withheld in ("catalog_import_id", "payload_sha256", "current_factor_count", "current_match_count"):
+            self.assertIsNone(status[withheld], withheld)
+        evidence = {"reads": [{**{key: value for key, value in read.items() if key != "result"},
+                               "result_sites": sorted(str(s) for s in read["result_sites"])} for read in reads],
+                    "site_a": {key: len(value) for key, value in held["site-a"].items()},
+                    "site_b": {key: len(value) for key, value in held["site-b"].items()}}
+        target = os.environ.get("OPENASSETWATCH_A1_SQL_EVIDENCE")
+        if target:
+            with open(target, "w", encoding="utf-8") as handle:
+                json.dump(evidence, handle, indent=2, default=str)
 
 if __name__ == "__main__":
     unittest.main()
