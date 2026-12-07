@@ -3,13 +3,17 @@ package hubclient
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -22,6 +26,7 @@ const (
 	checkInPath           = "/api/v1/agents/check-in"
 	inventoryPath         = "/api/v1/agents/inventory"
 	maxResponseBytes      = 64 << 10
+	maxCAFileBytes        = 64 << 10
 )
 
 type Client struct {
@@ -58,13 +63,41 @@ func (err *ResponseError) Error() string {
 	return fmt.Sprintf("hub returned HTTP status %d", err.StatusCode)
 }
 
+// New returns a client that verifies the hub with the platform's trust store.
 func New(baseURL string) (*Client, error) {
+	return newClient(baseURL, nil)
+}
+
+// NewWithCAFile returns a client that verifies the hub against the CA
+// certificates in caFile instead of the platform trust store. The trust is
+// scoped to this client and process: no system or user store changes, and
+// chain, validity and hostname verification stay on. Use it where the
+// platform verifier ignores SSL_CERT_FILE, as Go does on Windows.
+func NewWithCAFile(baseURL, caFile string) (*Client, error) {
+	parsed, err := validatedBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	if parsed.Scheme != "https" {
+		return nil, errors.New("a CA file requires an HTTPS server URL")
+	}
+	roots, err := loadCAFile(caFile)
+	if err != nil {
+		return nil, err
+	}
+	return newClient(baseURL, roots)
+}
+
+func newClient(baseURL string, roots *x509.CertPool) (*Client, error) {
 	parsed, err := validatedBaseURL(baseURL)
 	if err != nil {
 		return nil, err
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
+	if roots != nil {
+		transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	}
 	return &Client{
 		baseURL: parsed.String(),
 		httpClient: &http.Client{
@@ -181,6 +214,46 @@ func validatedBaseURL(raw string) (*url.URL, error) {
 	parsed.RawQuery = ""
 	parsed.Fragment = ""
 	return parsed, nil
+}
+
+// loadCAFile reads a bounded PEM file holding only CA certificates. Any other
+// PEM block, such as a private key, rejects the file.
+func loadCAFile(path string) (*x509.CertPool, error) {
+	invalid := errors.New("CA file must contain only PEM CA certificates")
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("CA file is unavailable")
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, maxCAFileBytes+1))
+	if err != nil || len(data) > maxCAFileBytes {
+		return nil, errors.New("CA file is unreadable or too large")
+	}
+	pool := x509.NewCertPool()
+	count := 0
+	for rest := data; ; {
+		var block *pem.Block
+		block, rest = pem.Decode(rest)
+		if block == nil {
+			if strings.TrimSpace(string(rest)) != "" {
+				return nil, invalid
+			}
+			break
+		}
+		if block.Type != "CERTIFICATE" {
+			return nil, invalid
+		}
+		certificate, parseErr := x509.ParseCertificate(block.Bytes)
+		if parseErr != nil || !certificate.IsCA || !certificate.BasicConstraintsValid {
+			return nil, invalid
+		}
+		pool.AddCert(certificate)
+		count++
+	}
+	if count == 0 {
+		return nil, invalid
+	}
+	return pool, nil
 }
 
 func isLoopbackHost(host string) bool {
