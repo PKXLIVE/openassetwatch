@@ -68,6 +68,8 @@ async function proxy(request: Request, { params }: { params: Promise<{ operation
     });
     const responseHeaders = new Headers(noStore);
     for (const cookie of upstream.headers.getSetCookie()) responseHeaders.append("Set-Cookie", cookie);
+    // A session that ends or changes hands must not leave the previous operator's pages in the browser cache.
+    if ((operation === "logout" || operation === "login") && upstream.ok) responseHeaders.set("Clear-Site-Data", '"cache"');
     const retryAfter = upstream.headers.get("Retry-After");
     if (upstream.status === 429 && retryAfter && /^\d{1,9}$/.test(retryAfter)) responseHeaders.set("Retry-After", retryAfter);
     if (upstream.status === 204) return new Response(null, { status: 204, headers: responseHeaders });

@@ -38,10 +38,24 @@ const agents = [
 ];
 const report = { data: 'Synthetic read-only loopback fixtures; production Next build and adapter', clock: { cutoff, openedAt: new Date(openedAt).toISOString(), zone: 'UTC' }, widths: [], errors: [], warnings: [], requests: [], checks: [] };
 let origin;
+// Synthetic operator session: the production entry gate admits only a signed-in operator. Fictional, never live.
+const fixtureSession = {
+  account: { operator_id: `opr_${'c'.repeat(32)}`, username: 'fixture-operator', display_name: 'Fixture operator', must_change_password: false },
+  administrator: true, global_permissions: [], sites: sites.map(site => ({ ...site, role: 'reviewer', permissions: [] })), csrf_token: 'fixture-csrf',
+  authenticated_at: '2026-11-30T12:00:00Z', idle_expires_at: '2099-01-01T00:00:00Z', expires_at: '2099-01-01T00:00:00Z',
+};
+const signedIn = req => /(?:^|;\s*)__Host-oaw_session=fixture-session(?:;|$)/.test(req.headers.cookie ?? '');
 const api = createServer((req, res) => {
   report.requests.push({ method: req.method, url: req.url });
-  if (req.method !== 'GET') { res.writeHead(405).end(); return; }
   const url = new URL(req.url, 'http://127.0.0.1');
+  const json = (status, body, headers = {}) => res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers }).end(JSON.stringify(body));
+  if (url.pathname === '/ready') { json(200, { status: 'ready', service: 'openassetwatch-control-tower', schema_state: 'ready' }); return; }
+  if (url.pathname === '/api/v1/auth/session') { signedIn(req) ? json(200, fixtureSession) : json(401, { code: 'authentication_required' }); return; }
+  if (url.pathname === '/api/v1/auth/login-challenge') { json(200, { login_token: 'fixture-challenge', expires_at: '2099-01-01T00:00:00Z' }); return; }
+  if (url.pathname === '/api/v1/auth/login' && req.method === 'POST') {
+    json(200, fixtureSession, { 'Set-Cookie': '__Host-oaw_session=fixture-session; Secure; HttpOnly; SameSite=Strict; Path=/' }); return;
+  }
+  if (req.method !== 'GET') { res.writeHead(405).end(); return; }
   const data = url.pathname === '/api/v1/sites' ? { sites }
     : url.pathname === '/api/v1/agents' ? { agents }
     : url.pathname === '/api/v1/control-tower/assets' ? { assets: [] }
@@ -105,6 +119,13 @@ try {
   const layout = async () => assert.deepEqual(await evaluate('(() => {const r=document.querySelector("dialog.drawer").getBoundingClientRect();return [innerWidth,document.documentElement.scrollWidth<=innerWidth,r.left>=0,r.right<=innerWidth,r.top>=0,r.bottom<=innerHeight]})()'), [report.currentWidth, true, true, true, true, true]);
   const shot = async name => { const { data } = await call('Page.captureScreenshot', { format: 'png' }); await writeFile(join(output, `${report.currentWidth}-${name}.png`), Buffer.from(data, 'base64')); };
   const url = (site, filter, panel = true) => `${origin}/?${new URLSearchParams({ view: 'collectors', site: `site-${site}`, range: '7d', asOf: cutoff, details: '1', ...(filter && { collector: filter }), ...(panel && { panel: '1' }) })}`;
+  // Sign in once through the standalone operator entry; every later page is an admitted workspace.
+  await navigate(`${origin}/`);
+  await waitFor(() => evaluate('Boolean(document.querySelector("main.operator-entry input[name=username]"))'), 'operator sign-in');
+  await evaluate(`(() => { const set = (name, value) => { const input = document.querySelector('input[name=' + name + ']');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value); input.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('username', 'fixture-operator'); set('password', 'fixture-password'); document.querySelector('main.operator-entry button[type=submit]').click(); })()`);
+  await waitFor(() => evaluate('!document.querySelector("main.operator-entry") && document.readyState === "complete"'), 'admitted workspace');
   for (const width of [1280, 390]) {
     report.currentWidth = width;
     await call('Emulation.setDeviceMetricsOverride', { width, height: 844, deviceScaleFactor: 1, mobile: false });
@@ -175,7 +196,8 @@ try {
     report.widths.push(width);
   }
   await delay(350);
-  assert.ok(report.requests.every(request => request.method === 'GET'), 'fixture traffic remains read-only');
+  const writes = report.requests.filter(request => request.method !== 'GET');
+  assert.deepEqual(writes.map(request => `${request.method} ${request.url}`), ['POST /api/v1/auth/login'], 'fixture traffic remains read-only after the one sign-in');
   assert.deepEqual(report.errors, [], 'no console errors, uncaught exceptions or browser log errors');
   report.result = 'PASS';
 } catch (error) {

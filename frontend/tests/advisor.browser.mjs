@@ -101,29 +101,36 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     const sessionCsrf = () => evaluate(`fetch("/api/operator/session", { cache: "no-store" }).then(r => r.json()).then(b => b.csrf_token)`);
     const advisorUrl = (site) => `/workspaces/operations?${new URLSearchParams({ tab: "advisor", site, range: "7d" })}`;
     const answerShown = () => evaluate("!!document.querySelector('.advisor-answer')");
+    const atEntry = () => evaluate("!!document.querySelector('main.operator-entry')");
+    const noWorkspace = async (label) => assert.equal(
+      await evaluate("!!document.querySelector('.advisor-query-form, .sidebar, .account-control, .workspace-site')"), false,
+      `the standalone entry shows no workspace ${label}`);
+    // The session guard re-checks when the page returns to the foreground; a changed session reloads through the entry gate.
+    const markDocument = () => evaluate("window.__oawPreviousDocument = true");
+    const foreground = () => evaluate("document.dispatchEvent(new Event('visibilitychange'))");
+    const reloaded = (label) => waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState === 'complete'"), label);
 
     for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
 
-    // Anonymous: the view asks for a sign-in and the operation refuses without reaching the backend's Advisor.
+    // Anonymous: the requested view shows only the standalone entry and the operation refuses without reaching the Advisor.
     await open(advisorUrl("site-a"));
     await layout(1280, "light");
-    await waitText("An operator session is required.");
-    assert.equal(await evaluate("!!document.querySelector('.advisor-query-form')"), false);
+    await waitFor(atEntry, "standalone entry");
+    await noWorkspace("before sign-in");
     const anonymous = await askFromPage({ question: "What changed?", site_id: "site-a" }, "anything");
     assert.deepEqual([anonymous.status, anonymous.body.code, anonymous.cache], [401, "authentication_required", "no-store"]);
     step("anonymous", { status: anonymous.status, code: anonymous.body.code });
     advisorRequests.length = 0;
     await shot("anonymous-desktop-light");
 
-    // Sign in through the account screen with the keyboard.
-    await open(`/workspaces/settings?${new URLSearchParams({ tab: "account", site: "site-a", range: "7d" })}`);
-    await waitFor(() => evaluate("!!document.querySelector('input[name=username]')"), "sign-in form");
-    await evaluate("document.querySelector('input[name=username]').focus()");
+    // Sign in on the standalone entry with the keyboard; it returns to the requested Advisor view.
+    await waitFor(() => evaluate("!!document.querySelector('main.operator-entry input[name=username]')"), "sign-in form");
+    await evaluate("document.querySelector('main.operator-entry input[name=username]').focus()");
     await call("Input.insertText", { text: "rita" });
     await tab();
     await call("Input.insertText", { text: credentials.rita.password });
     await key("Enter", "Enter", 13);
-    await waitFor(() => evaluate("!document.querySelector('input[name=password]') && document.body.innerText.includes('Rita')"), "signed in");
+    await waitFor(async () => !(await atEntry()) && await evaluate(`location.pathname + location.search === ${JSON.stringify(advisorUrl("site-a"))} && !!document.querySelector('.account-control')`), "signed in at the requested view");
     step("signed-in");
 
     // The selected sensor finding, a question naming a different verified asset of the same site, asked by keyboard.
@@ -200,11 +207,13 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.equal(widened.status, 400);
     step("refusals", { invalidCsrf: [invalidCsrf.status, invalidCsrf.body.code], missingCsrf: [missingCsrf.status, missingCsrf.body.code],
       ungrantedSite: [ungranted.status, ungranted.body.code ?? null], viewerSite: [viewerSite.status, viewerSite.body.code ?? null], widenedBody: widened.status });
-    for (const site of ["site-c", "site-d"]) {
-      await open(advisorUrl(site));
-      await waitText("Access denied for this operation.", `denied ${site}`);
-      assert.equal(await evaluate("!!document.querySelector('.advisor-query-form')"), false);
-    }
+    // A viewer grant opens the site but the Advisor refuses; a site without any grant falls back to the Overview.
+    await open(advisorUrl("site-c"));
+    await waitText("Access denied for this operation.", "denied site-c");
+    assert.equal(await evaluate("!!document.querySelector('.advisor-query-form')"), false);
+    await open(advisorUrl("site-d"));
+    await waitFor(() => evaluate("location.pathname === '/' && !new URL(location.href).searchParams.has('site')"), "ungranted site-d falls back to the Overview");
+    assert.equal(await evaluate("!!document.querySelector('.advisor-query-form')"), false);
     await shot("denied-desktop-light");
 
     // A late reply for the previous site is discarded after a site switch.
@@ -248,8 +257,12 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     await evaluate("window.dispatchEvent(new Event('focus'))");
     await waitText("Access denied for this operation.", "denied after grant change");
     assert.equal(await answerShown(), false);
+    await markDocument();
+    await foreground();
+    await reloaded("reload after grant change");
+    await waitFor(() => evaluate("location.pathname === '/' && !new URL(location.href).searchParams.has('site')"), "revoked site falls back to the Overview");
     await admin.grant(credentials.rita.operator_id, "site-a", "responder");
-    await evaluate("window.dispatchEvent(new Event('focus'))");
+    await open(advisorUrl("site-a"));
     await waitFor(() => evaluate("!!document.querySelector('.advisor-query-form')"), "regranted");
     assert.equal(await evaluate("document.querySelector('.advisor-query-form textarea').value"), "", "a grant change starts a new form");
     step("grant-change-clears");
@@ -264,6 +277,11 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     await evaluate("window.dispatchEvent(new Event('focus'))");
     await waitText("An operator session is required.", "anonymous after sign-out");
     assert.equal(await answerShown(), false);
+    await markDocument();
+    await foreground();
+    await reloaded("reload after sign-out");
+    await waitFor(atEntry, "standalone entry after sign-out elsewhere");
+    await noWorkspace("after sign-out elsewhere");
     step("sign-out-clears");
 
     // Another operator signs in from a second tab: nothing of the previous operator's work survives.
@@ -298,6 +316,11 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.equal(await evaluate(`document.body.innerText.includes(${JSON.stringify(ritaQuestion)})`), false);
     await waitFor(() => findingsRequests.length > loads, "findings reloaded for the new operator");
     await waitFor(async () => (await formState())?.options.includes(sensorFinding), "omar's authorized findings");
+    await markDocument();
+    await foreground();
+    await reloaded("reload through the entry gate after the account switch");
+    await waitFor(async () => (await formState())?.options.includes(sensorFinding), "omar's workspace after reload");
+    assert.equal(await evaluate(`document.body.innerText.includes(${JSON.stringify(ritaQuestion)})`), false);
     step("account-switch-resets", { findingsReloads: findingsRequests.length - loads });
 
     // An administrator demoted with unchanged site grants: the answer given under administrator authority is cleared.
@@ -322,6 +345,10 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.equal((await formState()).finding, "");
     await waitFor(() => findingsRequests.length > loads, "findings reloaded after demotion");
     assert.equal(await evaluate("document.body.innerText.includes('Ada asks about this site')"), false);
+    await markDocument();
+    await foreground();
+    await reloaded("reload through the entry gate after demotion");
+    await waitFor(() => evaluate("!!document.querySelector('.advisor-query-form')"), "reviewer workspace after reload");
     step("demotion-resets", { findingsReloads: findingsRequests.length - loads });
 
     // Overlapping session refreshes: an older read that finishes last never overrides the newer one.

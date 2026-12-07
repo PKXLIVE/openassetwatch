@@ -42,6 +42,7 @@ const panels = await import("../app/panel-families.tsx");
 const tableSkeleton = await import("../app/table-skeleton.tsx");
 const themeSelector = await import("../app/theme-toggle.tsx");
 const operatorSettings = await import("../app/workspaces/operator-settings.tsx");
+const operatorSignIn = await import("../app/operator-signin.tsx");
 const advisorAnswer = await import("../app/advisor-answer.tsx");
 hooks.deregister();
 
@@ -138,4 +139,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   server.once("listening", () => console.log(`Synthetic fixture at http://127.0.0.1:${server.address().port}`));
 }
 
-export { advisorAnswer, findings, h, operatorSettings, panels, renderToStaticMarkup, scope, startFixture, tableSkeleton, themeSelector };
+export { advisorAnswer, findings, h, operatorSettings, operatorSignIn, panels, renderToStaticMarkup, scope, startFixture, tableSkeleton, themeSelector };
