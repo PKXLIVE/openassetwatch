@@ -562,6 +562,182 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
             ).scalar_one()
         self.assertEqual(final_state, "completed")
 
+    @staticmethod
+    def _windows_registry_payload(
+        *,
+        now: datetime,
+        batch_id: str,
+        records: tuple[tuple[str, str, str, str], ...],
+    ) -> EndpointInventoryRequest:
+        components = [
+            {
+                "component_type": "application",
+                "ecosystem": "generic",
+                "name": name,
+                "version": version,
+                "vendor": "Fictional Vendor",
+                "package_manager": "windows-registry",
+                "install_scope": "system",
+                "collection_source_id": f"windows-uninstall-{view}",
+                "source_record_id": record_id,
+                "evidence_method": "windows-uninstall-registry",
+                "observed_at": now.isoformat(),
+                "confidence": 0.9,
+            }
+            for view, record_id, name, version in records
+        ]
+        return EndpointInventoryRequest.model_validate(
+            {
+                "schema_version": "oaw.endpoint-inventory.v1",
+                "inventory_batch_id": batch_id,
+                "observed_at": now.isoformat(),
+                "inventory_mode": "complete",
+                "agent_version": "0.1.0",
+                "platform": "windows",
+                "architecture": "amd64",
+                "software_sources": [
+                    {
+                        "source_id": f"windows-uninstall-{view}",
+                        "platform": "windows",
+                        "status": "partial",
+                        "observed_at": now.isoformat(),
+                        "record_count": sum(1 for r in records if r[0] == view),
+                        "truncated": False,
+                        "limitations": ["machine-scope-only"],
+                    }
+                    for view in ("32", "64")
+                ],
+                "assets": [
+                    {
+                        "asset_id": "windows-registry-host",
+                        "hostname": "windows-registry-host.example.test",
+                        "os": "Fictional Windows 1",
+                        "platform": "windows",
+                        "architecture": "amd64",
+                        "components": components,
+                    }
+                ],
+            }
+        )
+
+    def test_windows_registry_views_persist_every_record_without_collision_loss(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        endpoint_context, _ = self._provision_bound_sources(now)
+        records = (
+            ("32", "{RUNTIME-32}", "Fictional Runtime", "14.40.1"),
+            ("64", "{RUNTIME-64}", "Fictional Runtime", "14.40.1"),
+            ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1"),
+            ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0"),
+            ("64", "{EDITOR-64}", "Fictional Editor", "2.49.0"),
+        )
+        envelope = endpoint_envelope(
+            payload=self._windows_registry_payload(
+                now=now, batch_id="windows-registry-0001", records=records
+            ),
+            context=endpoint_context,
+            received_at=now,
+        )
+        accepted = ingest(envelope)
+        main._run_canonical_inventory_evaluation(
+            canonical_collection_id=accepted.canonical_collection_id
+        )
+
+        component_store = SqlComponentStore()
+        items = component_store.list_components(
+            site_id="site-canonical-a", asset_id="windows-registry-host", active=None
+        )["items"]
+        self.assertEqual(
+            sorted((item["name"], item["version"]) for item in items),
+            [
+                ("Fictional Editor", "2.49.0"),
+                ("Fictional Runtime", "14.40.1"),
+                ("Fictional Toolkit", "10.2.0"),
+                ("Fictional Toolkit", "9.8.1"),
+            ],
+        )
+        runtime = next(item for item in items if item["name"] == "Fictional Runtime")
+        self.assertEqual(
+            sorted(source["collection_source_id"] for source in runtime["collection_sources"]),
+            ["windows-uninstall-32", "windows-uninstall-64"],
+        )
+        with self.database_engine.connect() as connection:
+            state = connection.execute(
+                text(
+                    "SELECT evaluation_state FROM canonical_inventory_collections "
+                    "WHERE canonical_collection_id=:collection_id"
+                ),
+                {"collection_id": accepted.canonical_collection_id},
+            ).scalar_one()
+            source_counts = dict(
+                connection.execute(
+                    text(
+                        "SELECT collection_source_id, record_count "
+                        "FROM component_collection_sources "
+                        "WHERE asset_id='windows-registry-host'"
+                    )
+                ).all()
+            )
+            presence = int(
+                connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM component_source_presence "
+                        "WHERE asset_id='windows-registry-host' AND active"
+                    )
+                ).scalar_one()
+            )
+            counts_before = {
+                table: int(connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one())
+                for table in (
+                    "asset_components",
+                    "component_source_snapshots",
+                    "component_source_presence",
+                    "asset_component_history",
+                )
+            }
+        self.assertEqual(state, "completed")
+        self.assertEqual(
+            source_counts, {"windows-uninstall-32": 2, "windows-uninstall-64": 3}
+        )
+        self.assertEqual(presence, 5)
+
+        replay = ingest(envelope)
+        self.assertEqual(replay.status, "duplicate")
+        with self.database_engine.connect() as connection:
+            counts_after = {
+                table: int(connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one())
+                for table in counts_before
+            }
+        self.assertEqual(counts_after, counts_before)
+
+        later = now + timedelta(seconds=1)
+        repeated = ingest(
+            endpoint_envelope(
+                payload=self._windows_registry_payload(
+                    now=later,
+                    batch_id="windows-registry-0002",
+                    records=tuple(reversed(records)),
+                ),
+                context=endpoint_context,
+                received_at=later,
+            )
+        )
+        main._run_canonical_inventory_evaluation(
+            canonical_collection_id=repeated.canonical_collection_id
+        )
+        repeated_items = component_store.list_components(
+            site_id="site-canonical-a", asset_id="windows-registry-host", active=None
+        )["items"]
+        self.assertEqual(
+            sorted(item["component_id"] for item in repeated_items),
+            sorted(item["component_id"] for item in items),
+        )
+        self.assertEqual(
+            component_store.list_components(
+                site_id="site-canonical-b", asset_id="windows-registry-host", active=None
+            )["items"],
+            [],
+        )
+
     def test_native_source_lifecycle_preserves_history_and_resolves_risk(self) -> None:
         now = datetime.now(timezone.utc).replace(microsecond=0)
         endpoint_context, _ = self._provision_bound_sources(now)

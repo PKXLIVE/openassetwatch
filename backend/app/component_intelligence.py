@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import quote, unquote, urlsplit
@@ -20,6 +20,11 @@ MAX_COMPONENT_EVIDENCE_IDS = 16
 MAX_COMPONENT_FUTURE_SKEW = timedelta(minutes=5)
 DEFAULT_COMPONENT_FRESH_HOURS = 72
 DEFAULT_COMPONENT_STALE_HOURS = 24 * 30
+# Registry views report what is installed, not separate installations: the same
+# product and version seen in both views is one component present in both.
+WINDOWS_REGISTRY_COLLECTION_SOURCES = frozenset(
+    {"windows-uninstall-32", "windows-uninstall-64"}
+)
 
 ComponentType = Literal[
     "application",
@@ -200,9 +205,15 @@ class NormalizedComponent:
     source_record_id: str | None = None
     evidence_method: str | None = None
     model_version: str = COMPONENT_MODEL_VERSION
+    # Every native source record this component accounts for, as
+    # (collection_source_id, source_record_id, evidence_method, record_count).
+    # Projection-only: persisted rows and history snapshots are unchanged.
+    source_records: tuple[tuple[str, str, str, int], ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data.pop("source_records")
+        return data
 
 
 @dataclass(frozen=True)
@@ -585,6 +596,7 @@ def _normalized_component(
     default_observed_at: Any,
     default_confidence: float,
     inventory_complete: bool,
+    identity_variant: str | None = None,
 ) -> NormalizedComponent | None:
     raw_purl = entry.get("purl") or entry.get("package_url")
     parsed_purl = parse_purl(raw_purl)
@@ -693,6 +705,8 @@ def _normalized_component(
             normalized_name,
         )
     )
+    if identity_variant is not None:
+        identity = "\x1f".join((identity, "installed-version", identity_variant))
     evidence_ids = _evidence_ids(
         entry,
         site_id=site_id,
@@ -918,9 +932,11 @@ def normalize_components_for_asset(
     )
     inventory_complete = complete_requested and direct_source
     default_confidence = _confidence(payload.get("confidence"), default=0.8)
-    components: dict[str, NormalizedComponent] = {}
-    for entry in _component_entries(asset):
-        component = _normalized_component(
+
+    def normalize(
+        entry: Mapping[str, Any], identity_variant: str | None = None
+    ) -> NormalizedComponent | None:
+        return _normalized_component(
             entry,
             site_id=site_id,
             asset_id=asset_id,
@@ -935,21 +951,147 @@ def normalize_components_for_asset(
             ),
             default_confidence=default_confidence,
             inventory_complete=inventory_complete,
+            identity_variant=identity_variant,
         )
+
+    components: dict[str, NormalizedComponent] = {}
+    native_groups: dict[str, list[tuple[Mapping[str, Any], NormalizedComponent]]] = {}
+    for entry in _component_entries(asset):
+        component = normalize(entry)
         if component is None:
             continue
-        existing = components.get(component.component_id)
-        if existing is None or (
-            component.observed_at,
-            component.confidence,
-            component.evidence_ids,
-        ) > (
-            existing.observed_at,
-            existing.confidence,
-            existing.evidence_ids,
-        ):
-            components[component.component_id] = component
+        if component.collection_source_id:
+            native_groups.setdefault(component.component_id, []).append(
+                (entry, component)
+            )
+            continue
+        _keep_preferred(components, component)
+    for group in native_groups.values():
+        for component in _resolve_native_group(group, normalize=normalize):
+            _keep_preferred(components, component)
     return tuple(components.values())
+
+
+def _keep_preferred(
+    components: dict[str, NormalizedComponent],
+    component: NormalizedComponent,
+) -> None:
+    existing = components.get(component.component_id)
+    if existing is None or _preference(component) > _preference(existing):
+        components[component.component_id] = component
+
+
+def _preference(component: NormalizedComponent) -> tuple[Any, ...]:
+    return (component.observed_at, component.confidence, component.evidence_ids)
+
+
+def _resolve_native_group(
+    group: Sequence[tuple[Mapping[str, Any], NormalizedComponent]],
+    *,
+    normalize: Any,
+) -> list[NormalizedComponent]:
+    """Resolve native records that share one base component identity.
+
+    Records with the same version are one observation, present in every source
+    that reported it. Concurrent Windows registry installs of different
+    versions stay distinct: the highest version keeps the base identity, and
+    each other version receives an additive version-qualified identity. Other
+    platforms keep their established single-component behavior, so a
+    multi-version collision there still fails closed at source accounting.
+    """
+
+    by_version: dict[str, list[tuple[Mapping[str, Any], NormalizedComponent]]] = {}
+    for entry, component in group:
+        by_version.setdefault((component.version or "").casefold(), []).append(
+            (entry, component)
+        )
+    windows = all(
+        component.collection_source_id in WINDOWS_REGISTRY_COLLECTION_SOURCES
+        for _, component in group
+    )
+    if len(by_version) == 1 or not windows:
+        return [_merge_equivalent([c for _, c in members]) for members in by_version.values()]
+    base_version = _highest_version(group[0][1].ecosystem, by_version)
+    resolved: list[NormalizedComponent] = []
+    for version, members in by_version.items():
+        if version == base_version:
+            resolved.append(_merge_equivalent([c for _, c in members]))
+            continue
+        variants = [normalize(entry, version) for entry, _ in members]
+        resolved.append(_merge_equivalent([c for c in variants if c is not None]))
+    return resolved
+
+
+def _merge_equivalent(members: Sequence[NormalizedComponent]) -> NormalizedComponent:
+    winner = max(members, key=_preference)
+    by_source: dict[str, list[NormalizedComponent]] = {}
+    for member in members:
+        by_source.setdefault(str(member.collection_source_id), []).append(member)
+    records = []
+    for collection_source_id in sorted(by_source):
+        representative = min(
+            by_source[collection_source_id], key=lambda item: str(item.source_record_id)
+        )
+        records.append(
+            (
+                collection_source_id,
+                str(representative.source_record_id),
+                str(representative.evidence_method),
+                len(by_source[collection_source_id]),
+            )
+        )
+    return replace(winner, source_records=tuple(records))
+
+
+def _highest_version(ecosystem: str, versions: Mapping[str, Any]) -> str:
+    from .version_intelligence import compare_versions
+
+    candidates = sorted(versions)
+    best = candidates[0]
+    for candidate in candidates[1:]:
+        comparison = compare_versions(ecosystem, candidate, best)
+        if comparison.status != "supported" or comparison.order is None:
+            return candidates[-1]
+        if comparison.order > 0:
+            best = candidate
+    return best
+
+
+def native_source_records(
+    component: NormalizedComponent,
+) -> tuple[tuple[str, str, str, int], ...]:
+    """Return the native source records a component accounts for."""
+
+    if component.source_records:
+        return component.source_records
+    if not component.collection_source_id:
+        return ()
+    return (
+        (
+            component.collection_source_id,
+            str(component.source_record_id),
+            str(component.evidence_method),
+            1,
+        ),
+    )
+
+
+def native_source_record_accounting(
+    components: Sequence[NormalizedComponent],
+) -> dict[tuple[str, str, str, str], int]:
+    """Count source records represented per (site, asset, agent, source) scope."""
+
+    accounting: dict[tuple[str, str, str, str], int] = {}
+    for component in components:
+        for collection_source_id, _, _, count in native_source_records(component):
+            scope = (
+                component.site_id,
+                component.asset_id,
+                component.source_id,
+                collection_source_id,
+            )
+            accounting[scope] = accounting.get(scope, 0) + count
+    return accounting
 
 
 def complete_component_inventory_scope(

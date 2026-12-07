@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Sequence
 
@@ -13,6 +14,8 @@ from .component_intelligence import (
     MAX_COMPONENTS_PER_ASSET,
     ComponentSourceSnapshot,
     NormalizedComponent,
+    native_source_record_accounting,
+    native_source_records,
 )
 
 
@@ -929,40 +932,45 @@ def persist_authenticated_endpoint_source_presence(
         snapshots_by_scope[scope] = snapshot
 
     observed_by_source: dict[tuple[str, str, str, str], set[str]] = {}
+    presence: list[tuple[NormalizedComponent, tuple[str, str, str, str]]] = []
     for component in components:
-        if not component.collection_source_id:
-            continue
-        scope = (
-            component.site_id,
-            component.asset_id,
-            component.source_id,
-            component.collection_source_id,
-        )
-        snapshot = snapshots_by_scope.get(scope)
-        if snapshot is None:
-            raise ValueError("native component lacks a validated source snapshot")
-        observed_by_source.setdefault(scope, set()).add(component.component_id)
+        for collection_source_id, record_id, method, _ in native_source_records(component):
+            scope = (
+                component.site_id,
+                component.asset_id,
+                component.source_id,
+                collection_source_id,
+            )
+            if scope not in snapshots_by_scope:
+                raise ValueError("native component lacks a validated source snapshot")
+            observed_by_source.setdefault(scope, set()).add(component.component_id)
+            presence.append(
+                (
+                    replace(
+                        component,
+                        collection_source_id=collection_source_id,
+                        source_record_id=record_id,
+                        evidence_method=method,
+                    ),
+                    scope,
+                )
+            )
+    # Every reported source record must be represented, once, by a retained
+    # component: equivalent duplicates count toward the component they merged
+    # into, so only genuinely unaccounted records fail the projection.
+    accounted = native_source_record_accounting(components)
     for scope, snapshot in snapshots_by_scope.items():
-        observed_count = len(observed_by_source.get(scope, set()))
-        if observed_count != snapshot.record_count:
+        if accounted.get(scope, 0) != snapshot.record_count:
             raise ValueError("native source snapshot record count mismatch")
-        if snapshot.collection_status in {"failed", "unsupported"} and observed_count:
+        if snapshot.collection_status in {"failed", "unsupported"} and observed_by_source.get(scope):
             raise ValueError("failed native source cannot report component presence")
 
     for snapshot in source_snapshots:
         _persist_source_snapshot(connection, snapshot)
-    for component in components:
-        if not component.collection_source_id:
-            continue
-        scope = (
-            component.site_id,
-            component.asset_id,
-            component.source_id,
-            component.collection_source_id,
-        )
+    for source_component, scope in presence:
         _upsert_source_presence(
             connection,
-            component=component,
+            component=source_component,
             snapshot=snapshots_by_scope[scope],
         )
     removed = 0

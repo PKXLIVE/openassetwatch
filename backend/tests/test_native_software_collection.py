@@ -9,6 +9,7 @@ from pydantic import ValidationError
 from app.component_intelligence import (
     ComponentSourceSnapshot,
     component_source_snapshots_for_asset,
+    native_source_record_accounting,
     normalize_components_for_asset,
 )
 from app.component_store import _apply_complete_source_snapshot
@@ -286,6 +287,166 @@ class NativeSoftwareNormalizationTests(unittest.TestCase):
 
         self.assertEqual(len(components), 2_000)
         self.assertEqual(snapshots[0].record_count, 2_000)
+
+
+def windows_registry_payload(
+    records: tuple[tuple[str, str, str, str], ...],
+) -> dict[str, object]:
+    """Build a two-view Windows payload from (view, record id, name, version)."""
+
+    components = [
+        {
+            "component_type": "application",
+            "ecosystem": "generic",
+            "name": name,
+            "version": version,
+            "vendor": "Fictional Vendor",
+            "package_manager": "windows-registry",
+            "install_scope": "system",
+            "collection_source_id": f"windows-uninstall-{view}",
+            "source_record_id": record_id,
+            "evidence_method": "windows-uninstall-registry",
+            "observed_at": NOW.isoformat(),
+            "confidence": 0.9,
+        }
+        for view, record_id, name, version in records
+    ]
+    sources = [
+        {
+            "source_id": f"windows-uninstall-{view}",
+            "platform": "windows",
+            "status": "partial",
+            "observed_at": NOW.isoformat(),
+            "record_count": sum(1 for record in records if record[0] == view),
+            "truncated": False,
+            "limitations": ["machine-scope-only"],
+        }
+        for view in ("32", "64")
+    ]
+    return {
+        "schema_version": "oaw.endpoint-inventory.v1",
+        "inventory_batch_id": "batch_windows_registry_0001",
+        "observed_at": NOW.isoformat(),
+        "inventory_mode": "complete",
+        "platform": "windows",
+        "software_sources": sources,
+        "assets": [{"asset_id": "asset-fictional", "components": components}],
+    }
+
+
+class NativeWindowsRegistryIdentityTests(NativeSoftwareNormalizationTests):
+    def _normalize(self, payload: dict[str, object]):
+        request = EndpointInventoryRequest.model_validate(payload)
+        asset, canonical_payload = self._asset_payload(request)
+        components = normalize_components_for_asset(
+            asset=asset,
+            payload=canonical_payload,
+            received_at=NOW,
+            source_authenticated=True,
+        )
+        snapshots = component_source_snapshots_for_asset(
+            asset=asset,
+            payload=canonical_payload,
+            received_at=NOW,
+            source_authenticated=True,
+            canonical_collection_id=COLLECTION_ID,
+        )
+        return components, snapshots
+
+    def _assert_fully_accounted(self, components, snapshots) -> None:
+        accounting = native_source_record_accounting(components)
+        for snapshot in snapshots:
+            scope = (
+                snapshot.site_id,
+                snapshot.asset_id,
+                snapshot.agent_source_id,
+                snapshot.collection_source_id,
+            )
+            self.assertEqual(accounting.get(scope, 0), snapshot.record_count, scope)
+
+    def test_equivalent_record_in_both_registry_views_is_one_component_in_both(self) -> None:
+        components, snapshots = self._normalize(
+            windows_registry_payload(
+                (
+                    ("32", "{A-32}", "Fictional Runtime", "14.40.1"),
+                    ("64", "{A-64}", "Fictional Runtime", "14.40.1"),
+                )
+            )
+        )
+        self.assertEqual(len(components), 1)
+        sources = {record[0] for record in components[0].source_records}
+        self.assertEqual(sources, {"windows-uninstall-32", "windows-uninstall-64"})
+        self._assert_fully_accounted(components, snapshots)
+
+    def test_distinct_versions_stay_distinct_and_highest_keeps_base_identity(self) -> None:
+        single, _ = self._normalize(
+            windows_registry_payload((("64", "{B-64}", "Fictional Toolkit", "10.2.0"),))
+        )
+        components, snapshots = self._normalize(
+            windows_registry_payload(
+                (
+                    ("32", "{B-32}", "Fictional Toolkit", "9.8.1"),
+                    ("64", "{B-64}", "Fictional Toolkit", "10.2.0"),
+                )
+            )
+        )
+        # Pinned from the pre-correction normalizer: a single Windows install keeps its ID.
+        self.assertEqual(single[0].component_id, "cmp_950a5c0da60929adf3d59265c913168e")
+        by_version = {component.version: component for component in components}
+        self.assertEqual(set(by_version), {"9.8.1", "10.2.0"})
+        self.assertNotEqual(
+            by_version["9.8.1"].component_id, by_version["10.2.0"].component_id
+        )
+        self.assertEqual(by_version["10.2.0"].component_id, single[0].component_id)
+        self._assert_fully_accounted(components, snapshots)
+
+    def test_architecture_specific_installations_remain_distinct(self) -> None:
+        components, snapshots = self._normalize(
+            windows_registry_payload(
+                (
+                    ("32", "{C-32}", "Fictional Redistributable (x86)", "14.40.1"),
+                    ("64", "{C-64}", "Fictional Redistributable (x64)", "14.40.1"),
+                )
+            )
+        )
+        self.assertEqual(len({component.component_id for component in components}), 2)
+        self._assert_fully_accounted(components, snapshots)
+
+    def test_mixed_duplicates_versions_and_unique_records_are_fully_accounted(self) -> None:
+        records = (
+            ("32", "{D-32}", "Fictional Runtime", "14.40.1"),
+            ("64", "{D-64}", "Fictional Runtime", "14.40.1"),
+            ("64", "{D-64-B}", "fictional  runtime", "14.40.1"),
+            ("32", "{E-32}", "Fictional Toolkit", "9.8.1"),
+            ("64", "{E-64}", "Fictional Toolkit", "10.2.0"),
+            ("64", "{F-64}", "Fictional Editor", "2.49.0"),
+            ("32", "{G-32}", "Fictional Viewer", ""),
+        )
+        components, snapshots = self._normalize(windows_registry_payload(records))
+        self.assertEqual(len(components), 5)
+        self._assert_fully_accounted(components, snapshots)
+        reordered, _ = self._normalize(windows_registry_payload(tuple(reversed(records))))
+        self.assertEqual(
+            sorted((c.component_id, c.version, c.source_records) for c in reordered),
+            sorted((c.component_id, c.version, c.source_records) for c in components),
+        )
+
+    def test_non_windows_native_identity_and_fail_closed_collision_are_unchanged(self) -> None:
+        components, snapshots = self._normalize(endpoint_payload())
+        # Pinned from the pre-correction normalizer: non-Windows IDs must not move.
+        self.assertEqual(components[0].component_id, "cmp_85e182fff966584b523f9f836790da18")
+        self._assert_fully_accounted(components, snapshots)
+
+        collision = endpoint_payload()
+        prototype = collision["assets"][0]["components"][0]
+        collision["assets"][0]["components"].append(
+            {**prototype, "version": "1:2.4-1", "source_record_id": "fictional-package:i386"}
+        )
+        collision["software_sources"][0]["record_count"] = 2
+        components, snapshots = self._normalize(collision)
+        self.assertEqual(len(components), 1)
+        accounting = native_source_record_accounting(components)
+        self.assertLess(sum(accounting.values()), snapshots[0].record_count)
 
 
 class _Result:
