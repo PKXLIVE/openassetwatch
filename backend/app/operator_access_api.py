@@ -266,6 +266,77 @@ def operator_read_held(request: Request) -> None:
     raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
 
 
+def mark_protected_request(request: Request) -> None:
+    """Route dependency: every response, body validation errors included, is sent with no-store."""
+
+    _protected_read(request)
+
+
+def _site_entitlement(context: dict[str, Any], permission: str, site_id: str) -> None:
+    """Refuse unless the session holds ``permission`` on ``site_id``.
+
+    An administrator holds every global permission on every existing site. A
+    site the operator cannot see is refused exactly like an unknown one.
+    """
+
+    if context["administrator"]:
+        _administrator(context, permission)
+        visible = _call(lambda: _store().view_sites(context["operator_id"], True))
+        if not any(site["site_id"] == site_id for site in visible):
+            raise OperatorAccessError(404, None, "site not found")
+        return
+    grants = _call(lambda: _store().view_sites(context["operator_id"], False))
+    role = next((site["role"] for site in grants if site["site_id"] == site_id), None)
+    if role is None:
+        raise OperatorAccessError(404, None, "site not found")
+    if permission not in site_permissions(role):
+        raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
+
+
+def operator_site_post(request: Request, permission: str, site_id: str | None) -> dict[str, Any]:
+    """A POST on exactly one site: one operator session, a trusted origin, the session's CSRF token,
+    and ``permission`` on ``site_id``. The administrative token is never a credential, and an
+    administrator must also name one site. Returns the session context with ``site_id``.
+    """
+
+    _protected_read(request)
+    context = _session_post(request)
+    if not site_id:
+        raise OperatorAccessError(400, "site_required", "select exactly one site")
+    _site_entitlement(context, permission, site_id)
+    return {**context, "site_id": site_id}
+
+
+def operator_site_reconfirm(request: Request, context: dict[str, Any], permission: str) -> None:
+    """Check again, just before disclosure, that the same session still holds ``permission`` on the site
+    with the same authority it was prepared under: an answer built with administrator reads is never
+    disclosed to an operator who has since lost that role.
+
+    Each check is its own short transaction, so no lock is held while an answer is prepared.
+    """
+
+    current = _session(request)
+    if ((current["operator_id"], current.get("session_id"), bool(current["administrator"]))
+            != (context["operator_id"], context.get("session_id"), bool(context["administrator"]))):
+        raise OperatorAccessError(401, "session_expired", "the session has ended; sign in again")
+    _site_entitlement(current, permission, context["site_id"])
+
+
+def record_site_action(request: Request, context: dict[str, Any], *, event_type: str, outcome: str,
+                       reason: str) -> None:
+    """Audit the authenticated operator and site of a site-scoped action."""
+
+    _call(lambda: _store().record_event(event_type=event_type, outcome=outcome, operator_id=context["operator_id"],
+                                        site_id=context["site_id"], client_address=_client(request),
+                                        reason=reason[:500]))
+
+
+def operator_site_done(context: dict[str, Any]) -> None:
+    """Count a successful site-scoped action as session activity."""
+
+    _activity(context)
+
+
 def _admin_read(request: Request, permission: str = "operators.manage") -> dict[str, Any]:
     _single_principal(request)
     context = _session(request)

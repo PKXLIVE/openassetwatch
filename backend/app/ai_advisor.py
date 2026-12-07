@@ -49,6 +49,9 @@ MAX_LOCAL_PROVIDER_TIMEOUT_SECONDS = 90.0
 STALE_SENSOR_MINUTES = 90
 AGING_DATA_MINUTES = 60
 STALE_DATA_MINUTES = 24 * 60
+NO_SCOPED_EVIDENCE = (
+    "No evidence was recorded in the selected scope, so this answer cannot confirm or rule out any condition."
+)
 AI_PROVIDER_ENV = "OPENASSETWATCH_AI_PROVIDER"
 AI_EXTERNAL_ENABLED_ENV = "OPENASSETWATCH_AI_EXTERNAL_ENABLED"
 AI_BASE_URL_ENV = "OPENASSETWATCH_AI_BASE_URL"
@@ -86,6 +89,8 @@ class AdvisorQueryRequest(StrictModel):
     question: str = Field(..., min_length=3, max_length=500)
     site_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
     asset_id: str | None = Field(default=None, min_length=1, max_length=160)
+    # One finding, for a question about it; an asset can carry several findings.
+    finding_id: str | None = Field(default=None, pattern=r"^fnd_[0-9a-f]{32}$")
 
 
 class ProviderStatusResponse(StrictModel):
@@ -921,6 +926,11 @@ class ReadOnlyHubTools:
 
     def _project_kev_status(self, item: dict[str, Any]) -> dict[str, Any]:
         active = item.get("active_catalog") if isinstance(item.get("active_catalog"), dict) else {}
+
+        def count(key: str) -> int | None:
+            # Catalog-wide counts span every site; a site-scoped caller omits them.
+            return int(item.get(key) or 0) if key in item else None
+
         return {
             "status": _text(item.get("status"), limit=40) or "KEV data unavailable",
             "source_id": _text(item.get("source_id"), limit=64) or "cisa-kev-official",
@@ -929,8 +939,8 @@ class ReadOnlyHubTools:
             "catalog_import_id": _text(active.get("import_id"), limit=80) or None,
             "catalog_date_released": _datetime(active.get("catalog_date_released")),
             "payload_sha256": _text(active.get("payload_sha256"), limit=64) or None,
-            "current_factor_count": int(item.get("current_factor_count") or 0),
-            "current_match_count": int(item.get("current_match_count") or 0),
+            "current_factor_count": count("current_factor_count"),
+            "current_match_count": count("current_match_count"),
             "authority": "signed-cisa-kev-catalog",
         }
 
@@ -2612,10 +2622,12 @@ def build_tool_context(
     question: str,
     site_id: str | None,
     asset_id: str | None,
+    finding_id: str | None = None,
 ) -> tuple[dict[str, Any], list[str], list[EvidenceItem]]:
     selected = select_tools(question)
     results = {name: tools.run(name, site_id=site_id, asset_id=asset_id) for name in selected}
-    priority_ids: list[str] = []
+    # A selected finding is cited before anything else.
+    priority_ids: list[str] = [f"finding:{finding_id}"] if finding_id else []
     for tool_name in (
         "vulnerable_components",
         "known_exploited_matches",
@@ -2643,9 +2655,9 @@ def build_tool_context(
         "vulnerability_risk_contribution",
         {},
     ).get("items", [])[:8]:
-        finding_id = item.get("finding_id")
-        if isinstance(finding_id, str):
-            priority_ids.append(f"finding:{finding_id}")
+        contribution_finding_id = item.get("finding_id")
+        if isinstance(contribution_finding_id, str):
+            priority_ids.append(f"finding:{contribution_finding_id}")
         risk = item.get("risk")
         if isinstance(risk, dict):
             risk_evidence_id = _asset_risk_evidence_id(
@@ -2673,7 +2685,7 @@ def build_tool_context(
         "evidence": [item.model_dump(mode="json") for item in evidence],
         "data_as_of": tools.data_as_of(site_id=site_id),
         "data_state": tools.data_state(site_id=site_id),
-        "scope": {"site_id": site_id, "asset_id": asset_id},
+        "scope": {"site_id": site_id, "asset_id": asset_id, "finding_id": finding_id},
     }
     return context, selected, evidence
 
@@ -2712,7 +2724,33 @@ class DeterministicDemoProvider:
             return matches[:8]
 
         actions = ["Review the cited OpenAssetWatch evidence before making configuration or remediation decisions."]
-        if "sensor" in text or "checking in" in text or "stopped" in text:
+        selected_finding_id = (context.get("scope") or {}).get("finding_id")
+        selected_finding = next(
+            (
+                item
+                for item in evidence
+                if selected_finding_id
+                and item.get("finding_id") == selected_finding_id
+                and item.get("evidence_type") == "deterministic_finding"
+            ),
+            None,
+        )
+        if selected_finding is not None:
+            answer = (
+                f"The deterministic findings engine recorded {selected_finding['summary']} "
+                "The cited evidence for its subject is listed with this answer."
+            )
+            related = [
+                item_id
+                for item_id in matching_evidence(
+                    asset_ids={selected_finding["asset_id"]} if selected_finding.get("asset_id") else None,
+                    site_id=selected_finding.get("site_id"),
+                )
+                if item_id != selected_finding["evidence_id"]
+            ]
+            evidence_ids = [selected_finding["evidence_id"], *related][:8]
+            actions.append("Confirm the selected finding against its cited evidence before planning remediation.")
+        elif "sensor" in text or "checking in" in text or "stopped" in text:
             sensors = results.get("sensor_health", {}).get("items", [])
             stale = [sensor for sensor in sensors if sensor["sensor_status"] in {"stale", "never-seen"}]
             answer = (
@@ -3308,9 +3346,18 @@ def run_advisor(
     request: AdvisorQueryRequest,
     tools: ReadOnlyHubTools,
     config: ProviderConfig | None = None,
+    provider: AdvisorProvider | None = None,
 ) -> AdvisorResponse:
+    """Answer ``request`` from ``tools``.
+
+    ``provider`` replaces the configured provider, so a caller can require the
+    deterministic local provider whatever the environment configures.
+    """
+
     resolved_asset_id = request.asset_id
-    if not resolved_asset_id:
+    # An explicit finding is authoritative: its own asset (or none, for a sensor or
+    # site finding) is the scope, and no asset is inferred from the question text.
+    if not resolved_asset_id and not request.finding_id:
         question_text = request.question.lower()
         inferred: list[tuple[str, str]] = []
         for asset in tools.assets:
@@ -3345,8 +3392,9 @@ def run_advisor(
         question=request.question,
         site_id=request.site_id,
         asset_id=resolved_asset_id,
+        finding_id=request.finding_id,
     )
-    provider = configured_provider(config)
+    provider = provider or configured_provider(config)
     generated = provider.generate(question=request.question, context=context)
     evidence_by_id = {item.evidence_id: item for item in evidence}
     unknown_evidence_ids = [item_id for item_id in generated.evidence_ids if item_id not in evidence_by_id]
@@ -3354,11 +3402,14 @@ def run_advisor(
         raise ProviderOutputError("AI provider returned unknown evidence references")
     selected_evidence = [evidence_by_id[item_id] for item_id in dict.fromkeys(generated.evidence_ids)]
     warnings = list(generated.warnings)
+    limitations = list(generated.limitations)
     confidence = generated.confidence
     if not selected_evidence:
         confidence = min(confidence, 0.35)
         if "No supporting evidence items were available for this answer." not in warnings:
             warnings.append("No supporting evidence items were available for this answer.")
+        if not evidence and NO_SCOPED_EVIDENCE not in limitations:
+            limitations.append(NO_SCOPED_EVIDENCE)
     return AdvisorResponse(
         run_id=str(uuid4()),
         answer=generated.answer,
@@ -3374,5 +3425,5 @@ def run_advisor(
         data_state=tools.data_state(site_id=request.site_id),
         tools_used=tool_names,
         warnings=warnings,
-        limitations=generated.limitations,
+        limitations=limitations,
     )

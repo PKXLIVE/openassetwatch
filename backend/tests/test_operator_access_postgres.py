@@ -1205,7 +1205,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
     PIPELINE_SITES = {"site-a": ("host-a", (("fictional-native-library", "1.5.0"), ("fictional-native-helper", "3.0.0"))),
                       "site-b": ("host-b", (("fictional-native-library", "1.5.0"),))}
 
-    def seed_pipeline(self) -> dict[str, Any]:
+    def seed_pipeline(self, sites: dict[str, tuple[Any, Any]] | None = None) -> dict[str, Any]:
         """Two sites with real data: bound agents, check-ins, inventory, components, matches, findings and risk.
 
         Everything goes through the production write path: enrollment and
@@ -1225,32 +1225,35 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                                                       "synthetic-native-software-advisory-catalog.json"))
         SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
         seeded: dict[str, Any] = {"now": now, "agents": {}}
-        for site, (host, packages) in self.PIPELINE_SITES.items():
+        for site, (host, packages) in (sites or self.PIPELINE_SITES).items():
+            hosts = (host,) if isinstance(host, str) else tuple(host)
             credential = self.issue_agent_credential(site)
             context = authenticate_agent_request(provided_token=credential)
             seeded["agents"][site] = context.agent_id
             record_authenticated_agent_checkin(context=context, received_at=now, payload={
-                "agent_version": "0.1.0", "platform": "linux", "architecture": "amd64", "hostname": host,
+                "agent_version": "0.1.0", "platform": "linux", "architecture": "amd64", "hostname": hosts[0],
                 "health": "healthy", "observed_at": now.isoformat()})
-            payload = EndpointInventoryRequest.model_validate({
-                "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": f"batch-{site}",
-                "observed_at": now.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
-                "platform": "linux", "architecture": "amd64",
-                "software_sources": [{"source_id": "linux-dpkg", "platform": "linux", "status": "complete",
-                                      "observed_at": now.isoformat(), "record_count": len(packages),
-                                      "truncated": False}],
-                "assets": [{"asset_id": host, "hostname": f"{host}.example.test", "os": "Fictional Linux 1",
-                            "platform": "linux", "architecture": "amd64",
-                            "components": [{"component_type": "operating-system-package", "ecosystem": "deb",
-                                            "name": name, "version": version, "architecture": "amd64",
-                                            "package_manager": "dpkg", "install_scope": "system",
-                                            "collection_source_id": "linux-dpkg",
-                                            "source_record_id": f"{name}:amd64",
-                                            "evidence_method": "dpkg-native-query",
-                                            "observed_at": now.isoformat(), "confidence": 0.95}
-                                           for name, version in packages]}]})
-            acknowledgement = ingest(endpoint_envelope(payload=payload, context=context, received_at=now))
-            main._run_canonical_inventory_evaluation(canonical_collection_id=acknowledgement.canonical_collection_id)
+            for index, asset_name in enumerate(hosts):
+                batch = f"batch-{site}-{asset_name}" if index else f"batch-{site}"
+                payload = EndpointInventoryRequest.model_validate({
+                    "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": batch,
+                    "observed_at": now.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
+                    "platform": "linux", "architecture": "amd64",
+                    "software_sources": [{"source_id": "linux-dpkg", "platform": "linux", "status": "complete",
+                                          "observed_at": now.isoformat(), "record_count": len(packages),
+                                          "truncated": False}],
+                    "assets": [{"asset_id": asset_name, "hostname": f"{asset_name}.example.test",
+                                "os": "Fictional Linux 1", "platform": "linux", "architecture": "amd64",
+                                "components": [{"component_type": "operating-system-package", "ecosystem": "deb",
+                                                "name": name, "version": version, "architecture": "amd64",
+                                                "package_manager": "dpkg", "install_scope": "system",
+                                                "collection_source_id": "linux-dpkg",
+                                                "source_record_id": f"{name}:amd64",
+                                                "evidence_method": "dpkg-native-query",
+                                                "observed_at": now.isoformat(), "confidence": 0.95}
+                                               for name, version in packages]}]})
+                acknowledgement = ingest(endpoint_envelope(payload=payload, context=context, received_at=now))
+                main._run_canonical_inventory_evaluation(canonical_collection_id=acknowledgement.canonical_collection_id)
         return seeded
 
     def grant(self, admin: Browser, operator_id: str, site: str, role: str) -> None:
@@ -2072,6 +2075,406 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(bootstrap_main(["--username", "third", "--display-name", "Third"],
                                         stdin=io.StringIO("short\n"), store=self.store), 2)
 
+    # ----- Advisor queries (A1) --------------------------------------------------------
+
+    ADVISOR_QUESTION = "Which vulnerable components and findings need attention?"
+    NO_SCOPED_EVIDENCE = ("No evidence was recorded in the selected scope, so this answer cannot confirm or "
+                          "rule out any condition.")
+
+    @contextmanager
+    def no_provider_transport(self) -> Iterator[list[Any]]:
+        """Every provider transport records a call; the Advisor route must use none of them."""
+
+        calls: list[Any] = []
+
+        def record(*args: Any, **kwargs: Any) -> None:
+            calls.append((args, kwargs))
+            raise AssertionError("provider transport used")
+
+        with patch("app.ai_advisor.local_ai_request", side_effect=record), \
+                patch("app.ai_advisor._hosted_provider_opener", side_effect=record), \
+                patch("app.ai_advisor._probe_local_provider", side_effect=record):
+            yield calls
+
+    def ask(self, principal: Browser, body: dict[str, Any] | None = None, **kwargs: Any) -> Reply:
+        sent = {"question": self.ADVISOR_QUESTION, "site_id": "site-a"} if body is None else body
+        return principal.call("POST", "/ai/advisor/query", sent, **kwargs)
+
+    def advisor_runs(self) -> list[dict[str, Any]]:
+        return self.rows("SELECT run_id, site_id, provider, mode, status, evidence_count FROM ai_advisor_runs "
+                         "ORDER BY created_at, run_id")
+
+    def deterministic_state(self) -> dict[str, list[dict[str, Any]]]:
+        """Findings, evidence, scores, decisions, verification and work history, to compare around queries."""
+
+        tables = ("findings", "finding_evidence", "finding_resolution_evidence", "finding_evaluation_runs",
+                  "asset_risk_scores", "site_risk_scores", "risk_factors", "finding_decisions",
+                  "finding_decision_history", "finding_verification_runs", "finding_verification_history",
+                  "finding_verification_baselines", "finding_work_items", "finding_work_events",
+                  "finding_work_references")
+        return {table: self.rows(f"SELECT * FROM {table} ORDER BY 1") for table in tables}
+
+    def stable(self, reply: Reply) -> dict[str, Any]:
+        """An answer without its per-run identifier."""
+
+        self.assertEqual(reply.status, 200, reply.body)
+        return {key: value for key, value in reply.body.items() if key != "run_id"}
+
+    def seed_unknown_assets(self, assets: dict[str, list[str]], *, now: datetime,
+                            first_seen: timedelta = timedelta(hours=1)) -> dict[tuple[str, str], str]:
+        """Unknown-asset findings for the named assets of each site; returns the finding ID by (site, asset)."""
+
+        from app.finding_service import evaluate_findings
+        from app.finding_store import SqlFindingStore
+
+        for site, asset_ids in assets.items():
+            evaluate_findings(
+                trigger_type="test", requested_by="unit-test", now=now, store=SqlFindingStore(),
+                sites=[{"site_id": site, "name": site}], sensors=[], rule_ids=["unknown-asset"], site_id=site,
+                assets=[{"asset_id": asset_id, "site_id": site, "source_agent_id": None, "mac": None,
+                         "observed_at": now, "last_seen_at": now, "first_seen_at": now - first_seen,
+                         "confidence": 0.9, "metadata": {"category": "unknown"}} for asset_id in asset_ids],
+            )
+        return {(row["site_id"], row["asset_id"]): row["finding_id"]
+                for row in self.rows("SELECT site_id, asset_id, finding_id FROM findings")}
+
+    def test_advisor_refusals_read_nothing_and_use_no_provider(self) -> None:
+        self.seed_pipeline()
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        rita_summary, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        _, carol = self.ready_operator(admin, "carol")
+        before = self.deterministic_state()
+        with self.no_provider_transport() as calls:
+            with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": ""}):
+                self.assertRefused(self.ask(self.browser()), 401, "authentication_required")
+            with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": "fixture-admin-token"}):
+                header_only = self.ask(self.browser(), headers={"X-OpenAssetWatch-Admin-Token": "fixture-admin-token"})
+                self.assertRefused(header_only, 401, "authentication_required")
+                self.assertRefused(self.ask(rita, headers={"X-OpenAssetWatch-Admin-Token": "fixture-admin-token"}),
+                                   400, "ambiguous_principal")
+            self.assertRefused(self.ask(alice), 403, "permission_denied")
+            self.assertRefused(self.ask(rita, origin=False), 403, "csrf_failed")
+            self.assertRefused(self.ask(rita, csrf=False), 403, "csrf_failed")
+            self.assertRefused(self.ask(rita, {"question": self.ADVISOR_QUESTION}), 400, "site_required")
+            self.assertRefused(self.ask(admin, {"question": self.ADVISOR_QUESTION}), 400, "site_required")
+            foreign = self.ask(rita, {"question": self.ADVISOR_QUESTION, "site_id": "site-b"})
+            unknown = self.ask(rita, {"question": self.ADVISOR_QUESTION, "site_id": "nowhere"})
+            ungranted = self.ask(carol)
+            self.assertRefused(foreign, 404, None)
+            for reply in (unknown, ungranted):
+                self.assertEqual((reply.status, reply.body), (foreign.status, foreign.body))
+                self.assertEqual(reply.header("Cache-Control"), "no-store")
+            self.offset = timedelta(minutes=30, seconds=1)
+            self.assertRefused(self.ask(rita), 401, "session_expired")
+            self.offset = timedelta(0)
+            rita = self.browser()
+            self.assertEqual(rita.login("rita", CHOSEN).status, 200)
+            self.revoke(admin, rita_summary["operator_id"], "site-a")
+            self.assertRefused(self.ask(rita), 404, None)
+        self.assertEqual(calls, [])
+        self.assertEqual(self.advisor_runs(), [])
+        self.assertEqual(self.events("advisor-query"), [])
+        self.assertEqual(self.deterministic_state(), before)
+
+    def test_an_entitled_responder_gets_in_scope_evidence_and_an_audited_answer(self) -> None:
+        self.seed_pipeline()
+        admin = self.admin()
+        rita_summary, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        before = self.deterministic_state()
+        environment = {"OPENASSETWATCH_AI_PROVIDER": "openai-compatible", "OPENASSETWATCH_AI_EXTERNAL_ENABLED": "true",
+                       "OPENASSETWATCH_AI_BASE_URL": "https://provider.test/v1", "OPENASSETWATCH_AI_MODEL": "fixture"}
+        with self.no_provider_transport() as calls, patch.dict(os.environ, environment):
+            answer = self.ask(rita)
+            administrator = self.ask(admin, {"question": self.ADVISOR_QUESTION, "site_id": "site-b"})
+        self.assertEqual(calls, [])
+        for reply, site, host in ((answer, "site-a", "host-a"), (administrator, "site-b", "host-b")):
+            with self.subTest(site=site):
+                self.assertEqual(reply.status, 200, reply.body)
+                self.assertEqual(reply.header("Cache-Control"), "no-store")
+                body = reply.body
+                self.assertTrue(body["evidence"])
+                self.assertEqual({item["site_id"] for item in body["evidence"]}, {site})
+                self.assertEqual(body["affected_sites"], [site])
+                self.assertEqual(body["affected_assets"], [host])
+                self.assertEqual((body["provider"], body["mode"], body["advisory_only"]), ("demo", "demo", True))
+                other = "host-b" if site == "site-a" else "host-a"
+                self.assertNotIn(other, json.dumps(body))
+        runs = self.advisor_runs()
+        self.assertEqual([(run["run_id"], run["site_id"], run["status"]) for run in runs],
+                         [(answer.body["run_id"], "site-a", "completed"),
+                          (administrator.body["run_id"], "site-b", "completed")])
+        events = self.events("advisor-query")
+        self.assertEqual([(event["operator_id"], event["site_id"], event["outcome"]) for event in events],
+                         [(rita_summary["operator_id"], "site-a", "succeeded"), (self.admin_id, "site-b", "succeeded")])
+        self.assertIn(answer.body["run_id"], events[0]["reason"])
+        self.assertEqual(self.deterministic_state(), before)
+
+    def test_duplicate_asset_ids_across_sites_stay_in_the_selected_site(self) -> None:
+        packages = self.PIPELINE_SITES["site-a"][1]
+        self.seed_pipeline({"site-a": ("shared-host", packages), "site-b": (("shared-host", "b-only"), packages)})
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        first = {(row["site_id"], row["asset_id"]): row["finding_id"] for row in self.rows(
+            "SELECT DISTINCT ON (site_id, asset_id) site_id, asset_id, finding_id FROM findings "
+            "ORDER BY site_id, asset_id, finding_id")}
+        site_a, site_b = first[("site-a", "shared-host")], first[("site-b", "shared-host")]
+        with self.no_provider_transport() as calls:
+            by_asset = self.ask(rita, {"question": "Explain the evidence for this asset.", "site_id": "site-a",
+                                       "asset_id": "shared-host"})
+            by_name = self.ask(rita, {"question": "Explain shared-host evidence.", "site_id": "site-a"})
+            by_finding = self.ask(rita, {"question": "Why does this finding matter?", "site_id": "site-a",
+                                         "finding_id": site_a})
+            foreign_finding = self.ask(rita, {"question": "Why?", "site_id": "site-a", "finding_id": site_b})
+            missing_finding = self.ask(rita, {"question": "Why?", "site_id": "site-a", "finding_id": "fnd_" + "0" * 32})
+            foreign_asset = self.ask(rita, {"question": "Why?", "site_id": "site-a", "asset_id": "b-only"})
+            missing_asset = self.ask(rita, {"question": "Why?", "site_id": "site-a", "asset_id": "nowhere-host"})
+        self.assertEqual(calls, [])
+        for reply in (by_asset, by_name, by_finding):
+            body = reply.body
+            self.assertEqual(reply.status, 200, body)
+            self.assertEqual({item["site_id"] for item in body["evidence"]}, {"site-a"})
+            self.assertNotIn(site_b, json.dumps(body))
+            self.assertEqual(body["affected_sites"], ["site-a"])
+        self.assertEqual(by_finding.body["evidence"][0]["finding_id"], site_a)
+        for foreign, missing in ((foreign_finding, missing_finding), (foreign_asset, missing_asset)):
+            self.assertRefused(foreign, 404, None)
+            self.assertEqual((foreign.status, foreign.body), (missing.status, missing.body))
+
+    def test_a_busy_foreign_site_cannot_displace_the_selected_site(self) -> None:
+        from app import main
+
+        now = datetime.now(timezone.utc)
+        quiet = self.seed_unknown_assets({"site-a": ["quiet-host"]}, now=now - timedelta(minutes=10),
+                                         first_seen=timedelta(days=30))[("site-a", "quiet-host")]
+        self.seed_unknown_assets({"site-b": [f"busy-{index:03d}" for index in range(205)]}, now=now)
+        # The global snapshot keeps the 200 most urgent and newest open findings: all of them in site B.
+        self.assertNotIn(quiet, {item["finding_id"] for item in main.build_read_only_hub_tools().findings})
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        with self.no_provider_transport() as calls:
+            reply = self.ask(rita, {"question": "Summarize the findings for this site.", "site_id": "site-a"})
+        self.assertEqual(calls, [])
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertIn(f"finding:{quiet}", {item["evidence_id"] for item in reply.body["evidence"]})
+        self.assertEqual({item["site_id"] for item in reply.body["evidence"]}, {"site-a"})
+        self.assertIn("1 finding(s)", reply.body["answer"])
+
+    def test_a_foreign_only_change_leaves_the_answer_unchanged(self) -> None:
+        seeded = self.seed_pipeline()
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        questions = (self.ADVISOR_QUESTION, "Summarize this site.", "Explain host-a evidence.",
+                     "Which known exploited components need attention?", "What is the kev catalog status?")
+        first = {question: self.stable(self.ask(rita, {"question": question, "site_id": "site-a"}))
+                 for question in questions}
+        site_b_before = self.stable(self.ask(admin, {"question": "Summarize this site.", "site_id": "site-b"}))
+        # Foreign-only change: site B gains newer, more urgent findings on new assets.
+        self.seed_unknown_assets({"site-b": [f"late-{index}" for index in range(5)]},
+                                 now=seeded["now"] + timedelta(minutes=1))
+        site_b_after = self.stable(self.ask(admin, {"question": "Summarize this site.", "site_id": "site-b"}))
+        self.assertNotEqual(site_b_after["answer"], site_b_before["answer"])
+        for question in questions:
+            with self.subTest(question=question):
+                second = self.stable(self.ask(rita, {"question": question, "site_id": "site-a"}))
+                self.assertEqual(second, first[question])
+
+    def test_a_site_without_evidence_states_the_limitation(self) -> None:
+        self.seed_pipeline()
+        with self.database_engine.begin() as connection:
+            connection.execute(text("INSERT INTO sites (site_id, name) VALUES ('site-c', 'Site C')"))
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-c", role="responder")
+        reply = self.ask(rita, {"question": self.ADVISOR_QUESTION, "site_id": "site-c"})
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual((reply.body["evidence"], reply.body["affected_sites"]), ([], []))
+        self.assertLessEqual(reply.body["confidence"], 0.35)
+        self.assertIn("No supporting evidence items were available for this answer.", reply.body["warnings"])
+        self.assertIn(self.NO_SCOPED_EVIDENCE, reply.body["limitations"])
+        self.assertNotIn("host-a", json.dumps(reply.body))
+
+    def test_access_revoked_during_an_answer_withholds_it(self) -> None:
+        from app import main
+
+        self.seed_pipeline()
+        admin = self.admin()
+        rita_summary, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        original = main.run_advisor
+
+        def revoke_then_answer(**kwargs: Any) -> Any:
+            with self.database_engine.begin() as connection:
+                connection.execute(text("DELETE FROM operator_site_grants WHERE operator_id = :id"),
+                                   {"id": rita_summary["operator_id"]})
+            return original(**kwargs)
+
+        with self.no_provider_transport() as calls, patch("app.main.run_advisor", side_effect=revoke_then_answer):
+            reply = self.ask(rita)
+        self.assertEqual(calls, [])
+        self.assertRefused(reply, 404, None)
+        self.assertEqual(reply.body, {"detail": "site not found"})
+        self.assertEqual(self.advisor_runs(), [])
+        events = self.events("advisor-query")
+        self.assertEqual([(event["operator_id"], event["site_id"], event["outcome"]) for event in events],
+                         [(rita_summary["operator_id"], "site-a", "refused")])
+
+    def seed_kev_factors(self) -> tuple[dict[str, Any], Any]:
+        """The two-site pipeline plus a KEV catalog that correlates with its advisory, so both sites hold
+        current priority factors derived by the production import path."""
+
+        import hashlib
+        from pathlib import Path
+
+        from app.kev_catalog import canonical_kev_bytes, normalize_cisa_kev_catalog, parse_cisa_kev_bytes
+        from app.kev_store import import_kev_catalog
+
+        seeded = self.seed_pipeline()
+        fixture = Path(__file__).resolve().parent / "fixtures" / "cisa-kev" / "catalog-v1.json"
+        catalog = normalize_cisa_kev_catalog(parse_cisa_kev_bytes(fixture.read_bytes()))
+        with self.database_engine.begin() as connection:
+            connection.execute(text("INSERT INTO advisory_aliases (advisory_id, alias) "
+                                    "SELECT DISTINCT advisory_id, :cve FROM vulnerability_matches"),
+                               {"cve": catalog.records[0].cve_id})
+            import_kev_catalog(connection, catalog=catalog,
+                               checksum=hashlib.sha256(canonical_kev_bytes(catalog)).hexdigest(),
+                               imported_at=seeded["now"], catalog_sequence=1, source_digest="c" * 64,
+                               provenance={"source": catalog.source.model_dump(mode="json")})
+        return seeded, catalog
+
+    def site_vulnerability_rows(self) -> dict[str, dict[str, set[str]]]:
+        """Current matches and priority factors held by each site."""
+
+        held: dict[str, dict[str, set[str]]] = {}
+        for row in self.rows("SELECT vm.site_id, vm.match_id, vpf.factor_id FROM vulnerability_matches vm "
+                             "LEFT JOIN vulnerability_priority_factors vpf "
+                             "ON vpf.match_id = vm.match_id AND vpf.current = TRUE"):
+            site = held.setdefault(row["site_id"], {"matches": set(), "factors": set()})
+            site["matches"].add(row["match_id"])
+            if row["factor_id"]:
+                site["factors"].add(row["factor_id"])
+        return held
+
+    def executed_vulnerability_reads(self, statements: list[tuple[str, Any]]) -> list[dict[str, Any]]:
+        """Each executed read of site vulnerability data, with its bound values and the sites of the rows
+        it returns when run again with those values. A row that names no site or match counts as the
+        unattributable site ``None``."""
+
+        owner = {row["match_id"]: row["site_id"] for row in self.rows(
+            "SELECT match_id, site_id FROM vulnerability_matches")}
+        factor_owner = {row["factor_id"]: owner.get(row["match_id"]) for row in self.rows(
+            "SELECT factor_id, match_id FROM vulnerability_priority_factors")}
+        reads = []
+        for statement, parameters in statements:
+            if not re.search(r"\b(vulnerability_matches|vulnerability_priority_factors)\b", statement):
+                continue
+            result = self.execute_again(statement, parameters)
+            sites = set()
+            for row in result:
+                if "site_id" in row:
+                    sites.add(row["site_id"])
+                elif "match_id" in row:
+                    sites.add(owner.get(row["match_id"]))
+                elif "factor_id" in row:
+                    sites.add(factor_owner.get(row["factor_id"]))
+                else:
+                    sites.add(None)
+            bound = parameters if isinstance(parameters, dict) else {}
+            site_keys = [key for key, value in bound.items() if "site" in key and value]
+            # The same statement with its site values pointed at a site that does not exist: a read that
+            # really filters on the bound site returns something different.
+            elsewhere = self.execute_again(statement, {**bound, **{key: "site-absent" for key in site_keys}})
+            reads.append({
+                "statement": " ".join(statement.split()),
+                "site_values": sorted({str(bound[key]) for key in site_keys}),
+                "match_values": sorted({str(value) for key, value in bound.items() if key.startswith("match_id")}),
+                "result_sites": sites,
+                "row_count": len(result),
+                "result": result,
+                "site_value_filters": bool(site_keys) and elsewhere != result,
+            })
+        return reads
+
+    def execute_again(self, statement: str, parameters: Any) -> list[dict[str, Any]]:
+        raw = self.database_engine.raw_connection()
+        try:
+            cursor = raw.cursor()
+            cursor.execute(statement, parameters)
+            columns = [column[0] for column in cursor.description]
+            return [dict(zip(columns, row)) for row in cursor.fetchall()]
+        finally:
+            raw.rollback()
+            raw.close()
+
+    def assert_reads_restricted_to(self, reads: list[dict[str, Any]], site: str,
+                                   matches: set[str]) -> None:
+        self.assertTrue(reads, "no vulnerability read was executed")
+        for read in reads:
+            with self.subTest(statement=read["statement"][:160]):
+                self.assertTrue(read["statement"].lstrip().upper().startswith(("SELECT", "WITH")), read)
+                # The read is restricted by a bound value: the site itself, or match identifiers of the site.
+                self.assertTrue(read["site_values"] or read["match_values"], read)
+                self.assertLessEqual(set(read["site_values"]), {site}, read)
+                self.assertLessEqual(set(read["match_values"]), matches, read)
+                # Run again with the same bound values, every row is attributable to the site; a row that
+                # names no site or match (an aggregate) is accepted only when the bound site value filters it.
+                attributable = read["result_sites"] - {None}
+                self.assertLessEqual(attributable, {site}, read)
+                if None in read["result_sites"]:
+                    self.assertEqual(read["site_values"], [site], read)
+                    self.assertTrue(read["site_value_filters"], read)
+
+    def test_kev_reads_on_an_operator_request_are_restricted_to_the_authorized_site(self) -> None:
+        from sqlalchemy import event
+
+        from app import main
+
+        _, catalog = self.seed_kev_factors()
+        held = self.site_vulnerability_rows()
+        # Both sites hold distinct, nonempty matches and current KEV factors.
+        for site in ("site-a", "site-b"):
+            self.assertTrue(held[site]["matches"], site)
+            self.assertTrue(held[site]["factors"], site)
+        self.assertFalse(held["site-a"]["matches"] & held["site-b"]["matches"])
+        self.assertFalse(held["site-a"]["factors"] & held["site-b"]["factors"])
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        statements: list[tuple[str, Any]] = []
+
+        def record(_connection: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+            statements.append((statement, dict(parameters) if isinstance(parameters, dict) else parameters))
+
+        event.listen(self.database_engine, "before_cursor_execute", record)
+        try:
+            with self.no_provider_transport() as calls:
+                reply = self.ask(rita, {"question": "Which known exploited components need attention? "
+                                                    "What is the kev catalog status?", "site_id": "site-a"})
+        finally:
+            event.remove(self.database_engine, "before_cursor_execute", record)
+        self.assertEqual(calls, [])
+        self.assertEqual(reply.status, 200, reply.body)
+        reads = self.executed_vulnerability_reads(statements)
+        self.assert_reads_restricted_to(reads, "site-a", held["site-a"]["matches"])
+        # Site A's own matches and factors were read; none of site B's.
+        self.assertTrue(any(read["row_count"] and "vulnerability_priority_factors" in read["statement"]
+                            for read in reads))
+        self.assertTrue(any(read["row_count"] and read["site_values"] == ["site-a"] for read in reads))
+        flat = [" ".join(statement.split()) for statement, _ in statements]
+        self.assertEqual([s for s in flat if "FROM kev_catalog_imports" in s and "COUNT(" in s], [])
+        self.assertNotIn("site-b", json.dumps(reply.body))
+        self.assertNotIn("host-b", json.dumps(reply.body))
+        # Permitted catalog freshness is kept; catalog-wide counts and import identity are not.
+        status = main.build_site_advisor_tools("site-a", administrator=False).run("kev_catalog_status")
+        self.assertEqual(status["catalog_version"], catalog.catalog_version)
+        self.assertNotIn(status["freshness"], {None, "unavailable"})
+        for withheld in ("catalog_import_id", "payload_sha256", "current_factor_count", "current_match_count"):
+            self.assertIsNone(status[withheld], withheld)
+        evidence = {"reads": [{**{key: value for key, value in read.items() if key != "result"},
+                               "result_sites": sorted(str(s) for s in read["result_sites"])} for read in reads],
+                    "site_a": {key: len(value) for key, value in held["site-a"].items()},
+                    "site_b": {key: len(value) for key, value in held["site-b"].items()}}
+        target = os.environ.get("OPENASSETWATCH_A1_SQL_EVIDENCE")
+        if target:
+            with open(target, "w", encoding="utf-8") as handle:
+                json.dump(evidence, handle, indent=2, default=str)
 
 if __name__ == "__main__":
     unittest.main()
