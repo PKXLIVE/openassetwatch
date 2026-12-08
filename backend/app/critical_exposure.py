@@ -28,10 +28,11 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
-from .decisions import band_rank
+from .decisions import IMPORTANCE_DERIVED_DECISION_RULES, band_rank
 from .exposure_evidence import DERIVATION_VERSION as EXPOSURE_DERIVATION_VERSION
 from .kev_catalog import normalize_cve
 from .product_identity import REVIEWED_PRODUCT_PREFIX
+from .vulnerability_matching import _range_description
 
 
 SCHEMA_VERSION = "oaw.critical-exposure.v1"
@@ -52,7 +53,10 @@ _IMPORTANCE_ORDER = ("critical", "high", "standard", "low", "unknown", "not-appl
 _CONTROL_GAP_VALUES = frozenset({"absent", "degraded", "gap", "missing", "not-installed", "uncovered"})
 _CONTROL_PRESENT_VALUES = frozenset({"covered", "healthy", "installed", "present", "protected", "active"})
 _CONTROL_FIELDS = ("security_coverage", "coverage_status", "security_tooling_status")
-MAX_CVE_ALIASES = 16
+# Every permitted alias is checked before a negative; an advisory with more
+# CVE aliases than this can never be reported as absent from the catalog.
+MAX_CVE_ALIASES = 32
+MAX_DECLARED_VALUES = 32
 # Inputs without history: the projection is only coherent when none was
 # recorded after the cutoff. Exposure evidence is read as of the cutoff.
 HISTORICAL_RECONSTRUCTION = "exposure-evidence-only"
@@ -132,7 +136,11 @@ def _moment(value: Any) -> datetime | None:
 
 
 def cve_aliases(match: Mapping[str, Any]) -> list[str]:
-    """The advisory's exact CVE aliases, the only linkage to the KEV catalog."""
+    """Every exact CVE alias of the advisory, the only linkage to the KEV catalog.
+
+    The list is not truncated: callers check the first ``MAX_CVE_ALIASES`` and
+    treat any beyond as unchecked.
+    """
 
     values = set()
     for alias in match.get("aliases") or []:
@@ -141,7 +149,50 @@ def cve_aliases(match: Mapping[str, Any]) -> list[str]:
                 values.add(normalize_cve(alias))
             except ValueError:
                 continue
-    return sorted(values)[:MAX_CVE_ALIASES]
+    return sorted(values)
+
+
+def permitted_cve_aliases(match: Mapping[str, Any]) -> list[str]:
+    """The aliases a membership read checks: the first ``MAX_CVE_ALIASES`` in order."""
+
+    return cve_aliases(match)[:MAX_CVE_ALIASES]
+
+
+def _declared(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The version criteria the advisory declares for one affected entry.
+
+    They come from the advisory record, never from the match, so they do not
+    vary with the applicability outcome.
+    """
+
+    if not isinstance(row, Mapping) or row.get("state") == "unavailable":
+        return {"state": "unavailable", "exact_versions": [], "fixed_versions": [], "ranges": []}
+
+    def values(key: str) -> list[str]:
+        items = row.get(key)
+        return [str(value) for value in (items if isinstance(items, list) else []) if isinstance(value, str)][
+            :MAX_DECLARED_VALUES
+        ]
+
+    ranges = []
+    for item in (row.get("ranges") if isinstance(row.get("ranges"), list) else [])[:MAX_DECLARED_VALUES]:
+        if isinstance(item, Mapping):
+            ranges.append(
+                {
+                    key: item.get(key)
+                    for key in (
+                        "introduced", "introduced_unbounded", "introduced_inclusive", "fixed", "fixed_inclusive",
+                        "last_affected", "last_affected_inclusive",
+                    )
+                    if item.get(key) is not None
+                }
+            )
+    return {
+        "state": "declared",
+        "exact_versions": values("exact_versions"),
+        "fixed_versions": values("fixed_versions"),
+        "ranges": ranges,
+    }
 
 
 def _exploitation(
@@ -159,7 +210,9 @@ def _exploitation(
 
     catalog = (kev_catalog or {}).get("active_catalog") or None
     freshness = _text((kev_catalog or {}).get("freshness"), 16) or "unavailable"
-    aliases = cve_aliases(match)
+    every_alias = cve_aliases(match)
+    aliases = every_alias[:MAX_CVE_ALIASES]
+    beyond_limit = len(every_alias) > MAX_CVE_ALIASES
     records = kev_records or {}
     codes: list[str] = []
     listed: list[str] = []
@@ -184,6 +237,9 @@ def _exploitation(
         elif any(alias not in records for alias in aliases):
             state = "unknown"
             codes.append("ACTIVE_EXPLOITATION_UNKNOWN")
+        elif beyond_limit:
+            state = "unknown"
+            codes += ["ACTIVE_EXPLOITATION_UNKNOWN", "ADVISORY_ALIAS_LIMIT_EXCEEDED"]
         elif freshness == "stale":
             state = "stale"
             codes += ["ACTIVE_EXPLOITATION_UNKNOWN", "KEV_CATALOG_STALE"]
@@ -217,17 +273,23 @@ def project_exposure(
     kev_records: Mapping[str, Any] | None,
     as_of: datetime,
     services_complete: bool = True,
+    declared_criteria: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One explained critical exposure item from authoritative records.
 
     Only exposure evidence is read as of ``as_of``. The decision, match, KEV
     catalog and asset are current records; ``temporal`` names the time and
-    version that governs each, and lists as ``conflicts`` any recorded after
-    the cutoff, where the item would not be a coherent snapshot.
+    version that governs each, lists as ``conflicts`` any recorded after the
+    cutoff, and as ``unverifiable`` any whose time cannot be established. In
+    either case the item would not be a coherent snapshot of the cutoff.
     """
 
+    has_match = bool(match)
     match = match or {}
     unknowns: list[str] = []
+    criteria = _declared(declared_criteria)
+    if criteria["state"] != "declared":
+        unknowns.append("ADVISORY_VERSION_CRITERIA_UNAVAILABLE")
 
     identity = _product_identity(match)
     if identity["state"] != "reviewed":
@@ -322,6 +384,12 @@ def project_exposure(
     conflicts = sorted(
         name for name, value in inputs.items() if value["recorded_at"] is not None and value["recorded_at"] > as_of
     )
+    # Present records whose time cannot be established; exposure evidence is
+    # read as of the cutoff and needs none.
+    present = {"decision": True, "applicability": has_match, "exploitation": bool(catalog), "controls": True}
+    unverifiable = sorted(
+        name for name, required in present.items() if required and inputs[name]["recorded_at"] is None
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "finding_id": _text(decision.get("finding_id"), 40),
@@ -348,6 +416,8 @@ def project_exposure(
             "ecosystem": _text(match.get("ecosystem"), 40) or None,
             "installed_version": _text(match.get("installed_version")) or None,
             "product_identity": identity,
+            # The identity the matched identifier names, independent of the match outcome.
+            "identifier_identity": _product_identity({"matched_identifier": match.get("matched_identifier")}),
             "observation_evidence_ids": observations[:8],
         },
         "applicability": {
@@ -358,6 +428,7 @@ def project_exposure(
             "engine_version": match.get("engine_version"),
             "reason_codes": list(match.get("reason_codes") or [])[:16],
             "advisory": advisory,
+            "declared_criteria": criteria,
         },
         "severity": {"level": decision.get("severity"), "cvss": match.get("cvss")},
         "exploitation": {
@@ -386,6 +457,7 @@ def project_exposure(
             "historical_reconstruction": HISTORICAL_RECONSTRUCTION,
             "inputs": inputs,
             "conflicts": conflicts,
+            "unverifiable": unverifiable,
         },
         "ranking": {"complete": True},
     }
@@ -475,7 +547,16 @@ _VOCABULARY = {
     "importance": set(_IMPORTANCE_ORDER),
 }
 # Codes that restate the deterministic conclusion; a blinded packet omits them.
-_CONCLUSION_CODES = frozenset({"VERSION_APPLICABILITY_NOT_ESTABLISHED", "DECISION_REEVALUATION_PENDING"})
+# Product identity review is restated from the matched identifier alone.
+_CONCLUSION_CODES = frozenset(
+    {"VERSION_APPLICABILITY_NOT_ESTABLISHED", "DECISION_REEVALUATION_PENDING", "PRODUCT_IDENTITY_NOT_REVIEWED"}
+)
+_RANGE_BOUNDS = ("introduced", "fixed", "last_affected")
+
+
+def _release_segments(value: str) -> list[str] | None:
+    release = _PUBLIC_RELEASE.match(value)
+    return release.group(0).split(".") if release else None
 
 
 def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, Any]:
@@ -483,10 +564,12 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
 
     Keys and values are both allowlisted. Site, asset, finding and evidence
     identifiers become packet-local aliases; host, user, network and observed
-    publisher values, free text and mapping internals are excluded. An
-    installed version keeps only its public release; any qualifier is
-    withheld. ``blinded`` omits the applicability verdict, the decision and
-    every code that restates them. The digest covers exactly the delivered JSON.
+    publisher values, free text and mapping internals are excluded. Version
+    criteria are the advisory's declared criteria, independent of the match
+    outcome; the installed version is kept only to their precision, and any
+    finer annotation is withheld. ``blinded`` omits the applicability verdict,
+    the decision and every code that restates them, and names the identity of
+    the matched identifier. The digest covers exactly the delivered JSON.
     """
 
     aliases: dict[str, str] = {}
@@ -522,20 +605,50 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
         return None
 
     software = item["software"]
-    identity = software["product_identity"]
+    # A blinded packet names the identity the matched identifier declares, so
+    # it does not restate an identity verdict of the match.
+    identity = software.get("identifier_identity") if blinded else software["product_identity"]
+    identity = identity or {"state": "candidate", "vendor": None, "product": None}
     applicability = item["applicability"]
     advisory = applicability["advisory"]
 
+    # Version criteria come from the declared advisory, never from the match.
+    declared = _declared(applicability.get("declared_criteria"))
+
+    def versions(path: str, values: Sequence[str]) -> list[str]:
+        kept = [value for value in values if _PATTERNS["version"].fullmatch(value)]
+        if len(kept) != len(values) and path not in withheld:
+            withheld.append(path)
+        return kept
+
+    exact = versions("applicability.version_criteria.exact_versions", declared["exact_versions"])
+    fixed = versions("applicability.version_criteria.fixed_versions", declared["fixed_versions"])
+    ranges: list[str] = []
+    bounds: list[str] = []
+    for version_range in declared["ranges"]:
+        values = [str(version_range[key]) for key in _RANGE_BOUNDS if version_range.get(key) is not None]
+        description = _range_description(version_range)
+        if values and all(_PATTERNS["version"].fullmatch(value) for value in values) and _PATTERNS["range"].fullmatch(
+            description
+        ):
+            ranges.append(description)
+            bounds.extend(values)
+        elif "applicability.version_criteria.ranges" not in withheld:
+            withheld.append("applicability.version_criteria.ranges")
+
+    # The installed version is exported only to the precision the advisory
+    # declares; anything finer (an annotation or a private build number) is
+    # withheld and marked. Without declared public versions it stays unknown.
+    declared_segments = [segments for value in (*exact, *fixed, *bounds) if (segments := _release_segments(value))]
+    precision = max((len(segments) for segments in declared_segments), default=0)
     installed = software["installed_version"]
     qualifier = None
     if installed is not None:
-        release = _PUBLIC_RELEASE.match(str(installed))
-        if release is None:
+        segments = _release_segments(str(installed))
+        public = ".".join(segments[:precision]) if segments and precision else None
+        if public != installed:
             withheld.append("software.installed_version")
-            installed, qualifier = None, "withheld"
-        elif release.group(0) != installed:
-            withheld.append("software.installed_version")
-            installed, qualifier = release.group(0), "withheld"
+            installed, qualifier = public, "withheld"
 
     observations = [alias("evidence", value) for value in software["observation_evidence_ids"]]
     services = []
@@ -577,8 +690,12 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
             "observation_evidence": observations,
         },
         "applicability": {
-            "affected_range": safe("applicability.affected_range", applicability["affected_range"], "range"),
-            "fixed_version": safe("applicability.fixed_version", applicability["fixed_version"], "version"),
+            "version_criteria": {
+                "state": declared["state"],
+                "exact_versions": exact,
+                "fixed_versions": fixed,
+                "ranges": ranges,
+            },
             "advisory_source": safe("applicability.advisory_source", advisory["source"], "source"),
             "advisory_record": safe("applicability.advisory_record", advisory["source_record_id"], "record"),
             "advisory_revision": _iso(advisory["revision"]),
@@ -628,6 +745,8 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
         for value in item["unknowns"]
         if _PATTERNS["code"].fullmatch(str(value)) and not (blinded and value in _CONCLUSION_CODES)
     ]
+    if blinded and identity["state"] != "reviewed":
+        unknowns.append("PRODUCT_IDENTITY_NOT_REVIEWED")
     if withheld:
         unknowns.append("PACKET_VALUE_WITHHELD")
     packet["unknowns"] = unknowns

@@ -905,18 +905,58 @@ class SqlKevStore:
                                "catalog_date_released": active["catalog_date_released"]},
         }
 
-    def active_catalog_activated_at(self) -> datetime | None:
-        """When the active catalog became active; None when no catalog is active."""
+    def catalog_membership(self, cve_ids: Sequence[str], *, now: datetime | None = None) -> dict[str, Any]:
+        """Exact-CVE membership of the active catalog, from one consistent read.
+
+        One statement reads the active catalog revision, its release and
+        activation times and the listed CVEs of that same revision, so a
+        catalog rotation can never mix revisions. Only catalog tables are read:
+        no priority factors, matches or other site data. ``records`` names
+        every requested CVE, with None where the revision does not list it.
+        """
 
         self.ensure_schema()
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        requested = sorted({normalize_cve(value) for value in cve_ids})
         with self._engine().begin() as connection:
-            return connection.execute(
+            row = connection.execute(
                 text(
-                    "SELECT activated_at FROM kev_catalog_imports "
-                    "WHERE source_id = :source_id AND active = TRUE"
+                    """
+                    SELECT kci.catalog_version, kci.catalog_date_released, kci.activated_at,
+                        COALESCE(
+                            (
+                                SELECT jsonb_agg(
+                                    jsonb_build_object('cve_id', kr.cve_id, 'kev_record_id', kr.kev_record_id)
+                                    ORDER BY kr.cve_id
+                                )
+                                FROM kev_records kr
+                                WHERE kr.import_id = kci.import_id
+                                  AND kr.cve_id = ANY(CAST(:cve_ids AS text[]))
+                            ),
+                            '[]'::jsonb
+                        ) AS listed_json
+                    FROM kev_catalog_imports kci
+                    WHERE kci.source_id = :source_id AND kci.active = TRUE
+                    """
                 ),
-                {"source_id": CISA_KEV_SOURCE_ID},
-            ).scalar_one_or_none()
+                {"source_id": CISA_KEV_SOURCE_ID, "cve_ids": requested},
+            ).mappings().one_or_none()
+        if row is None:
+            return {"freshness": "unavailable", "active_catalog": None, "activated_at": None, "records": {}}
+        listed = {
+            str(item["cve_id"]): {"kev_record_id": str(item["kev_record_id"]), "cve_id": str(item["cve_id"])}
+            for item in _json_value(row["listed_json"], [])
+            if isinstance(item, dict)
+        }
+        return {
+            "freshness": catalog_freshness(row["catalog_date_released"], now=current),
+            "active_catalog": {
+                "catalog_version": row["catalog_version"],
+                "catalog_date_released": row["catalog_date_released"],
+            },
+            "activated_at": row["activated_at"],
+            "records": {value: listed.get(value) for value in requested},
+        }
 
     def status(self, *, now: datetime | None = None) -> dict[str, Any]:
         self.ensure_schema()

@@ -137,6 +137,7 @@ def project(**overrides):
         "kev_catalog": KEV_AVAILABLE,
         "kev_records": LISTED,
         "as_of": AS_OF,
+        "declared_criteria": DECLARED,
     }
     values.update(overrides)
     return project_exposure(**values)
@@ -384,10 +385,13 @@ class PacketPrivacyAndBlindingTests(unittest.TestCase):
         for blinded in (False, True):
             packet = evaluation_packet(item, blinded=blinded)
             self.assertNotIn("alice", json.dumps(packet))
+            # Match-recorded ranges and fixed versions are not exported at all;
+            # declared criteria are checked in PacketVersionCriteriaTests.
+            self.assertNotIn("affected_range", packet["applicability"])
+            self.assertNotIn("fixed_version", packet["applicability"])
             for path in (
-                "software.ecosystem", "applicability.advisory_record", "applicability.fixed_version",
-                "applicability.affected_range", "applicability.advisory_checksum", "severity.cvss",
-                "exposure.services.service",
+                "software.ecosystem", "applicability.advisory_record",
+                "applicability.advisory_checksum", "severity.cvss", "exposure.services.service",
             ):
                 self.assertIn(path, packet["withheld"])
             self.assertIn("PACKET_VALUE_WITHHELD", packet["unknowns"])
@@ -459,6 +463,203 @@ class AdvisorIsolationTests(unittest.TestCase):
                 self.assertEqual(view["decision"]["action_band"], "act-now")
                 self.assertEqual(view["applicability"]["match_id"], MATCH)
                 self.assertIn("act-now", answer)
+
+    def test_real_critical_asset_rule_identifier_never_reaches_the_advisor(self) -> None:
+        from dataclasses import asdict
+
+        from app.ai_advisor import ReadOnlyHubTools, _critical_exposure_answer, build_tool_context
+        from app.decisions import DECISION_RULESET_V2, DecisionEvidence, DecisionInput, evaluate_decision_with_ruleset
+
+        evaluated = evaluate_decision_with_ruleset(
+            DecisionInput(
+                finding_id=FINDING, site_id="site-sensitive-alpha", rule_id="vulnerable-component",
+                subject_type="asset", category="vulnerability", severity="high", confidence=0.95,
+                evidence_freshness="fresh", status="active", finding_evaluated_at=AS_OF - timedelta(hours=1),
+                asset_importance="critical",
+                evidence=(
+                    DecisionEvidence(MATCH, "vulnerability-match", "fresh"),
+                    DecisionEvidence(KEV_RECORD, "kev-prioritization", "fresh"),
+                ),
+            ),
+            DECISION_RULESET_V2,
+        )
+        self.assertEqual(evaluated.decision_rule_id, "vulnerability-known-exploited-critical-asset")
+        record = {key: value for key, value in asdict(evaluated).items() if value is not None}
+        record["evaluated_at"] = AS_OF - timedelta(hours=1)
+        item = rank_exposures([project(decision=decision(**record))])[0]
+        self.assertEqual(item["decision"]["decision_rule_id"], "vulnerability-known-exploited-critical-asset")
+        from app.ai_advisor import AdvisorQueryRequest, DeterministicDemoProvider, run_advisor
+
+        tools = ReadOnlyHubTools(
+            now=AS_OF,
+            sites=[{"site_id": "site-sensitive-alpha", "name": "Alpha"}], sensors=[],
+            assets=[{"asset_id": "host-alice-laptop", "site_id": "site-sensitive-alpha", "observed_at": AS_OF,
+                     "confidence": 0.9}],
+            findings=[{"finding_id": FINDING, "site_id": "site-sensitive-alpha", "asset_id": "host-alice-laptop",
+                       "sensor_id": None, "rule_id": "vulnerable-component", "category": "vulnerability",
+                       "match_ids": [], "title": "Vulnerable component", "severity": "high", "confidence": 0.95,
+                       "status": "active", "evidence_observed_at": AS_OF, "evidence_freshness": "fresh"}],
+            asset_risks=[], site_risks=[], critical_exposures=[item],
+        )
+        question = "Why is this urgent?"
+        context, _, _ = build_tool_context(
+            tools, question=question, site_id="site-sensitive-alpha", asset_id=None, finding_id=FINDING,
+        )
+        view = context["critical_exposure"]
+        answer, action = _critical_exposure_answer(view)
+        response = run_advisor(
+            request=AdvisorQueryRequest(question=question, site_id="site-sensitive-alpha", finding_id=FINDING),
+            tools=tools, provider=DeterministicDemoProvider(),
+        )
+        serialized = json.dumps(
+            {"stored": tools.critical_exposures, "context": context, "answer": answer, "action": action,
+             "response": response.model_dump(mode="json")},
+            default=str,
+        ).lower()
+        for protected in ("critical-asset", "critical_asset", "importance"):
+            self.assertNotIn(protected, serialized)
+        # The authoritative band stays, and the selected finding is cited first.
+        self.assertEqual(view["decision"]["action_band"], "act-now")
+        self.assertIn("act-now", response.answer)
+        self.assertEqual(response.evidence[0].evidence_id, f"finding:{FINDING}")
+
+
+DECLARED = {
+    "state": "declared",
+    "exact_versions": [],
+    "fixed_versions": ["2.49.1"],
+    "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": "2.49.1", "fixed_inclusive": False}],
+}
+
+
+def present_paths(value, prefix=""):
+    """Every path that carries a value, so field presence can be compared."""
+
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from present_paths(item, f"{prefix}.{key}" if prefix else key)
+    elif isinstance(value, list):
+        if value:
+            yield prefix
+    elif value is not None:
+        yield prefix
+
+
+class PacketVersionCriteriaTests(unittest.TestCase):
+    """Packet version criteria come from the declared advisory, never from the match outcome."""
+
+    OUTCOMES = {
+        "affected": {"installed_version": "2.49.0"},
+        "fixed": {"installed_version": "2.49.1", "affected_range": None,
+                  "reason_codes": ["reviewed-product-mapping-match", "installed-version-fixed"]},
+        "identity-uncertain": {"installed_version": "2.49.0", "affected_range": None,
+                               "reason_codes": ["reviewed-product-mapping-not-current"]},
+    }
+
+    def packet(self, status, *, blinded, declared=DECLARED, **extra):
+        values = {**self.OUTCOMES[status], **extra}
+        item = rank_exposures([project(match=match(match_status=status, **values), declared_criteria=declared)])[0]
+        return evaluation_packet(item, blinded=blinded)
+
+    def test_blinded_field_presence_does_not_depend_on_the_outcome(self) -> None:
+        packets = {status: self.packet(status, blinded=True) for status in self.OUTCOMES}
+        presence = {status: set(present_paths(packet)) for status, packet in packets.items()}
+        self.assertEqual(presence["affected"], presence["fixed"])
+        self.assertEqual(presence["affected"], presence["identity-uncertain"])
+        for status, packet in packets.items():
+            with self.subTest(status=status):
+                criteria = packet["applicability"]["version_criteria"]
+                self.assertEqual(criteria["fixed_versions"], ["2.49.1"])
+                self.assertEqual(criteria["ranges"], [">=2.0.0, <2.49.1"])
+                self.assertNotIn("affected_range", packet["applicability"])
+                self.assertNotIn("fixed_version", packet["applicability"])
+                self.assertEqual(packet["software"]["identity_state"], "reviewed")
+                self.assertNotIn("PRODUCT_IDENTITY_NOT_REVIEWED", packet["unknowns"])
+                content = {key: value for key, value in packet.items() if key != "content_digest"}
+                self.assertEqual(
+                    packet["content_digest"],
+                    hashlib.sha256(
+                        json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+                    ).hexdigest(),
+                )
+        # Unblinded packets still state the verdict and keep the same declared criteria.
+        for status in self.OUTCOMES:
+            unblinded = self.packet(status, blinded=False)
+            self.assertEqual(unblinded["applicability"]["status"], status)
+            self.assertEqual(
+                unblinded["applicability"]["version_criteria"], packets[status]["applicability"]["version_criteria"]
+            )
+
+    def test_private_numeric_annotation_beyond_declared_precision_is_withheld(self) -> None:
+        for blinded in (False, True):
+            with self.subTest(blinded=blinded):
+                packet = self.packet("affected", blinded=blinded, installed_version="2.49.0.4711")
+                self.assertNotIn("4711", json.dumps(packet))
+                self.assertEqual(packet["software"]["installed_version"], "2.49.0")
+                self.assertEqual(packet["software"]["installed_version_qualifier"], "withheld")
+                self.assertIn("software.installed_version", packet["withheld"])
+
+    def test_without_declared_public_versions_installed_version_stays_uncertain(self) -> None:
+        unavailable = {"state": "unavailable", "exact_versions": [], "fixed_versions": [], "ranges": []}
+        for declared in (None, unavailable):
+            for blinded in (False, True):
+                with self.subTest(declared=declared, blinded=blinded):
+                    packet = self.packet("affected", blinded=blinded, declared=declared)
+                    self.assertIsNone(packet["software"]["installed_version"])
+                    self.assertEqual(packet["software"]["installed_version_qualifier"], "withheld")
+                    self.assertEqual(packet["applicability"]["version_criteria"]["state"], "unavailable")
+                    self.assertIn("ADVISORY_VERSION_CRITERIA_UNAVAILABLE", packet["unknowns"])
+                    self.assertIn("PACKET_VALUE_WITHHELD", packet["unknowns"])
+
+    def test_hostile_declared_criteria_are_withheld(self) -> None:
+        hostile = {
+            "state": "declared",
+            "exact_versions": ["2.49.0 alice"],
+            "fixed_versions": ["2.49.1-alice@example.com"],
+            "ranges": [{"introduced": "2.0.0; alice-laptop", "fixed": "2.49.1"}],
+        }
+        packet = self.packet("affected", blinded=True, declared=hostile)
+        self.assertNotIn("alice", json.dumps(packet))
+        for path in (
+            "applicability.version_criteria.exact_versions",
+            "applicability.version_criteria.fixed_versions",
+            "applicability.version_criteria.ranges",
+        ):
+            self.assertIn(path, packet["withheld"])
+
+
+class KevAliasCoverageTests(unittest.TestCase):
+    def aliases(self, count):
+        return [f"CVE-2099-{number:05d}" for number in range(1, count + 1)]
+
+    def test_listing_under_alias_17_of_32_is_found(self) -> None:
+        aliases = self.aliases(32)
+        listed = aliases[16]
+        records = {alias: None for alias in aliases}
+        records[listed] = {"kev_record_id": KEV_RECORD, "cve_id": listed}
+        item = project(match=match(aliases=aliases), kev_records=records)
+        active = item["exploitation"]["active"]
+        self.assertEqual(active["state"], "reported-in-kev")
+        self.assertEqual(active["checked_aliases"], aliases)
+
+    def test_every_permitted_alias_must_be_checked_before_a_negative(self) -> None:
+        aliases = self.aliases(32)
+        partial = {alias: None for alias in aliases[:31]}
+        self.assertEqual(
+            project(match=match(aliases=aliases), kev_records=partial)["exploitation"]["active"]["state"], "unknown"
+        )
+        complete = {alias: None for alias in aliases}
+        self.assertEqual(
+            project(match=match(aliases=aliases), kev_records=complete)["exploitation"]["active"]["state"],
+            "not-in-current-kev",
+        )
+
+    def test_aliases_beyond_the_permitted_limit_prevent_a_negative(self) -> None:
+        aliases = self.aliases(33)
+        item = project(match=match(aliases=aliases), kev_records={alias: None for alias in aliases})
+        self.assertEqual(item["exploitation"]["active"]["state"], "unknown")
+        self.assertIn("ADVISORY_ALIAS_LIMIT_EXCEEDED", item["unknowns"])
+
 
 if __name__ == "__main__":
     unittest.main()

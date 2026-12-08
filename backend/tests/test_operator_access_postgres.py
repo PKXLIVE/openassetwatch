@@ -2381,12 +2381,24 @@ class OperatorAccessPostgresTests(unittest.TestCase):
             bound = parameters if isinstance(parameters, dict) else {}
             site_keys = [key for key, value in bound.items() if "site" in key and value]
             # The same statement with its site values pointed at a site that does not exist: a read that
-            # really filters on the bound site returns something different.
-            elsewhere = self.execute_again(statement, {**bound, **{key: "site-absent" for key in site_keys}})
+            # really filters on the bound site returns something different. Array-bound site values
+            # (authorized site lists) are replaced by an array.
+            absent = {key: ["site-absent"] if isinstance(bound[key], (list, tuple)) else "site-absent"
+                      for key in site_keys}
+            elsewhere = self.execute_again(statement, {**bound, **absent})
+            site_values = {
+                str(value)
+                for key in site_keys
+                for value in (bound[key] if isinstance(bound[key], (list, tuple)) else [bound[key]])
+            }
             reads.append({
                 "statement": " ".join(statement.split()),
-                "site_values": sorted({str(bound[key]) for key in site_keys}),
-                "match_values": sorted({str(value) for key, value in bound.items() if key.startswith("match_id")}),
+                "site_values": sorted(site_values),
+                "match_values": sorted({
+                    str(item)
+                    for key, value in bound.items() if key.startswith("match_id")
+                    for item in (value if isinstance(value, (list, tuple)) else [value])
+                }),
                 "result_sites": sites,
                 "row_count": len(result),
                 "result": result,
@@ -2476,6 +2488,43 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         if target:
             with open(target, "w", encoding="utf-8") as handle:
                 json.dump(evidence, handle, indent=2, default=str)
+
+    def test_critical_exposure_reads_no_foreign_site_factors(self) -> None:
+        """Both sites hold KEV factors; a site-a critical exposure read touches none of site-b's data."""
+
+        from sqlalchemy import event
+
+        _, catalog = self.seed_kev_factors()
+        held = self.site_vulnerability_rows()
+        for site in ("site-a", "site-b"):
+            self.assertTrue(held[site]["factors"], site)
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        statements: list[tuple[str, Any]] = []
+
+        def record(_connection: Any, _cursor: Any, statement: str, parameters: Any, *_: Any) -> None:
+            statements.append((statement, dict(parameters) if isinstance(parameters, dict) else parameters))
+
+        event.listen(self.database_engine, "before_cursor_execute", record)
+        try:
+            listing = self.body(alice, "/critical-exposures?site_id=site-a")
+            self.assertGreaterEqual(listing["total"], 1, listing)
+            detail = self.body(alice, f"/critical-exposures/{listing['items'][0]['finding_id']}")
+        finally:
+            event.remove(self.database_engine, "before_cursor_execute", record)
+        self.assertEqual(detail["exploitation"]["active"]["state"], "reported-in-kev")
+        self.assertEqual(detail["exploitation"]["active"]["catalog_version"], catalog.catalog_version)
+        self.assertEqual(detail["temporal"]["inputs"]["exploitation"]["version"], catalog.catalog_version)
+        reads = self.executed_vulnerability_reads(statements)
+        self.assert_reads_restricted_to(reads, "site-a", held["site-a"]["matches"])
+        flat = [" ".join(statement.split()) for statement, _ in statements]
+        # Membership is one catalog-only statement per projection; it never touches site data.
+        membership = [s for s in flat if "FROM kev_catalog_imports kci" in s and "kev_records kr" in s]
+        self.assertEqual(len(membership), 2, membership)
+        for statement in membership:
+            self.assertNotRegex(statement, r"vulnerability_(priority_factors|matches)|control_tower_assets")
+        self.assertEqual([s for s in flat if "FROM kev_records kr WHERE kr.active = TRUE" in s], [])
+        self.assertNotIn("site-b", json.dumps([listing, detail]))
 
     # ------------------------------------------------------ critical exposure
 
@@ -2626,8 +2675,14 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertTrue(listing["ordering_complete"])
         self.assertEqual((listing["offset"], listing["truncated"]), (0, False))
         self.assertEqual(item["temporal"]["conflicts"], [])
+        self.assertEqual(item["temporal"]["unverifiable"], [])
         self.assertEqual(item["temporal"]["historical_reconstruction"], "exposure-evidence-only")
         self.assertTrue(item["exposure"]["services_complete"])
+        # The declared advisory criteria, read for the matched affected entry.
+        declared = {"state": "declared", "exact_versions": [], "fixed_versions": ["2.49.1"],
+                    "ranges": [{"introduced": "2.0.0", "introduced_unbounded": False, "introduced_inclusive": True,
+                                "fixed": "2.49.1", "fixed_inclusive": False, "last_affected_inclusive": True}]}
+        self.assertEqual(item["applicability"]["declared_criteria"], declared)
         # The protected decision read and the critical exposure view agree.
         decision = self.body(alice, f"/decisions/findings/{finding_id}")
         self.assertEqual((item["decision"]["action_band"], item["decision"]["urgency"],
@@ -2656,6 +2711,11 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(rita.call("GET", f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true&{old}")
                          .status, 409)
         self.assertParity(bob, f"/critical-exposures/{finding_id}?{old}", f"/critical-exposures/{missing}?{old}")
+        # A future cutoff is refused, also for a site with nothing to project.
+        future = "as_of=" + (datetime.now(timezone.utc) + timedelta(days=1)).isoformat().replace("+", "%2B")
+        self.assertEqual(alice.call("GET", f"/critical-exposures?site_id=site-a&{future}").status, 400)
+        self.assertEqual(alice.call("GET", f"/critical-exposures/{finding_id}?{future}").status, 400)
+        self.assertEqual(bob.call("GET", f"/critical-exposures?site_id=site-b&{future}").status, 400)
 
         # The sanitized packet: identical for the identical snapshot, allowlisted, optionally blinded.
         as_of = item["as_of"].replace("+", "%2B")
@@ -2676,6 +2736,12 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(first["applicability"]["status"], "affected")
         self.assertNotIn("status", blinded["applicability"])
         self.assertEqual(blinded["software"]["installed_version"], "2.49.0")
+        criteria = {"state": "declared", "exact_versions": [], "fixed_versions": ["2.49.1"],
+                    "ranges": [">=2.0.0, <2.49.1"]}
+        for packet in (first, blinded):
+            self.assertEqual(packet["applicability"]["version_criteria"], criteria)
+            self.assertNotIn("affected_range", packet["applicability"])
+            self.assertNotIn("fixed_version", packet["applicability"])
         # The digest covers exactly the delivered JSON.
         for packet in (first, blinded):
             content = {key: value for key, value in packet.items() if key != "content_digest"}
@@ -2713,6 +2779,11 @@ class OperatorAccessPostgresTests(unittest.TestCase):
             self.assertEqual(entry["applicability"]["match_status"], "identity-uncertain")
             self.assertEqual(entry["software"]["product_identity"]["state"], "candidate")
             self.assertIn("PRODUCT_IDENTITY_NOT_REVIEWED", entry["unknowns"])
+        # The uncertain outcome changes no declared criteria in the blinded packet.
+        uncertain = self.body(rita, f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true")
+        self.assertEqual(uncertain["applicability"]["version_criteria"], criteria)
+        self.assertNotIn("status", uncertain["applicability"])
+        self.assertNotIn("decision", uncertain)
 
         # A missing mapping (catalog without it) keeps the uncertainty, the history and the open findings.
         with open(os.path.join(directory, "product-mappings.json"), "w", encoding="utf-8") as handle:

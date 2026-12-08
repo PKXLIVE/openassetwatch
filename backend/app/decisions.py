@@ -294,6 +294,10 @@ _RULE_KNOWN_EXPLOITED_CRITICAL_ASSET = DecisionRuleDefinition(
     False,
 )
 
+# Decision rules whose identifier reveals an operator-assigned importance.
+# Readers that must not learn importance (the AI Advisor) neutralize them.
+IMPORTANCE_DERIVED_DECISION_RULES = frozenset({_RULE_KNOWN_EXPLOITED_CRITICAL_ASSET.rule_id})
+
 
 def _renumbered(rules: Sequence[DecisionRuleDefinition]) -> tuple[DecisionRuleDefinition, ...]:
     return tuple(

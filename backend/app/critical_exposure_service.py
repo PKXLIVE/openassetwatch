@@ -5,6 +5,12 @@ site is applied in each query, not only to the output. All eligible decisions
 of the site, up to a fixed processing cap, are projected and ranked before any
 page is cut, so a page never hides a higher-ranked item. Beyond the cap the
 ranking is reported incomplete instead of being implied.
+
+Reported exploitation comes from one catalog-only membership read per
+projection, so every item names the same catalog revision and no site's
+priority factors are read. Cutoffs in the future are refused; an explicit
+cutoff is refused when any input was recorded after it or its time cannot be
+established.
 """
 
 from __future__ import annotations
@@ -12,20 +18,28 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
-from .critical_exposure import VULNERABILITY_FINDING_RULES, cve_aliases, project_exposure, rank_exposures
+from .critical_exposure import (
+    VULNERABILITY_FINDING_RULES,
+    permitted_cve_aliases,
+    project_exposure,
+    rank_exposures,
+)
 from .database import list_control_tower_assets
 
 
 MAX_ELIGIBLE = 1_000
 MAX_SERVICES_PER_ASSET = 64
-MAX_KEV_LOOKUPS = 2_000
 _DECISION_PAGE = 200
 _MAX_DECISION_OFFSET = 10_000
 _MATCH_CHUNK = 200
+# The asset store reads at most 500 requested IDs per call.
+_ASSET_BATCH = 500
+_ADVISORY_CHUNK = 200
+_ADVISORY_ROWS = 20_000
 
 
 class HistoricalSnapshotUnsupported(Exception):
-    """An input without history was recorded after the requested cutoff."""
+    """An input without history was recorded after the cutoff, or its time cannot be established."""
 
     def __init__(self, conflicts: list[str]) -> None:
         super().__init__("historical snapshot unsupported: " + ", ".join(conflicts))
@@ -51,24 +65,33 @@ class CriticalExposureReader:
         vulnerability_store: Any,
         exposure_store: Any,
         kev_store: Any,
+        advisory_store: Any,
         list_assets: Callable[..., list[dict[str, Any]]] = list_control_tower_assets,
         max_eligible: int = MAX_ELIGIBLE,
+        clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
         self._decisions = decision_store
         self._findings = finding_store
         self._matches = vulnerability_store
         self._exposure = exposure_store
         self._kev = kev_store
+        self._advisories = advisory_store
         self._list_assets = list_assets
         self._max_eligible = max_eligible
+        self._clock = clock
 
-    @staticmethod
-    def _cutoff(as_of: datetime | None) -> tuple[datetime, bool]:
+    def _cutoff(self, as_of: datetime | None) -> tuple[datetime, bool]:
+        """The cutoff and whether it was explicit; checked before any read, so an empty site refuses too."""
+
+        now = self._clock().astimezone(timezone.utc)
         if as_of is None:
-            return datetime.now(timezone.utc), False
+            return now, False
         if as_of.tzinfo is None:
             raise ValueError("as_of must include a timezone")
-        return as_of.astimezone(timezone.utc), True
+        cutoff = as_of.astimezone(timezone.utc)
+        if cutoff > now:
+            raise ValueError("as_of must not be in the future")
+        return cutoff, True
 
     def _eligible_decisions(self, site_id: str) -> tuple[list[dict[str, Any]], bool]:
         """Eligible current decisions of the site and whether that is all of them."""
@@ -104,6 +127,38 @@ class CriticalExposureReader:
                     matches[str(item["match_id"])] = item
         return matches
 
+    def _assets(self, site_id: str, asset_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Every requested asset of the site, read in batches within the store limit."""
+
+        assets: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(asset_ids), _ASSET_BATCH):
+            for asset in self._list_assets(
+                site_id=site_id, authorized_sites=(site_id,), asset_ids=asset_ids[start : start + _ASSET_BATCH]
+            ):
+                if asset.get("site_id") == site_id:
+                    assets[str(asset["asset_id"])] = asset
+        return assets
+
+    def _declared_criteria(self, matches: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+        """The advisory's declared version criteria for each match's affected entry, by affected ID.
+
+        Advisory records are global reference data, not site data. An entry
+        that cannot be read is absent, and the projection reports it unavailable.
+        """
+
+        advisory_ids = sorted({str(item["advisory_id"]) for item in matches.values() if item.get("advisory_id")})
+        wanted = {str(item["affected_id"]) for item in matches.values() if item.get("affected_id")}
+        criteria: dict[str, dict[str, Any]] = {}
+        for start in range(0, len(advisory_ids), _ADVISORY_CHUNK):
+            rows = self._advisories.list_advisories_for_matching(
+                advisory_ids=advisory_ids[start : start + _ADVISORY_CHUNK], limit=_ADVISORY_ROWS
+            )
+            for row in rows:
+                affected_id = str(row.get("affected_id") or "")
+                if affected_id in wanted:
+                    criteria[affected_id] = row
+        return criteria
+
     def _service_exposures(self, site_id: str, asset_id: str, as_of: datetime) -> tuple[list[dict[str, Any]], bool]:
         """Up to the per-asset cap of service results, and whether that is every service."""
 
@@ -138,17 +193,17 @@ class CriticalExposureReader:
             ]
 
         matches = self._linked_matches(site_id, {value for finding in findings.values() for value in linked(finding)})
+        criteria = self._declared_criteria(matches)
         asset_ids = sorted({str(item["asset_id"]) for item in decisions if item.get("asset_id")})
-        assets = {
-            str(asset["asset_id"]): asset
-            for asset in self._list_assets(site_id=site_id, authorized_sites=(site_id,), asset_ids=asset_ids)
-            if asset.get("site_id") == site_id
-        }
+        assets = self._assets(site_id, asset_ids)
         services = {asset_id: self._service_exposures(site_id, asset_id, as_of) for asset_id in asset_ids}
 
-        kev_catalog = dict(self._kev.public_catalog_status(now=as_of))
-        kev_catalog["activated_at"] = self._kev.active_catalog_activated_at() if kev_catalog.get("active_catalog") else None
-        memberships: dict[str, Any] = {}
+        # One read: catalog revision, freshness at the cutoff, activation time
+        # and membership of every permitted alias of every linked match.
+        aliases = sorted({alias for item in matches.values() for alias in permitted_cve_aliases(item)})
+        membership = self._kev.catalog_membership(aliases, now=as_of)
+        kev_catalog = {key: membership.get(key) for key in ("freshness", "active_catalog", "activated_at")}
+        checked = membership.get("records") or {}
 
         items = []
         for decision in decisions:
@@ -159,12 +214,7 @@ class CriticalExposureReader:
             match = next((matches[value] for value in linked(finding) if value in matches), None)
             records: dict[str, Any] | None = None
             if kev_catalog.get("active_catalog") and match is not None:
-                records = {}
-                for alias in cve_aliases(match):
-                    if alias not in memberships and len(memberships) < MAX_KEV_LOOKUPS:
-                        memberships[alias] = self._kev.get_record(alias)
-                    if alias in memberships:
-                        records[alias] = memberships[alias]
+                records = {alias: checked[alias] for alias in permitted_cve_aliases(match) if alias in checked}
             asset_services, services_complete = services.get(asset_id, ([], True))
             item = project_exposure(
                 decision=decision,
@@ -176,18 +226,24 @@ class CriticalExposureReader:
                 kev_catalog=kev_catalog,
                 kev_records=records,
                 as_of=as_of,
+                declared_criteria=criteria.get(str((match or {}).get("affected_id") or "")),
             )
-            if explicit and item["temporal"]["conflicts"]:
-                raise HistoricalSnapshotUnsupported(item["temporal"]["conflicts"])
+            temporal = item["temporal"]
+            if explicit and (temporal["conflicts"] or temporal["unverifiable"]):
+                raise HistoricalSnapshotUnsupported(
+                    temporal["conflicts"] + [f"{name}:unverifiable" for name in temporal["unverifiable"]]
+                )
             items.append(item)
         return rank_exposures(items, complete=complete)
 
     def site_exposures(self, site_id: str, *, as_of: datetime | None = None) -> list[dict[str, Any]]:
         """Every eligible item of one site (up to the cap), in authoritative order.
 
-        Without ``as_of`` the current time is used. An explicit cutoff is
-        reproducible while no input without history changes; once one was
-        recorded after it, ``HistoricalSnapshotUnsupported`` is raised.
+        Without ``as_of`` the current time is used. A future cutoff raises
+        ``ValueError``. An explicit cutoff is reproducible while no input
+        without history changes; once one was recorded after it, or when an
+        input's time cannot be established, ``HistoricalSnapshotUnsupported``
+        is raised.
         """
 
         cutoff, explicit = self._cutoff(as_of)

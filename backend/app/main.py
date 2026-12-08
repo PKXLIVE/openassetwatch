@@ -3579,11 +3579,13 @@ def _critical_exposure_reader() -> CriticalExposureReader:
         vulnerability_store=_vulnerability_store(),
         exposure_store=_exposure_evidence_store(),
         kev_store=_kev_store(),
+        advisory_store=_advisory_store(),
     )
 
 
 _HISTORICAL_SNAPSHOT_DETAIL = (
-    "historical snapshot unsupported: a decision, match, KEV catalog or asset input was recorded after as_of"
+    "historical snapshot unsupported: a decision, match, KEV catalog or asset input was recorded after as_of "
+    "or its time cannot be established"
 )
 
 

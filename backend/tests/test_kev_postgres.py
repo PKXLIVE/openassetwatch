@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -47,6 +47,23 @@ SITE_ID_B = "site-kev-postgres-b"
 ASSET_ID_B = "asset-kev-postgres-b"
 COMPONENT_ID_B = "cmp_" + "4" * 32
 MATCH_ID_B = "vmt_" + "5" * 32
+
+
+def _membership(engine, cve_ids, *, now):
+    """Catalog membership and every statement it executed."""
+
+    store = SqlKevStore()
+    store.ensure_schema()
+    statements: list[str] = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        return store.catalog_membership(cve_ids, now=now), statements
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
 
 
 def _catalog(name: str):
@@ -467,6 +484,21 @@ class KevPostgresLifecycleTests(unittest.TestCase):
         self.assertEqual(current_factors, 1)
         self.assertGreaterEqual(deactivation_history, 1)
 
+        # Catalog-only membership after rotation: one statement, the active
+        # revision only, and no priority factor, match or other site table.
+        requested = ["CVE-2099-10002", "cve-2099-10004", "CVE-2099-10009"]
+        membership, statements = _membership(engine, requested, now=NOW + timedelta(days=21))
+        self.assertEqual(membership["active_catalog"]["catalog_version"], "2099.01.02")
+        self.assertIsNotNone(membership["activated_at"])
+        self.assertEqual(sorted(membership["records"]), ["CVE-2099-10002", "CVE-2099-10004", "CVE-2099-10009"])
+        self.assertIsNone(membership["records"]["CVE-2099-10002"])  # withdrawn by the rotation
+        self.assertIsNotNone(membership["records"]["CVE-2099-10004"])
+        self.assertIsNone(membership["records"]["CVE-2099-10009"])
+        self.assertEqual(len(statements), 1)
+        for table in ("vulnerability_priority_factors", "vulnerability_matches", "control_tower_assets"):
+            self.assertNotIn(table, statements[0])
+        rotated_activation = membership["activated_at"]
+
         with engine.begin() as connection:
             rollback_result = import_kev_catalog(
                 connection,
@@ -501,6 +533,12 @@ class KevPostgresLifecycleTests(unittest.TestCase):
             )
         self.assertTrue(rollback_result["reactivated"])
         self.assertEqual(active_after_fix, 0)
+        restored, statements = _membership(engine, requested, now=NOW + timedelta(days=22))
+        self.assertEqual(restored["active_catalog"]["catalog_version"], "2099.01.01")
+        self.assertIsNotNone(restored["records"]["CVE-2099-10002"])
+        self.assertIsNone(restored["records"]["CVE-2099-10004"])
+        self.assertNotEqual(restored["activated_at"], rotated_activation)
+        self.assertEqual(len(statements), 1)
         self.assertEqual(fixed_result["deactivated_factor_count"], 1)
         self.assertGreaterEqual(match_history, 5)
 
