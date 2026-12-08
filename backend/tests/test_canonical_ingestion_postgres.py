@@ -999,7 +999,7 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
         scope = {"site_id": "site-canonical-a", "asset_id": asset_id}
         engine = self.database_engine
 
-        def submit(step, records, status="complete"):
+        def submit(step, records, status="complete", context=None):
             observed = now + timedelta(seconds=step)
             accepted = ingest(
                 endpoint_envelope(
@@ -1010,7 +1010,7 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
                         status=status,
                         asset_id=asset_id,
                     ),
-                    context=self._windows_context,
+                    context=context or self._windows_context,
                     received_at=observed,
                 )
             )
@@ -1053,6 +1053,38 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
                     ).all()
                 }
 
+        def agent_presence():
+            with engine.connect() as connection:
+                return {
+                    (row[0], row[1], row[2]): row[3]
+                    for row in connection.execute(
+                        text(
+                            "SELECT component_id, agent_source_id, collection_source_id, active "
+                            "FROM component_source_presence WHERE asset_id=:asset_id"
+                        ),
+                        {"asset_id": asset_id},
+                    ).all()
+                }
+
+        def citations(component_id):
+            return {
+                value
+                for value in matches()[component_id]["evidence_ids"]
+                if value.startswith(("cpe_", "cpv_"))
+            }
+
+        def stored_evidence(component_id):
+            with engine.connect() as connection:
+                return set(
+                    connection.execute(
+                        text(
+                            "SELECT evidence_id FROM component_evidence "
+                            "WHERE component_id=:component_id"
+                        ),
+                        {"component_id": component_id},
+                    ).scalars()
+                )
+
         def evidence_window(evidence_ids):
             with engine.connect() as connection:
                 return {
@@ -1071,9 +1103,129 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
             components=components,
             matches=matches,
             presence=presence,
+            agent_presence=agent_presence,
+            citations=citations,
+            stored_evidence=stored_evidence,
             evidence_window=evidence_window,
             engine=engine,
         )
+
+    def _second_windows_agent(self):
+        """A second bound endpoint agent in the same site (fictional)."""
+
+        context = SimpleNamespace(
+            site_id="site-canonical-a",
+            agent_id="agent_" + "8" * 32,
+            deployment_id="deployment-fictional-b",
+            credential_id="acred_" + "9" * 32,
+        )
+        with self.database_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO agent_enrollments (agent_id, site_id, display_name, "
+                    "agent_type, updated_at, identity_status) VALUES (:agent_id, "
+                    ":site_id, 'Fictional Endpoint B', 'endpoint-agent', NOW(), 'active')"
+                ),
+                {"agent_id": context.agent_id, "site_id": context.site_id},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO endpoint_agent_credentials (credential_id, "
+                    "token_lookup_id, credential_digest, agent_id, site_id, "
+                    "deployment_id, agent_type, status) VALUES (:credential_id, "
+                    ":lookup_id, :digest, :agent_id, :site_id, :deployment_id, "
+                    "'endpoint-agent', 'active')"
+                ),
+                {
+                    "credential_id": context.credential_id,
+                    "lookup_id": "a" * 32,
+                    "digest": "b" * 64,
+                    "agent_id": context.agent_id,
+                    "site_id": context.site_id,
+                    "deployment_id": context.deployment_id,
+                },
+            )
+        return context
+
+    def test_source_less_complete_inventory_cannot_withdraw_native_presence(self) -> None:
+        installed = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        h = self._windows_harness("windows-sourceless-host")
+        h.submit(1, (installed,))
+        (installation_id,) = h.components()
+        status = h.matches()[installation_id]["match_status"]
+        self.assertNotIn(status, {"fixed", "not-affected"})
+
+        # A complete inventory with no software-source declarations says
+        # nothing about the registry views: no withdrawal, no remediation.
+        h.submit(2, (), status={})
+        self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+        self.assertTrue(h.presence()[(installation_id, "windows-uninstall-64")])
+        self.assertEqual(h.matches()[installation_id]["match_status"], status)
+
+        # Positive control: explicit complete coverage of the exact view does
+        # withdraw it, and the removal is recognized.
+        h.submit(3, (), status={"64": "complete"})
+        self.assertEqual(h.components(), {installation_id: ("9.8.1", False)})
+        self.assertEqual(h.matches()[installation_id]["match_status"], "not-affected")
+
+    def test_second_agent_cannot_take_or_withdraw_another_agents_installation(self) -> None:
+        h = self._windows_harness("windows-shared-host")
+        agent_b = self._second_windows_agent()
+        lower = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        higher = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0")
+        h.submit(1, (lower,))
+        (installation_id,) = h.components()
+        # Presence is keyed by the server-derived authenticated source.
+        ((_, a_id, _),) = h.agent_presence()
+        status = h.matches()[installation_id]["match_status"]
+
+        # Agent B reports the same view and key at a higher version, complete.
+        # A's live installation keeps its identity, version and presence.
+        h.submit(2, (higher,), context=agent_b)
+        current = h.components()
+        self.assertEqual(current[installation_id], ("9.8.1", True))
+        (other_id,) = set(current) - {installation_id}
+        self.assertEqual(current[other_id], ("10.2.0", True))
+        (b_id,) = {agent for _, agent, _ in h.agent_presence()} - {a_id}
+        self.assertTrue(h.agent_presence()[(installation_id, a_id, "windows-uninstall-64")])
+        self.assertEqual(h.matches()[installation_id]["installed_version"], "9.8.1")
+        self.assertEqual(h.matches()[installation_id]["match_status"], status)
+
+        # B's explicit empty coverage withdraws only B's own presence.
+        h.submit(3, (), status={"64": "complete"}, context=agent_b)
+        presence = h.agent_presence()
+        self.assertTrue(presence[(installation_id, a_id, "windows-uninstall-64")])
+        self.assertFalse(presence[(other_id, b_id, "windows-uninstall-64")])
+        self.assertEqual(h.components()[installation_id], ("9.8.1", True))
+
+        # Both agents describing the same version correlate on one installation;
+        # one agent's withdrawal leaves it active while the other still reports it.
+        h.submit(4, (lower,), context=agent_b)
+        self.assertTrue(h.agent_presence()[(installation_id, b_id, "windows-uninstall-64")])
+        h.submit(5, (), status={"64": "complete"})
+        self.assertEqual(h.components()[installation_id], ("9.8.1", True))
+        self.assertNotIn(h.matches()[installation_id]["match_status"], {"fixed", "not-affected"})
+
+    def test_unknown_version_observation_never_supports_a_known_version(self) -> None:
+        h = self._windows_harness("windows-unknown-host")
+        known = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        unknown = ("64", "{TOOLKIT-64}", "Fictional Toolkit", None)
+        h.submit(1, (known,))
+        (installation_id,) = h.components()
+        known_citations = h.citations(installation_id)
+        self.assertTrue(known_citations)
+
+        h.submit(2, (unknown,))
+        self.assertEqual(h.components(), {installation_id: (None, True)})
+        unknown_evidence = h.stored_evidence(installation_id) - known_citations
+        self.assertTrue(unknown_evidence)
+
+        h.submit(3, (known,))
+        self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+        cited = h.citations(installation_id)
+        # The unknown reading stays stored as unknown and never supports 9.8.1.
+        self.assertEqual(cited, known_citations)
+        self.assertTrue(unknown_evidence <= h.stored_evidence(installation_id))
 
     def test_partial_or_failed_registry_view_cannot_transfer_an_active_identity(self) -> None:
         lower = ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1")

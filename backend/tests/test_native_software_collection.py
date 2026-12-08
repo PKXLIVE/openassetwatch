@@ -465,7 +465,7 @@ class NativeWindowsIdentityLifecycleTests(NativeWindowsRegistryIdentityTests):
     HIGHER = ("64", "{B-64}", "Fictional Toolkit", "10.2.0")
     BASE_ID = "cmp_950a5c0da60929adf3d59265c913168e"
 
-    def _resolve(self, records, persisted, active_sources=None, statuses=None):
+    def _resolve(self, records, persisted, source_presence=None, statuses=None):
         components, snapshots = self._normalize(windows_registry_payload(records, statuses))
         candidates = native_identity_candidates(components)
         known = {
@@ -473,7 +473,7 @@ class NativeWindowsIdentityLifecycleTests(NativeWindowsRegistryIdentityTests):
             for component_id, version in persisted.items()
             if component_id in candidates
         }
-        resolved = resolve_native_identities(components, known, active_sources or {})
+        resolved = resolve_native_identities(components, known, source_presence or {})
         self._assert_fully_accounted(resolved, snapshots)
         return {component.version: component.component_id for component in resolved}
 
@@ -509,7 +509,7 @@ class NativeWindowsIdentityLifecycleTests(NativeWindowsRegistryIdentityTests):
         self.assertEqual(upgraded, {"10.2.0": self.BASE_ID})
 
     def test_partial_view_cannot_hand_an_active_identity_to_another_version(self) -> None:
-        active_in_32 = {self.BASE_ID: frozenset({"windows-uninstall-32"})}
+        active_in_32 = {self.BASE_ID: frozenset({(AGENT_SOURCE_ID, "windows-uninstall-32", True)})}
         higher_64 = (("64", "{B-64}", "Fictional Toolkit", "10.2.0"),)
         for statuses in (
             {"32": "partial", "64": "complete"},
@@ -527,17 +527,29 @@ class NativeWindowsIdentityLifecycleTests(NativeWindowsRegistryIdentityTests):
         upgraded = self._resolve(
             (self.HIGHER,),
             {self.BASE_ID: "9.8.1"},
-            {self.BASE_ID: frozenset({"windows-uninstall-64"})},
+            {self.BASE_ID: frozenset({(AGENT_SOURCE_ID, "windows-uninstall-64", True)})},
             {"32": "complete", "64": "complete"},
         )
         self.assertEqual(upgraded, {"10.2.0": self.BASE_ID})
         partial = self._resolve(
             (self.HIGHER,),
             {self.BASE_ID: "9.8.1"},
-            {self.BASE_ID: frozenset({"windows-uninstall-64"})},
+            {self.BASE_ID: frozenset({(AGENT_SOURCE_ID, "windows-uninstall-64", True)})},
             {"32": "complete", "64": "partial"},
         )
         self.assertNotEqual(partial["10.2.0"], self.BASE_ID)
+
+    def test_another_agents_presence_never_hands_over_its_identity(self) -> None:
+        other = "agent_" + "8" * 32
+        for active in (True, False):
+            with self.subTest(other_presence_active=active):
+                resolved = self._resolve(
+                    (self.HIGHER,),
+                    {self.BASE_ID: "9.8.1"},
+                    {self.BASE_ID: frozenset({(other, "windows-uninstall-64", active)})},
+                    {"32": "complete", "64": "complete"},
+                )
+                self.assertNotEqual(resolved["10.2.0"], self.BASE_ID)
 
     def test_windows_evidence_ids_are_version_specific_and_others_unchanged(self) -> None:
         lower, _ = self._normalize(windows_registry_payload((("64", "{K}", "Fictional Toolkit", "9.8.1"),)))

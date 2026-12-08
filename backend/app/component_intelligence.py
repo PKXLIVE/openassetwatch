@@ -1185,25 +1185,27 @@ def native_identity_candidates(
 def resolve_native_identities(
     components: Sequence[NormalizedComponent],
     persisted_versions: Mapping[str, str | None],
-    active_sources: Mapping[str, frozenset[str]] | None = None,
+    source_presence: Mapping[str, frozenset[tuple[str, str, bool]]] | None = None,
 ) -> tuple[NormalizedComponent, ...]:
     """Keep persisted Windows install identities stable.
 
     ``persisted_versions`` maps already persisted component IDs among
     ``native_identity_candidates`` to their stored version, and
-    ``active_sources`` maps them to the registry views where they are still
-    actively present. An install that already has a version-qualified
-    component keeps it, and the base component stays with the version it
-    already describes, so findings and evidence never move to a different
-    installed version. A version without a persisted identity takes a
-    persisted base component only as an in-place change: every view where the
-    base is still present must report this version in a complete snapshot.
-    Partial, failed or omitted coverage cannot transfer it. Otherwise the
-    version takes its version-qualified identity. The result is a fixpoint:
-    resolving again after persisting it returns the same identities.
+    ``source_presence`` maps them to their stored presence as
+    ``(agent_source_id, collection_source_id, active)``. An install that
+    already has a version-qualified component keeps it, and the base component
+    stays with the version it already describes, so findings and evidence
+    never move to a different installed version. A version without a
+    persisted identity takes a persisted base component only as an in-place
+    change reported by the same authenticated agent that holds all of its
+    presence: every view where that agent still has it present must report
+    this version in a complete snapshot. Partial, failed or omitted coverage,
+    or another agent's presence, cannot transfer it. Otherwise the version
+    takes its version-qualified identity. The result is a fixpoint: resolving
+    again after persisting it returns the same identities.
     """
 
-    active_sources = active_sources or {}
+    source_presence = source_presence or {}
 
     families: dict[str, list[tuple[int, NormalizedComponent]]] = {}
     resolved = list(components)
@@ -1236,10 +1238,16 @@ def resolve_native_identities(
             )
             if held is not None:
                 _, candidate, _ = forms[base_version]
-                reporting = {record[0] for record in native_source_records(candidate)}
-                if not active_sources.get(family, frozenset()) <= (
-                    reporting & candidate.complete_sources
-                ):
+                agent = candidate.source_id
+                presence = source_presence.get(family, frozenset())
+                covered = {
+                    (agent, record[0])
+                    for record in native_source_records(candidate)
+                    if record[0] in candidate.complete_sources
+                }
+                if any(holder != agent for holder, _, _ in presence) or not {
+                    (holder, view) for holder, view, active in presence if active
+                } <= covered:
                     base_version = None
         else:
             base_version = None

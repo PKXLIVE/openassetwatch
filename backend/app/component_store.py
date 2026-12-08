@@ -256,22 +256,26 @@ def _resolve_persisted_native_identities(
     }
     presence_statement = text(
         """
-        SELECT component_id, collection_source_id
+        SELECT component_id, agent_source_id, collection_source_id, active
         FROM component_source_presence
-        WHERE component_id IN :candidate_ids AND active
+        WHERE component_id IN :candidate_ids
         """
     ).bindparams(bindparam("candidate_ids", expanding=True))
-    active_sources: dict[str, set[str]] = {}
+    source_presence: dict[str, set[tuple[str, str, bool]]] = {}
     for row in connection.execute(
         presence_statement, {"candidate_ids": sorted(candidates)}
     ).mappings():
-        active_sources.setdefault(str(row["component_id"]), set()).add(
-            str(row["collection_source_id"])
+        source_presence.setdefault(str(row["component_id"]), set()).add(
+            (
+                str(row["agent_source_id"]),
+                str(row["collection_source_id"]),
+                bool(row["active"]),
+            )
         )
     return resolve_native_identities(
         components,
         persisted,
-        {key: frozenset(value) for key, value in active_sources.items()},
+        {key: frozenset(value) for key, value in source_presence.items()},
     )
 
 
@@ -791,6 +795,13 @@ def persist_components(
               AND source_id = :source_id
               AND active = TRUE
               AND observed_at <= :observed_at
+              -- Native source presence is withdrawn only by explicit complete
+              -- coverage of its own agent and view, never by an outer
+              -- whole-inventory claim.
+              AND NOT EXISTS (
+                  SELECT 1 FROM component_source_presence sp
+                  WHERE sp.component_id = asset_components.component_id
+              )
             """
             + (
                 "\n              AND component_id NOT IN :observed_ids"
