@@ -83,20 +83,36 @@ func TestOnDemandCycleUsesProcessScopedCAFile(t *testing.T) {
 			_, _ = w.Write([]byte(`{"status":"accepted"}`))
 		}
 	}))
-	state := t.TempDir()
+	// t.TempDir() is group/other-readable under a POSIX 022 umask, which the
+	// private-state checks rightly refuse. Let enrollment create its own 0700
+	// state directory, as the credential package tests do.
+	state := filepath.Join(t.TempDir(), "state")
 	credential := filepath.Join(state, "credential.json")
 	identity := filepath.Join(state, "identity.json")
 	token := "oaw_agent_enroll_v1." + strings.Repeat("a", 32) + "." + strings.Repeat("C", 43) + "\n"
 
+	for _, output := range []string{credential, identity} {
+		if _, err := os.Lstat(output); !os.IsNotExist(err) {
+			t.Fatalf("agent output exists before enrollment: %v", err)
+		}
+	}
+
 	var stdout, stderr bytes.Buffer
-	// Platform trust alone cannot verify the private CA; nothing is stored.
+	// Platform trust alone cannot verify the private CA. The attempt must pass
+	// every local precondition and fail at the TLS handshake, before any HTTP
+	// request reaches the hub, and store nothing.
 	code := runEnroll([]string{"--server-url", serverURL, "--enrollment-token-stdin",
 		"--credential-file", credential, "--identity-file", identity}, strings.NewReader(token), &stdout, &stderr)
-	if code == 0 {
-		t.Fatal("enrollment verified a private CA without --ca-file")
+	if code != 1 || stderr.String() != "endpoint-agent enrollment failed\n" {
+		t.Fatalf("untrusted enrollment code=%d stderr=%q", code, stderr.String())
 	}
-	if _, err := os.Stat(identity); !os.IsNotExist(err) {
-		t.Fatal("failed enrollment left an identity file")
+	if len(paths) != 0 {
+		t.Fatalf("untrusted connection delivered requests %v", paths)
+	}
+	for _, output := range []string{credential, identity} {
+		if _, err := os.Lstat(output); !os.IsNotExist(err) {
+			t.Fatalf("failed enrollment left agent output: %v", err)
+		}
 	}
 
 	stdout.Reset()
