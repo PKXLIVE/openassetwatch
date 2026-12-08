@@ -200,7 +200,12 @@ class MemoryLifecycleStore:
 
 
 class _AdvisoryRows:
-    def list_advisories_for_matching(self, *, advisory_ids, limit):
+    def __init__(self):
+        self.reads = []
+
+    def list_advisories_for_matching(self, *, advisory_ids, revision_heads_for, limit):
+        # Activation reads each chunk's revision heads with its entries.
+        self.reads.append((list(advisory_ids), list(revision_heads_for)))
         return [{"advisory_id": value} for value in advisory_ids]
 
 
@@ -343,7 +348,8 @@ class AdvisoryLifecycleTests(unittest.TestCase):
         )
         service = AdvisorySyncService.__new__(AdvisorySyncService)
         service.store = store
-        service.advisory_store = _AdvisoryRows()
+        rows = _AdvisoryRows()
+        service.advisory_store = rows
         service.evaluator = evaluator
         with (
             patch("app.advisory_sync_service._parse_retained_catalog", side_effect=[(current, "current"), (previous, "previous")]),
@@ -369,6 +375,10 @@ class AdvisoryLifecycleTests(unittest.TestCase):
         self.assertTrue(second["update_findings"])
         self.assertTrue(second["raise_finding_errors"])
         self.assertEqual(result["details"]["chunk_count"], 2)
+        # Every activated advisory is read with its revision, even one left without entries.
+        self.assertEqual([heads for _, heads in rows.reads], [ids for ids, _ in rows.reads])
+        self.assertEqual([ids for ids, _ in rows.reads],
+                         [first["reconcile_advisory_ids"], second["reconcile_advisory_ids"]])
 
 
 class AdvisorySyncApiTests(unittest.TestCase):

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -33,6 +34,7 @@ from app.kev_store import (  # noqa: E402
     refresh_match_priority_factors,
 )
 from app.advisory_transport import PrivateStagingArea  # noqa: E402
+from app.vulnerability_matching import identity_basis  # noqa: E402
 from app.kev_publisher import _verification_registry, sign_kev_bundle  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
@@ -72,6 +74,55 @@ def _catalog(name: str):
 
 def _checksum(catalog) -> str:
     return hashlib.sha256(canonical_kev_bytes(catalog)).hexdigest()
+
+
+def _record_evaluation(connection, match_id: str) -> None:
+    """Append the evaluation record the vulnerability store writes with each match result.
+
+    It names the advisory revision the match evaluated (the catalog's current
+    one) and the component identity basis, so match reads bind the match to
+    that revision as they would a stored result.
+    """
+
+    match = connection.execute(
+        text(
+            "SELECT vm.*, a.checksum AS advisory_checksum FROM vulnerability_matches vm "
+            "JOIN advisories a USING (advisory_id) WHERE vm.match_id = :match_id"
+        ),
+        {"match_id": match_id},
+    ).mappings().one()
+    component = connection.execute(
+        text("SELECT * FROM asset_components WHERE component_id = :component_id"),
+        {"component_id": match["component_id"]},
+    ).mappings().one()
+    connection.execute(
+        text(
+            """
+            INSERT INTO vulnerability_match_history (
+                match_id, site_id, asset_id, component_id, advisory_id,
+                current_status, current_version, current_advisory_checksum,
+                snapshot_json, evaluated_at, evaluation_run_id
+            ) VALUES (
+                :match_id, :site_id, :asset_id, :component_id, :advisory_id,
+                :status, :version, :checksum, CAST(:snapshot AS JSONB),
+                :evaluated_at, :run_id
+            )
+            """
+        ),
+        {
+            "match_id": match_id,
+            "site_id": match["site_id"],
+            "asset_id": match["asset_id"],
+            "component_id": match["component_id"],
+            "advisory_id": match["advisory_id"],
+            "status": match["match_status"],
+            "version": match["installed_version"],
+            "checksum": match["advisory_checksum"],
+            "snapshot": json.dumps({"component_identity": identity_basis(dict(component))}),
+            "evaluated_at": match["evaluated_at"],
+            "run_id": match["last_run_id"],
+        },
+    )
 
 
 def _seed_authoritative_match(connection) -> None:
@@ -210,6 +261,7 @@ def _seed_authoritative_match(connection) -> None:
             "now": NOW,
         },
     )
+    _record_evaluation(connection, MATCH_ID)
 
 
 def _seed_second_site_match(connection) -> None:
@@ -293,6 +345,7 @@ def _seed_second_site_match(connection) -> None:
             "source_match_id": MATCH_ID,
         },
     )
+    _record_evaluation(connection, MATCH_ID_B)
 
 
 def _write_signed_fixture(

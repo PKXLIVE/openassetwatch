@@ -35,6 +35,7 @@ from app.verification_contracts import (
 )
 from app.verification_store import SqlVerificationStore
 from app.vulnerability_contracts import VulnerabilityMatchResponse
+from app.vulnerability_matching import identity_basis
 from app.vulnerability_store import SqlVulnerabilityStore
 
 
@@ -181,6 +182,34 @@ class VerificationPostgresTests(unittest.TestCase):
             """,
             m=MATCH_ID, c=COMPONENT_ID, a=ADVISORY_ID, t=at(0),
         )
+        self._record_evaluation(at(0))
+
+    def _record_evaluation(self, when: datetime) -> None:
+        """Append the evaluation record the vulnerability store writes with each match result.
+
+        The record names the advisory revision evaluated (the catalog's
+        current one) and the component identity basis, so the published
+        match row binds to that revision as a stored result would.
+        """
+
+        (component,) = self._rows("SELECT * FROM asset_components WHERE component_id = :c", c=COMPONENT_ID)
+        (match,) = self._rows(
+            "SELECT match_status, installed_version, evaluated_at FROM vulnerability_matches WHERE match_id = :m",
+            m=MATCH_ID,
+        )
+        self._exec(
+            """
+            INSERT INTO vulnerability_match_history (
+                match_id, site_id, asset_id, component_id, advisory_id, current_status, current_version,
+                current_advisory_checksum, snapshot_json, evaluated_at, evaluation_run_id
+            ) VALUES (:m, 'site-a', 'asset-a', :c, :a, :status, :version, :checksum,
+                      CAST(:snapshot AS JSONB), :t, 'vrun_1')
+            """,
+            m=MATCH_ID, c=COMPONENT_ID, a=ADVISORY_ID, status=match["match_status"],
+            version=match["installed_version"],
+            checksum=self._rows("SELECT checksum FROM advisories WHERE advisory_id = :a", a=ADVISORY_ID)[0]["checksum"],
+            snapshot=json.dumps({"component_identity": identity_basis(component)}), t=match["evaluated_at"],
+        )
 
     def _inventory(
         self,
@@ -274,6 +303,7 @@ class VerificationPostgresTests(unittest.TestCase):
             """,
             status=status, reasons=json.dumps([reason]), installed=installed, t=when, m=MATCH_ID,
         )
+        self._record_evaluation(when)
 
     def _evaluate(self, when: datetime):
         # No injected inputs: findings load assets and matches through the
@@ -337,12 +367,13 @@ class VerificationPostgresTests(unittest.TestCase):
         self.assertEqual(match["component_source_snapshot_id"], self.first_snapshot)
         # The list route's match contract accepts the new projection fields.
         # Only the named internal enrichment stays behind the HTTP boundary:
-        # KEV detail and the latest evaluation record (revision and identity
-        # basis), which the reader and Advisor use and the route never emits.
+        # KEV detail, the latest evaluation record (revision and identity
+        # basis) and the joined catalog revision's checksum, which the reader
+        # and Advisor use and the route never emits.
         page = SqlVulnerabilityStore().list_matches(site_id="site-a")
         listed = page["items"][0]
         internal = {"kev", "evaluated_advisory_checksum", "evaluated_status", "evaluated_version",
-                    "evaluation_recorded_at", "component_identity"}
+                    "evaluation_recorded_at", "component_identity", "catalog_advisory_checksum"}
         self.assertEqual(set(listed) - set(VulnerabilityMatchResponse.model_fields), internal)
         VulnerabilityMatchResponse.model_validate({key: value for key, value in listed.items() if key not in internal})
         from app.main import _published_vulnerability_page
@@ -658,6 +689,9 @@ class VerificationPostgresTests(unittest.TestCase):
             "fixed_versions": [fixed], "exact_versions": [], "architectures": [], "platforms": [],
             "current": True, "withdrawn_at": None, "checksum": "c" * 63 + fixed[-1],
         }
+        # The catalog holds the revision the matcher reads, as an activation leaves it.
+        self._exec("UPDATE advisories SET checksum = :c WHERE advisory_id = :a",
+                   c=affected["checksum"], a=ADVISORY_ID)
         evaluate_vulnerabilities(
             trigger_type="test", requested_by="unit-test", site_id="site-a", asset_id="asset-a",
             now=when, store=SqlVulnerabilityStore(), advisory_rows=[affected], update_findings=False,

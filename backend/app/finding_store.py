@@ -414,10 +414,16 @@ class SqlFindingStore:
                             rule_version = EXCLUDED.rule_version,
                             engine_version = EXCLUDED.engine_version,
                             category = EXCLUDED.category,
-                            title = EXCLUDED.title,
-                            description = EXCLUDED.description,
-                            recommendation = EXCLUDED.recommendation,
-                            severity = EXCLUDED.severity,
+                            -- Content derived from unverified advisory
+                            -- evidence never replaces committed content.
+                            title = CASE WHEN :preserve_committed
+                                THEN findings.title ELSE EXCLUDED.title END,
+                            description = CASE WHEN :preserve_committed
+                                THEN findings.description ELSE EXCLUDED.description END,
+                            recommendation = CASE WHEN :preserve_committed
+                                THEN findings.recommendation ELSE EXCLUDED.recommendation END,
+                            severity = CASE WHEN :preserve_committed
+                                THEN findings.severity ELSE EXCLUDED.severity END,
                             confidence = EXCLUDED.confidence,
                             status = CASE
                                 WHEN findings.status = 'resolved' THEN 'active'
@@ -459,6 +465,7 @@ class SqlFindingStore:
                         "evidence_freshness": candidate.evidence_freshness,
                         "evaluated_at": evaluated_at,
                         "run_id": run_id,
+                        "preserve_committed": bool(candidate.preserve_committed),
                     },
                 )
                 if write_result.rowcount == 0:
@@ -470,6 +477,9 @@ class SqlFindingStore:
                 else:
                     updated += 1
                 finding_id = finding_id_for_dedupe(candidate.dedupe_key)
+                if candidate.preserve_committed and previous is not None:
+                    # The committed citations stay with the committed content.
+                    continue
                 connection.execute(
                     text("DELETE FROM finding_evidence WHERE finding_id = :finding_id"),
                     {"finding_id": finding_id},
@@ -1288,8 +1298,15 @@ class InMemoryFindingStore:
             if previous is not None and previous["rule_version"] != candidate.rule_version:
                 previous_rule_version = previous["rule_version"]
                 rule_version_changed_at = evaluated_at
+            content = {key: value for key, value in candidate.__dict__.items() if key != "preserve_committed"}
+            evidence = [item.__dict__ for item in candidate.evidence]
+            if candidate.preserve_committed and previous is not None:
+                # Content derived from unverified advisory evidence never
+                # replaces committed content or its citations.
+                content.update({key: previous[key] for key in ("title", "description", "recommendation", "severity")})
+                evidence = previous.get("evidence", [])
             self.findings[finding_id] = {
-                **candidate.__dict__,
+                **content,
                 **administrative,
                 "engine_version": RULESET_VERSION,
                 "previous_rule_version": previous_rule_version,
@@ -1303,7 +1320,7 @@ class InMemoryFindingStore:
                 "resolution_basis": None,
                 "reopen_count": reopen_count,
                 "last_evaluation_run_id": run_id,
-                "evidence": [item.__dict__ for item in candidate.evidence],
+                "evidence": evidence,
             }
         selected = set(snapshot.evaluated_rule_ids)
         for finding_id, finding in self.findings.items():

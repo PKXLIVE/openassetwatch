@@ -689,6 +689,9 @@ class AdvisorySyncService:
                     final_chunk = index == len(chunks) - 1
                     advisory_rows = self.advisory_store.list_advisories_for_matching(
                         advisory_ids=chunk,
+                        # An activated advisory left without entries is still
+                        # evaluated, against the revision that has none.
+                        revision_heads_for=chunk,
                         limit=200_001,
                     )
                     evaluation = self.evaluator(

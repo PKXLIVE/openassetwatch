@@ -131,6 +131,10 @@ class FindingCandidate:
     evidence_observed_at: datetime | None
     evidence_freshness: Freshness
     evidence: tuple[EvidenceReference, ...]
+    # The candidate was derived from advisory evidence that is not verified
+    # for the revision its match evaluated: an existing finding keeps its
+    # committed title, description, recommendation, severity and citations.
+    preserve_committed: bool = False
 
     @property
     def subject_id(self) -> str:
@@ -420,6 +424,7 @@ def _candidate(
     freshness: Freshness,
     evidence: Sequence[EvidenceReference],
     dedupe_subject_id: str | None = None,
+    preserve_committed: bool = False,
 ) -> FindingCandidate:
     subject_id = asset_id if subject_type == "asset" else sensor_id if subject_type == "sensor" else site_id
     if not subject_id:
@@ -446,6 +451,7 @@ def _candidate(
         evidence_observed_at=observed_at,
         evidence_freshness=freshness,
         evidence=tuple(evidence[:MAX_EVIDENCE_REFERENCES]),
+        preserve_committed=preserve_committed,
     )
 
 
@@ -602,6 +608,15 @@ def _confirmed_vulnerable_components(
                 f"version {_text(match.get('installed_version'), limit=160) or 'unknown'} "
                 f"is affected by advisory {advisory_id}."
             )
+            # The store withholds advisory content the match did not evaluate
+            # (severity, exploitation, KEV, fixed version are absent then).
+            evidence_state = match.get("advisory_evidence_state")
+            unverified = evidence_state is not None and evidence_state != "verified"
+            if unverified:
+                description += (
+                    f" Advisory evidence for the evaluated revision is {_text(evidence_state, limit=32)}; "
+                    "advisory severity, exploitation and remediation details are withheld until reevaluation."
+                )
             if kev_prioritized:
                 exact_cves = sorted(
                     {
@@ -650,6 +665,7 @@ def _confirmed_vulnerable_components(
                     confidence=confidence,
                 ),
                 dedupe_subject_id=match_id,
+                preserve_committed=unverified,
             )
 
 

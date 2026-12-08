@@ -25,7 +25,7 @@ from .local_ai import (
     RuntimeHealthStatus,
     load_qualification_result,
 )
-from .critical_exposure import evaluation_record_coherent
+from .critical_exposure import advisory_evidence_state
 from .local_ai_transport import LocalAITransportSecurityError, local_ai_request
 from .model_artifact_provenance import (
     ArtifactAdvisoryState,
@@ -2596,21 +2596,11 @@ _REVISION_STATE_NOTES = {
 def _advisory_revision_state(item: Mapping[str, Any]) -> str:
     """Whether a match row evaluated the advisory revision joined onto it.
 
-    The row carries the match's latest evaluation record from the same
-    statement. ``verified`` needs a record that is coherent by the reader's
-    rule (``evaluation_record_coherent``) and names the current revision
-    (and, unless the match already says so, a current advisory); a record of
-    another revision is ``pending-reevaluation``; no usable record is
-    ``unavailable``.
+    The shared rule (``critical_exposure.advisory_evidence_state``), the one
+    the store applies when it reads the row.
     """
 
-    if not evaluation_record_coherent(item):
-        return "unavailable"
-    if item.get("evaluated_advisory_checksum") != item.get("advisory_checksum"):
-        return "pending-reevaluation"
-    if item.get("advisory_current") is False and item.get("match_status") != "advisory-withdrawn":
-        return "pending-reevaluation"
-    return "verified"
+    return advisory_evidence_state(item)
 
 
 def _fixed_version_clause(match: Mapping[str, Any]) -> str:

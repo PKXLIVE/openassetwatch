@@ -547,8 +547,18 @@ class SqlAdvisoryStore:
         advisory_id: str | None = None,
         advisory_ids: Sequence[str] | None = None,
         ecosystems: Sequence[str] | None = None,
+        revision_heads_for: Sequence[str] | None = None,
         limit: int = 20_000,
     ) -> list[dict[str, Any]]:
+        """Affected entries of the selected advisories, one row per entry.
+
+        ``revision_heads_for`` names advisories whose revision the caller
+        must know even when no selected entry remains: each of them that
+        has none gets one head row (its advisory columns, entry columns
+        NULL). Heads and entries come from the same statement, so they
+        belong to the same catalog state.
+        """
+
         self.ensure_schema()
         if not 1 <= limit <= MAX_ADVISORY_MATCH_ROWS:
             raise ValueError(
@@ -560,11 +570,20 @@ class SqlAdvisoryStore:
             raise ValueError("advisory_id and advisory_ids are mutually exclusive")
         if len(advisory_id_values) > 20_000:
             raise ValueError("advisory ID filter limit exceeded")
+        head_values = sorted(set(revision_heads_for or ()))
+        if len(head_values) > 20_000:
+            raise ValueError("advisory revision head limit exceeded")
         ecosystem_values = sorted(set(ecosystems or ()))
         ecosystem_filter = (
             "\n              AND aac.ecosystem IN :ecosystems"
             if ecosystem_values
             else ""
+        )
+        entry_filter = (
+            "\n              AND (aac.affected_id IS NOT NULL"
+            " OR a.advisory_id IN :head_ids)"
+            if head_values
+            else "\n              AND aac.affected_id IS NOT NULL"
         )
         advisory_ids_filter = (
             "\n              AND a.advisory_id IN :advisory_ids"
@@ -609,12 +628,14 @@ class SqlAdvisoryStore:
                     '[]'::jsonb
                 ) AS aliases_json
             FROM advisories a
-            JOIN advisory_affected_components aac
-              ON aac.advisory_id = a.advisory_id
+            LEFT JOIN advisory_affected_components aac
+              ON aac.advisory_id = a.advisory_id"""
+            + ecosystem_filter
+            + """
             WHERE (:advisory_id IS NULL OR a.advisory_id = :advisory_id)
             """
             + advisory_ids_filter
-            + ecosystem_filter
+            + entry_filter
             + """
             ORDER BY a.advisory_id, aac.affected_id
             LIMIT :limit
@@ -634,6 +655,9 @@ class SqlAdvisoryStore:
                 bindparam("advisory_ids", expanding=True)
             )
             params["advisory_ids"] = advisory_id_values
+        if head_values:
+            statement = statement.bindparams(bindparam("head_ids", expanding=True))
+            params["head_ids"] = head_values
         with self._engine().begin() as connection:
             rows = connection.execute(statement, params).mappings().all()
         items = []

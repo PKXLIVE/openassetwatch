@@ -266,11 +266,24 @@ def select_declared_criteria(basis: Mapping[str, Any] | None, rows: Sequence[Map
     return {"state": "unavailable", "uncertain_entries": False}
 
 
+_REVISION_CHECKSUM = re.compile(r"[0-9a-f]{64}")
+
+
+def is_revision_checksum(value: Any) -> bool:
+    """Whether a value names an advisory revision: a lowercase SHA-256 hex digest.
+
+    The store applies the same rule in SQL, so both read the same records
+    as naming a revision.
+    """
+
+    return isinstance(value, str) and _REVISION_CHECKSUM.fullmatch(value) is not None
+
+
 def evaluation_record_coherent(match: Mapping[str, Any]) -> bool:
     """Whether a match row's latest evaluation record can describe the match.
 
     The record (read in the same statement as the match) must name a
-    revision checksum, agree with the match's status and installed version,
+    revision checksum (``is_revision_checksum``), agree with the match's status and installed version,
     be recorded no later than the match's evaluation and carry a well-formed
     identity basis. The reader and the Advisor both apply this rule.
     """
@@ -278,7 +291,7 @@ def evaluation_record_coherent(match: Mapping[str, Any]) -> bool:
     evaluated = _moment(match.get("evaluated_at"))
     recorded = _moment(match.get("evaluation_recorded_at"))
     return (
-        bool(_text(match.get("evaluated_advisory_checksum"), 64))
+        is_revision_checksum(match.get("evaluated_advisory_checksum"))
         and match.get("evaluated_status") == match.get("match_status")
         and match.get("evaluated_version") == match.get("installed_version")
         and recorded is not None
@@ -286,6 +299,33 @@ def evaluation_record_coherent(match: Mapping[str, Any]) -> bool:
         and recorded <= evaluated
         and valid_identity_basis(match.get("component_identity"))
     )
+
+
+def advisory_evidence_state(match: Mapping[str, Any]) -> str:
+    """Whether a match row evaluated the advisory revision joined onto it.
+
+    The shared rule for every consumer of a match row; the store applies its
+    SQL form in the statement that reads the row, so filters, order and
+    counts follow it too. ``verified`` needs a coherent evaluation record
+    naming the joined (current) revision and, unless the match already says
+    withdrawn, a current advisory; a record of another revision, or of an
+    advisory withdrawn since, is ``pending-reevaluation``; no usable record
+    is ``unavailable``. The joined revision is ``catalog_advisory_checksum``
+    when the row carries it, else ``advisory_checksum``.
+    """
+
+    if not evaluation_record_coherent(match):
+        return "unavailable"
+    catalog = (
+        match.get("catalog_advisory_checksum")
+        if "catalog_advisory_checksum" in match
+        else match.get("advisory_checksum")
+    )
+    if match.get("evaluated_advisory_checksum") != catalog:
+        return "pending-reevaluation"
+    if match.get("advisory_current") is False and match.get("match_status") != "advisory-withdrawn":
+        return "pending-reevaluation"
+    return "verified"
 
 
 def bind_advisory_evidence(match: Mapping[str, Any] | None, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
