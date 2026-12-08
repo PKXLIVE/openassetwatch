@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from ipaddress import ip_address
-from typing import Annotated, Any, Literal, Protocol, Sequence
+from typing import Annotated, Any, Literal, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -872,9 +872,19 @@ class ReadOnlyHubTools:
         advisory_feed_evidence: list[dict[str, Any]] | None = None,
         kev_status: dict[str, Any] | None = None,
         now: datetime | None = None,
+        critical_exposures: list[dict[str, Any]] | None = None,
     ) -> None:
         self.now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         self.sites = [dict(site) for site in sites]
+        # Server-issued critical exposure items (`oaw.critical-exposure.v1`),
+        # JSON-safe; the Advisor explains them and never re-decides them.
+        self.critical_exposures = [
+            # The impact block is withheld: the Advisor never receives importance inputs,
+            # only the server-issued band and priority basis that already reflect them.
+            json.loads(json.dumps({key: value for key, value in item.items() if key != "impact"},
+                                  default=_json_default))
+            for item in (critical_exposures or [])
+        ]
         self.authoritative_findings = findings is not None
         self.findings = [self._project_finding(finding) for finding in (findings or [])]
         self.asset_risks = {
@@ -2527,6 +2537,47 @@ class ReadOnlyHubTools:
         return "live"
 
 
+def _json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat()
+    raise TypeError(f"unsupported value {type(value).__name__}")
+
+
+def _critical_exposure_answer(item: Mapping[str, Any]) -> tuple[str, str]:
+    """A plain explanation of one server-issued critical exposure item and its action."""
+
+    decision = item.get("decision") or {}
+    software = item.get("software") or {}
+    identity = software.get("product_identity") or {}
+    applicability = item.get("applicability") or {}
+    advisory = applicability.get("advisory") or {}
+    exploitation = item.get("exploitation") or {}
+    exposure = item.get("exposure") or {}
+    controls = item.get("controls") or {}
+    product = (
+        f"{identity.get('vendor')}/{identity.get('product')} (reviewed mapping {identity.get('mapping_ref')})"
+        if identity.get("state") == "reviewed"
+        else f"{software.get('observed_name') or 'the component'} (product identity not reviewed)"
+    )
+    unknowns = ", ".join(item.get("unknowns") or []) or "none recorded"
+    answer = (
+        f"Priority {item.get('priority_rank')} in this site: the decision band is {decision.get('action_band')} "
+        f"({decision.get('urgency')}) under {decision.get('ruleset_version')}. "
+        f"{product} version {software.get('installed_version') or 'unknown'} is "
+        f"{applicability.get('match_status')} for advisory {advisory.get('source_record_id') or advisory.get('advisory_id')} "
+        f"(range {applicability.get('affected_range') or 'not recorded'}; fixed version "
+        f"{applicability.get('fixed_version') or 'not recorded'}). "
+        f"Reported exploitation: {(exploitation.get('active') or {}).get('state')}; public exploit availability: "
+        f"{(exploitation.get('public_exploit') or {}).get('state')}; exploitation probability: "
+        f"{(exploitation.get('probability') or {}).get('state')}. "
+        f"Asset exposure: {exposure.get('asset_exposure')}; reachability of the component itself: "
+        f"{exposure.get('component_reachability')}. Security control: {controls.get('configured')}, effectiveness "
+        f"{controls.get('effectiveness')}. Priority basis: {', '.join(item.get('priority_basis') or []) or 'none'}. "
+        f"Unknown or not sourced: {unknowns}."
+    )
+    return answer, str((item.get("remediation") or {}).get("action") or "")
+
+
 def select_tools(question: str) -> list[str]:
     text = question.lower()
     selected = ["environment_summary", "data_freshness"]
@@ -2626,8 +2677,22 @@ def build_tool_context(
 ) -> tuple[dict[str, Any], list[str], list[EvidenceItem]]:
     selected = select_tools(question)
     results = {name: tools.run(name, site_id=site_id, asset_id=asset_id) for name in selected}
-    # A selected finding is cited before anything else.
+    # A selected finding is cited before anything else, then the match,
+    # component and advisory its critical exposure decision rests on.
     priority_ids: list[str] = [f"finding:{finding_id}"] if finding_id else []
+    exposure_item = next(
+        (item for item in tools.critical_exposures if finding_id and item.get("finding_id") == finding_id),
+        None,
+    )
+    if exposure_item is not None:
+        applicability = exposure_item.get("applicability") or {}
+        for value in (
+            applicability.get("match_id"),
+            (exposure_item.get("software") or {}).get("component_id"),
+            (applicability.get("advisory") or {}).get("advisory_id"),
+        ):
+            if isinstance(value, str) and value:
+                priority_ids.append(value)
     for tool_name in (
         "vulnerable_components",
         "known_exploited_matches",
@@ -2687,6 +2752,8 @@ def build_tool_context(
         "data_state": tools.data_state(site_id=site_id),
         "scope": {"site_id": site_id, "asset_id": asset_id, "finding_id": finding_id},
     }
+    if exposure_item is not None:
+        context["critical_exposure"] = exposure_item
     return context, selected, evidence
 
 
@@ -2735,7 +2802,26 @@ class DeterministicDemoProvider:
             ),
             None,
         )
-        if selected_finding is not None:
+        exposure_item = context.get("critical_exposure")
+        if selected_finding is not None and isinstance(exposure_item, dict):
+            answer, action = _critical_exposure_answer(exposure_item)
+            answer = f"The deterministic findings engine recorded {selected_finding['summary']} {answer}"
+            known = {item["evidence_id"] for item in evidence}
+            applicability = exposure_item.get("applicability") or {}
+            basis = [
+                value
+                for value in (
+                    applicability.get("match_id"),
+                    (exposure_item.get("software") or {}).get("component_id"),
+                    (applicability.get("advisory") or {}).get("advisory_id"),
+                )
+                if isinstance(value, str) and value in known
+            ]
+            evidence_ids = list(dict.fromkeys([selected_finding["evidence_id"], *basis]))[:8]
+            if action:
+                actions.append(action)
+            actions.append("Treat unknown and not-sourced factors as unresolved, not as safe.")
+        elif selected_finding is not None:
             answer = (
                 f"The deterministic findings engine recorded {selected_finding['summary']} "
                 "The cited evidence for its subject is listed with this answer."

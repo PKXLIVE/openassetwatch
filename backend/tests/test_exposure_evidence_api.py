@@ -214,7 +214,9 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         self.assertIn(("/api/v1/admin/sites/{site_id}/service-exposure", ("GET",)), routes)
         self.assertIn(("/api/v1/admin/sites/{site_id}/exposure-evidence", ("POST",)), routes)
         self.assertIn(("/api/v1/admin/sites/{site_id}/exposure-evidence/{evidence_id}/withdraw", ("POST",)), routes)
-        exposure_routes = [path for path, _ in routes if "exposure" in path]
+        # Critical exposure decisions are separate read-only projections, not exposure evidence routes.
+        exposure_routes = [path for path, _ in routes
+                           if "exposure" in path and not path.startswith("/api/v1/critical-exposures")]
         self.assertEqual(len(exposure_routes), 3)
 
 

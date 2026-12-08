@@ -1134,7 +1134,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                     self.assertNotIn(reply.code, refusals | {"permission_denied"})
                     self.assertEqual(reply.header("Cache-Control"), "no-store")
 
-    def issue_agent_credential(self, site: str) -> str:
+    def issue_agent_credential(self, site: str, platform: str = "linux") -> str:
         """A real endpoint-agent credential for ``site``, through enrollment and exchange."""
 
         from app.endpoint_agent_identity import create_agent_enrollment, exchange_agent_enrollment
@@ -1149,7 +1149,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                                              requested_agent_type="endpoint-agent", expires_in_minutes=60,
                                              actor="api-admin-token")
         return exchange_agent_enrollment(enrollment_token=enrollment["enrollment_token"], installation_id=deployment,
-                                         display_name="Fixture Agent", agent_version="0.1.0", platform="linux",
+                                         display_name="Fixture Agent", agent_version="0.1.0", platform=platform,
                                          architecture="amd64", agent_type="endpoint-agent")["agent_credential"]
 
     def test_the_collector_policy_read_keeps_the_collector_credential_only(self) -> None:
@@ -2475,6 +2475,223 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         if target:
             with open(target, "w", encoding="utf-8") as handle:
                 json.dump(evidence, handle, indent=2, default=str)
+
+    # ------------------------------------------------------ critical exposure
+
+    GIT_PUBLISHER = "The Git Development Community"
+
+    @staticmethod
+    def synthetic_git_catalog():
+        """Controlled synthetic advisory for git-scm/git. It is not a real vulnerability."""
+
+        from app.advisory_catalog import parse_catalog_bytes
+
+        return parse_catalog_bytes(json.dumps({
+            "schema_version": "oaw.advisory-catalog.v1", "catalog_version": "controlled-git-2026.1",
+            "source": {"name": "OpenAssetWatch Controlled Fixture", "version": "2026.1", "license": "Apache-2.0",
+                       "provenance": "Controlled synthetic record for critical exposure tests; not a real advisory."},
+            "generated_at": "2026-12-01T00:00:00Z",
+            "advisories": [{
+                "id": "OAW-SYNTHETIC-2099-0001", "aliases": [],
+                "title": "Controlled synthetic advisory (not a real vulnerability)",
+                "summary": "Fictional range used only to exercise critical exposure decisions.",
+                "severity": "critical", "cvss": 9.1, "known_exploited": False,
+                "published_at": "2026-11-01T00:00:00Z", "modified_at": "2026-12-01T00:00:00Z",
+                "affected": [{"ecosystem": "generic", "name": "git", "vendor": "git-scm",
+                              "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True,
+                                          "fixed": "2.49.1", "fixed_inclusive": False}],
+                              "fixed_versions": ["2.49.1"]}],
+                "references": [{"type": "advisory",
+                                "url": "https://advisories.example.invalid/OAW-SYNTHETIC-2099-0001"}],
+            }],
+        }).encode("utf-8"))
+
+    def write_product_mappings(self, directory: str, *, status: str = "reviewed", revision: int = 1) -> str:
+        path = os.path.join(directory, "product-mappings.json")
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump({"schema_version": "oaw.product-mappings.v1", "catalog_version": f"controlled-r{revision}",
+                       "mappings": [{
+                           "mapping_id": "pmap-git-for-windows", "revision": revision, "status": status,
+                           "observed": {"ecosystem": "generic", "publisher": self.GIT_PUBLISHER, "name": "Git",
+                                        "platforms": ["windows"], "architectures": []},
+                           "canonical": {"vendor": "git-scm", "product": "git"},
+                           "source": "Controlled fixture: Windows uninstall registry publisher and display name.",
+                           "reviewer_basis": "Publisher and display name reviewed against installer metadata.",
+                           "reviewed_at": "2026-12-08T00:00:00Z"}]}, handle)
+        return path
+
+    def ingest_windows_software(self, site: str, now: datetime,
+                                assets: dict[str, tuple[str, str]]) -> None:
+        """Windows uninstall-registry inventory, one Git record per asset, through the production write path."""
+
+        from app import main
+        from app.canonical_ingestion import endpoint_envelope, ingest
+        from app.endpoint_agent_contracts import EndpointInventoryRequest
+        from app.endpoint_agent_identity import authenticate_agent_request
+
+        context = authenticate_agent_request(provided_token=self.issue_agent_credential(site, platform="windows"))
+        for index, (asset_name, (publisher, version)) in enumerate(sorted(assets.items())):
+            payload = EndpointInventoryRequest.model_validate({
+                "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": f"win-{site}-{index}",
+                "observed_at": now.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
+                "platform": "windows", "architecture": "amd64",
+                "software_sources": [{"source_id": "windows-uninstall-64", "platform": "windows",
+                                      "status": "complete", "observed_at": now.isoformat(), "record_count": 1,
+                                      "truncated": False, "limitations": ["machine-scope-only"]}],
+                "assets": [{"asset_id": asset_name, "hostname": f"{asset_name}.example.test",
+                            "os": "Fictional Windows 1", "platform": "windows", "architecture": "amd64",
+                            "components": [{"component_type": "application", "ecosystem": "generic",
+                                            "name": "Git", "version": version, "vendor": publisher,
+                                            "package_manager": "windows-registry", "install_scope": "system",
+                                            "collection_source_id": "windows-uninstall-64",
+                                            "source_record_id": "Git_is1",
+                                            "evidence_method": "windows-uninstall-registry",
+                                            "observed_at": now.isoformat(), "confidence": 0.9}]}]})
+            acknowledgement = ingest(endpoint_envelope(payload=payload, context=context, received_at=now))
+            main._run_canonical_inventory_evaluation(canonical_collection_id=acknowledgement.canonical_collection_id)
+
+    def test_critical_exposure_flows_from_reviewed_identity_to_advisor_and_export(self) -> None:
+        """Observed Windows Git -> reviewed product -> applicability -> decision -> Advisor -> sanitized packet."""
+
+        import tempfile
+
+        from app.advisory_store import SqlAdvisoryStore
+        from app.exposure_evidence_store import SqlExposureEvidenceStore
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        directory = tempfile.mkdtemp(prefix="oaw-product-mappings-")
+        self.addCleanup(lambda: [os.remove(os.path.join(directory, name)) for name in os.listdir(directory)]
+                        and os.rmdir(directory))
+        environment = patch.dict(os.environ, {
+            "OPENASSETWATCH_PRODUCT_MAPPINGS_PATH": self.write_product_mappings(directory)})
+        environment.start()
+        self.addCleanup(environment.stop)
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+        catalog, checksum = self.synthetic_git_catalog()
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
+        self.ingest_windows_software("site-a", now, {
+            "host-win-a": (self.GIT_PUBLISHER, "2.49.0"),                       # controlled positive
+            "host-win-confusable": ("The Git Development Community Ltd", "2.49.0"),  # confusable publisher
+        })
+        self.ingest_windows_software("site-b", now, {"host-win-b": (self.GIT_PUBLISHER, "2.49.1")})  # fixed
+
+        matches = {item["asset_id"]: item for site in ("site-a", "site-b")
+                   for item in SqlVulnerabilityStore().list_matches(site_id=site, limit=200)["items"]}
+        self.assertEqual(matches["host-win-a"]["match_status"], "affected")
+        self.assertEqual(matches["host-win-a"]["matched_identifier"],
+                         "reviewed-product:git-scm/git@pmap-git-for-windows@r1")
+        self.assertEqual(matches["host-win-b"]["match_status"], "fixed")
+        self.assertNotIn("host-win-confusable", matches)
+
+        SqlExposureEvidenceStore().record(
+            "site-a", asset_id="host-win-a", protocol="tcp", port=443, boundary="internet", assertion="reachable",
+            evidence_kind="configuration-review", evidence_reference="controlled-fixture-firewall-review",
+            observed_at=now - timedelta(hours=1), valid_until=now + timedelta(days=30),
+            reason="Controlled fixture", actor="api-admin-token", supersedes_evidence_id=None,
+            expected_revision=None)
+
+        admin = self.admin()
+        _, alice = self.ready_operator(admin, "alice", site="site-a")
+        rita_summary, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        _, bob = self.ready_operator(admin, "bob", site="site-b", role="responder")
+        _, carol = self.ready_operator(admin, "carol")
+
+        listing = self.body(alice, "/critical-exposures?site_id=site-a")
+        self.assertEqual(listing["total"], 1, listing)
+        item = listing["items"][0]
+        finding_id = item["finding_id"]
+        self.assertEqual(item["priority_rank"], 1)
+        self.assertEqual(item["decision"]["finding_rule_id"], "vulnerable-component")
+        self.assertEqual(item["software"]["product_identity"],
+                         {"state": "reviewed", "vendor": "git-scm", "product": "git",
+                          "mapping_ref": "pmap-git-for-windows@r1"})
+        self.assertEqual(item["software"]["installed_version"], "2.49.0")
+        self.assertTrue(item["software"]["observation_evidence_ids"])
+        self.assertTrue(all(value.startswith("cpv_") for value in item["software"]["observation_evidence_ids"]))
+        self.assertEqual(item["applicability"]["match_id"], matches["host-win-a"]["match_id"])
+        self.assertEqual(item["applicability"]["advisory"]["source_record_id"], "OAW-SYNTHETIC-2099-0001")
+        self.assertEqual(item["exposure"]["asset_exposure"], "internet-reachable")
+        self.assertEqual(item["exposure"]["component_reachability"], "unknown")
+        self.assertEqual(item["exploitation"]["public_exploit"]["state"], "unknown")
+        self.assertEqual(item["controls"]["effectiveness"], "not-validated")
+        for code in ("COMPONENT_REACHABILITY_UNKNOWN", "CONTROL_EFFECTIVENESS_NOT_VALIDATED",
+                     "PUBLIC_EXPLOIT_AVAILABILITY_UNKNOWN", "EXPLOITATION_PROBABILITY_NOT_SOURCED"):
+            self.assertIn(code, item["unknowns"])
+        # The protected decision read and the critical exposure view agree.
+        decision = self.body(alice, f"/decisions/findings/{finding_id}")
+        self.assertEqual((item["decision"]["action_band"], item["decision"]["urgency"],
+                          item["decision"]["reason_codes"], item["decision"]["input_digest"]),
+                         (decision["action_band"], decision["urgency"], decision["reason_codes"],
+                          decision["input_digest"]))
+        self.assertEqual(self.body(alice, f"/critical-exposures/{finding_id}?as_of={item['as_of']}"
+                                   .replace("+", "%2B"))["finding_id"], finding_id)
+        self.assertEqual(self.body(bob, "/critical-exposures?site_id=site-b")["total"], 0)
+
+        # Fail closed: anonymous, ungranted, foreign and missing are refused alike.
+        self.assertEqual(self.browser().call("GET", "/critical-exposures?site_id=site-a").status, 401)
+        missing = "fnd_" + "0" * 32
+        for principal in (bob, carol):
+            self.assertParity(principal, f"/critical-exposures/{finding_id}", f"/critical-exposures/{missing}")
+            self.assertParity(principal, f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true",
+                              f"/critical-exposures/{missing}/evaluation-packet?blinded=true")
+        self.assertParity(bob, "/critical-exposures?site_id=site-a", "/critical-exposures?site_id=nowhere")
+        # A viewer without advisor.query cannot export; the site is hidden exactly like a missing finding.
+        self.assertParity(alice, f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true",
+                          f"/critical-exposures/{missing}/evaluation-packet?blinded=true")
+
+        # The sanitized packet: identical for the identical snapshot, allowlisted, optionally blinded.
+        as_of = item["as_of"].replace("+", "%2B")
+        packet_path = f"/critical-exposures/{finding_id}/evaluation-packet?as_of={as_of}"
+        first = self.body(rita, packet_path + "&blinded=false")
+        second = self.body(rita, packet_path + "&blinded=false")
+        self.assertEqual(first, second)
+        blinded = self.body(rita, packet_path + "&blinded=true")
+        self.assertNotIn("decision", blinded)
+        self.assertEqual(first["decision"]["action_band"], item["decision"]["action_band"])
+        serialized = json.dumps([first, blinded])
+        for sensitive in ("site-a", "host-win-a", "example.test", self.GIT_PUBLISHER, finding_id,
+                          item["applicability"]["match_id"], "cpv_", "exv_", "pmap-git-for-windows",
+                          item["software"]["component_id"]):
+            self.assertNotIn(sensitive, serialized)
+        self.assertEqual(first["software"]["canonical_product"], "git-scm/git")
+        self.assertEqual(first["applicability"]["advisory_record"], "OAW-SYNTHETIC-2099-0001")
+
+        # The Advisor explains the same server-issued decision and cites the finding first.
+        before = self.deterministic_state()
+        reply = self.ask(rita, {"question": "Why does host-win-b matter more?", "site_id": "site-a",
+                                "finding_id": finding_id})
+        self.assertEqual(reply.status, 200, reply.body)
+        cited = [entry["evidence_id"] for entry in reply.body["evidence"]]
+        self.assertEqual(cited[:2], [f"finding:{finding_id}", item["applicability"]["match_id"]])
+        self.assertIn("git-scm/git", reply.body["answer"])
+        self.assertIn("COMPONENT_REACHABILITY_UNKNOWN", reply.body["answer"])
+        self.assertIn(item["decision"]["action_band"], reply.body["answer"])
+        self.assertEqual(self.deterministic_state(), before)
+
+        # A withdrawn mapping removes the identity, never the vulnerability.
+        self.write_product_mappings(directory, status="withdrawn", revision=2)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        match = {entry["asset_id"]: entry
+                 for entry in SqlVulnerabilityStore().list_matches(site_id="site-a", limit=200)["items"]}["host-win-a"]
+        self.assertEqual(match["match_status"], "identity-uncertain")
+        self.assertIn("reviewed-product-mapping-not-current", match["reason_codes"])
+        self.assertIsNone(match.get("resolved_at"))
+        after = self.body(alice, "/critical-exposures?site_id=site-a")["items"]
+        # Uncertainty is not a resolution basis: the earlier finding stays open beside the new one.
+        self.assertEqual(sorted(entry["decision"]["finding_rule_id"] for entry in after),
+                         ["advisory-identity-uncertain", "vulnerable-component"])
+        for entry in after:
+            self.assertEqual(entry["applicability"]["match_status"], "identity-uncertain")
+            self.assertEqual(entry["software"]["product_identity"]["state"], "candidate")
+            self.assertIn("PRODUCT_IDENTITY_NOT_REVIEWED", entry["unknowns"])
+
+        # Revocation ends access to the export within the same session.
+        self.revoke(admin, rita_summary["operator_id"], "site-a")
+        self.assertParity(rita, packet_path + "&blinded=true",
+                          f"/critical-exposures/{missing}/evaluation-packet?blinded=true")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -77,6 +77,9 @@ SITE_SCOPED = {
     "/api/v1/vulnerabilities": "findings.read",
     "/api/v1/vulnerabilities/advisories/{advisory_id}": "findings.read",
     "/api/v1/decisions/findings": "decisions.read",
+    "/api/v1/critical-exposures": "decisions.read",
+    "/api/v1/critical-exposures/{finding_id}": "decisions.read",
+    "/api/v1/critical-exposures/{finding_id}/evaluation-packet": "advisor.query",
     "/api/v1/decisions/findings/{finding_id}": "decisions.read",
     "/api/v1/decisions/findings/{finding_id}/history": "decisions.read",
     "/api/v1/finding-work-items": "work.read",
@@ -191,6 +194,7 @@ SAMPLE_QUERY = {
     "protocol": "tcp",
     "port": "443",
     "source_id": "fixture-feed",
+    "blinded": "true",
 }
 
 # Enrollment identifiers differ by kind.

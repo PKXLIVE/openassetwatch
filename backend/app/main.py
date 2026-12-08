@@ -178,6 +178,13 @@ from .exposure_evidence_contracts import (
     ServiceExposureResponse,
 )
 from .exposure_evidence_store import ExposureEvidenceError, SqlExposureEvidenceStore
+from .critical_exposure import SCHEMA_VERSION as CRITICAL_EXPOSURE_SCHEMA_VERSION, evaluation_packet
+from .critical_exposure_contracts import (
+    CriticalExposureListResponse,
+    CriticalExposureResponse,
+    ExposureEvaluationPacketResponse,
+)
+from .critical_exposure_service import CriticalExposureReader
 from .verification import ruleset_public as verification_ruleset_public
 from .verification_contracts import (
     FindingVerificationResponse,
@@ -3564,6 +3571,95 @@ def _exposure_evidence_store() -> SqlExposureEvidenceStore:
     return SqlExposureEvidenceStore()
 
 
+def _critical_exposure_reader() -> CriticalExposureReader:
+    return CriticalExposureReader(
+        decision_store=_decision_store(),
+        finding_store=_finding_store(),
+        vulnerability_store=_vulnerability_store(),
+        exposure_store=_exposure_evidence_store(),
+        kev_store=_kev_store(),
+    )
+
+
+def _visible_critical_exposure(
+    site_ids: tuple[str, ...] | None, finding_id: str, as_of: datetime | None
+) -> dict[str, Any]:
+    _require_visible_finding(
+        site_ids, finding_id, not_found="critical exposure not found", failure="failed to load critical exposure"
+    )
+    try:
+        site_id = _finding_store().finding_site(finding_id)
+        item = _critical_exposure_reader().finding_exposure(site_id, finding_id, as_of=as_of) if site_id else None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="as_of must be timezone-aware and not in the future") from exc
+    except (SQLAlchemyError, ExposureEvidenceError) as exc:
+        raise HTTPException(status_code=500, detail="failed to load critical exposure") from exc
+    if item is None:
+        raise HTTPException(status_code=404, detail="critical exposure not found")
+    return item
+
+
+@app.get("/api/v1/critical-exposures", response_model=CriticalExposureListResponse)
+def api_critical_exposures(
+    site_id: str = Query(..., min_length=1, max_length=128),
+    limit: int = Query(default=50, ge=1, le=200),
+    as_of: datetime | None = Query(default=None),
+    *,
+    request: Request,
+):
+    """Read-only, ranked critical exposure decisions of one authorized site."""
+
+    with operator_read_sites(request, "decisions.read") as site_ids:
+        if not site_visible(site_ids, site_id):
+            raise HTTPException(status_code=404, detail="site not found")
+        try:
+            items = _critical_exposure_reader().site_exposures(site_id, as_of=as_of)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="as_of must be timezone-aware and not in the future") from exc
+        except (SQLAlchemyError, ExposureEvidenceError) as exc:
+            raise HTTPException(status_code=500, detail="failed to load critical exposures") from exc
+        return {
+            "schema_version": CRITICAL_EXPOSURE_SCHEMA_VERSION,
+            "site_id": site_id,
+            "items": items[:limit],
+            "total": len(items),
+            "truncated": len(items) > limit,
+        }
+
+
+@app.get("/api/v1/critical-exposures/{finding_id}", response_model=CriticalExposureResponse)
+def api_critical_exposure(
+    finding_id: str = ApiPath(..., pattern=r"^fnd_[0-9a-f]{32}$"),
+    as_of: datetime | None = Query(default=None),
+    *,
+    request: Request,
+):
+    with operator_read_sites(request, "decisions.read") as site_ids:
+        return _visible_critical_exposure(site_ids, finding_id, as_of)
+
+
+@app.get(
+    "/api/v1/critical-exposures/{finding_id}/evaluation-packet",
+    response_model=ExposureEvaluationPacketResponse,
+    response_model_exclude_unset=True,
+)
+def api_critical_exposure_packet(
+    finding_id: str = ApiPath(..., pattern=r"^fnd_[0-9a-f]{32}$"),
+    blinded: bool = Query(...),
+    as_of: datetime | None = Query(default=None),
+    *,
+    request: Request,
+):
+    """The allowlisted offline comparison packet for one finding, for operator preview.
+
+    Nothing is sent anywhere: the operator reviews and carries the packet. With
+    ``blinded`` the deterministic conclusion is withheld from the reviewer.
+    """
+
+    with operator_read_sites(request, "advisor.query") as site_ids:
+        return evaluation_packet(_visible_critical_exposure(site_ids, finding_id, as_of), blinded=blinded)
+
+
 def _require_exposure_evidence_token(admin_token: str | None) -> None:
     # Exposure evidence describes which services are reachable from where, so
     # it fails closed for reads as well as writes.
@@ -4074,6 +4170,11 @@ def build_site_advisor_tools(
         ),
         advisory_feed_evidence=[],
         kev_status=_site_kev_status(_kev_store().public_catalog_status()),
+        # A selected vulnerability finding is explained from its server-issued
+        # critical exposure decision; nothing else is projected.
+        critical_exposures=(
+            _critical_exposure_reader().site_exposures(site_id) if finding is not None else []
+        ),
     )
 
 
