@@ -6,7 +6,8 @@ This module composes facts that already have an authority of their own:
 * the deterministic matcher decides version applicability;
 * a reviewed product mapping decides product identity;
 * reviewed exposure evidence decides service reachability per boundary;
-* the CISA KEV catalog reports exploitation in the wild.
+* the active KEV catalog reports exploitation in the wild, checked by exact
+  CVE alias of the advisory, independently of the applicability verdict.
 
 It adds no score and changes no decision. Each factor keeps its own state, so
 severity, exploitation probability, public exploit availability, reported
@@ -23,11 +24,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime
+import re
+from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from .decisions import band_rank
 from .exposure_evidence import DERIVATION_VERSION as EXPOSURE_DERIVATION_VERSION
+from .kev_catalog import normalize_cve
 from .product_identity import REVIEWED_PRODUCT_PREFIX
 
 
@@ -36,7 +39,6 @@ PACKET_SCHEMA_VERSION = "oaw.exposure-evaluation-packet.v1"
 VULNERABILITY_FINDING_RULES = frozenset(
     {"vulnerable-component", "advisory-identity-uncertain", "component-version-unavailable"}
 )
-KEV_EVIDENCE_TYPES = frozenset({"kev-prioritization", "kev-prioritization-ransomware"})
 # Most exposed first; ``unknown`` is not a ranking position.
 EXPOSURE_ORDER = (
     "internet-reachable",
@@ -50,6 +52,10 @@ _IMPORTANCE_ORDER = ("critical", "high", "standard", "low", "unknown", "not-appl
 _CONTROL_GAP_VALUES = frozenset({"absent", "degraded", "gap", "missing", "not-installed", "uncovered"})
 _CONTROL_PRESENT_VALUES = frozenset({"covered", "healthy", "installed", "present", "protected", "active"})
 _CONTROL_FIELDS = ("security_coverage", "coverage_status", "security_tooling_status")
+MAX_CVE_ALIASES = 16
+# Inputs without history: the projection is only coherent when none was
+# recorded after the cutoff. Exposure evidence is read as of the cutoff.
+HISTORICAL_RECONSTRUCTION = "exposure-evidence-only"
 
 PACKET_QUESTION = (
     "Using only the evidence in this packet: how urgently should this vulnerability be remediated, "
@@ -79,10 +85,19 @@ def _product_identity(match: Mapping[str, Any]) -> dict[str, Any]:
     return {"state": "candidate", "vendor": None, "product": None, "mapping_ref": None}
 
 
-def _asset_exposure(services: Sequence[Mapping[str, Any]]) -> tuple[str, list[str]]:
-    """The most exposed established state; unknown unless every service is decided."""
+def _asset_exposure(services: Sequence[Mapping[str, Any]], *, complete: bool = True) -> tuple[str, list[str]]:
+    """The most exposed established state; unknown unless every service is decided.
+
+    A partial service read can establish the most exposed state only when it
+    already found internet reachability; anything else could be outranked by
+    an unread service, so it stays unknown.
+    """
 
     states = [str(item.get("exposure_state") or "unknown") for item in services]
+    if not complete:
+        if EXPOSURE_ORDER[0] in states:
+            return EXPOSURE_ORDER[0], ["ASSET_EXPOSURE_EVIDENCE_PARTIAL"]
+        return "unknown", ["ASSET_EXPOSURE_EVIDENCE_PARTIAL"]
     if not states:
         return "unknown", ["ASSET_EXPOSURE_EVIDENCE_MISSING"]
     reachable = [state for state in EXPOSURE_ORDER[:3] if state in states]
@@ -105,6 +120,92 @@ def _configured_control(asset: Mapping[str, Any]) -> str:
     return "unknown"
 
 
+def _moment(value: Any) -> datetime | None:
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def cve_aliases(match: Mapping[str, Any]) -> list[str]:
+    """The advisory's exact CVE aliases, the only linkage to the KEV catalog."""
+
+    values = set()
+    for alias in match.get("aliases") or []:
+        if isinstance(alias, str):
+            try:
+                values.add(normalize_cve(alias))
+            except ValueError:
+                continue
+    return sorted(values)[:MAX_CVE_ALIASES]
+
+
+def _exploitation(
+    decision: Mapping[str, Any],
+    match: Mapping[str, Any],
+    kev_catalog: Mapping[str, Any] | None,
+    kev_records: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Reported exploitation from verified catalog membership.
+
+    A negative needs an available, non-stale catalog, at least one exact CVE
+    alias, and a lookup of every alias. Disagreement with the decision's own
+    KEV evidence (a catalog rotation before reevaluation) is reported.
+    """
+
+    catalog = (kev_catalog or {}).get("active_catalog") or None
+    freshness = _text((kev_catalog or {}).get("freshness"), 16) or "unavailable"
+    aliases = cve_aliases(match)
+    records = kev_records or {}
+    codes: list[str] = []
+    listed: list[str] = []
+    if not catalog:
+        state = "unavailable"
+        codes += ["ACTIVE_EXPLOITATION_UNKNOWN", "KEV_CATALOG_UNAVAILABLE"]
+    elif not aliases:
+        state = "unknown"
+        codes += ["ACTIVE_EXPLOITATION_UNKNOWN", "ADVISORY_KEV_LINKAGE_MISSING"]
+    else:
+        listed = sorted(
+            {
+                _text(record.get("kev_record_id"), 80)
+                for alias in aliases
+                if isinstance((record := records.get(alias)), Mapping) and record.get("kev_record_id")
+            }
+        )
+        if listed:
+            state = "reported-in-kev"
+            if freshness == "stale":
+                codes.append("KEV_CATALOG_STALE")
+        elif any(alias not in records for alias in aliases):
+            state = "unknown"
+            codes.append("ACTIVE_EXPLOITATION_UNKNOWN")
+        elif freshness == "stale":
+            state = "stale"
+            codes += ["ACTIVE_EXPLOITATION_UNKNOWN", "KEV_CATALOG_STALE"]
+        else:
+            state = "not-in-current-kev"
+    consistent = None
+    if state in {"reported-in-kev", "not-in-current-kev"}:
+        consistent = (decision.get("exploitation_status") == "known-exploited") == (state == "reported-in-kev")
+        if not consistent:
+            codes.append("DECISION_REEVALUATION_PENDING")
+    active = {
+        "state": state,
+        "source": "cisa-kev" if catalog else None,
+        "evidence_ids": listed,
+        "checked_aliases": aliases if catalog else [],
+        "catalog_version": _text((catalog or {}).get("catalog_version"), 64) or None,
+        "catalog_freshness": freshness,
+        "decision_consistent": consistent,
+    }
+    return active, codes
+
+
 def project_exposure(
     *,
     decision: Mapping[str, Any],
@@ -112,18 +213,21 @@ def project_exposure(
     match: Mapping[str, Any] | None,
     asset: Mapping[str, Any] | None,
     service_exposures: Sequence[Mapping[str, Any]],
-    kev_status: Mapping[str, Any] | None,
+    kev_catalog: Mapping[str, Any] | None,
+    kev_records: Mapping[str, Any] | None,
     as_of: datetime,
+    services_complete: bool = True,
 ) -> dict[str, Any]:
     """One explained critical exposure item from authoritative records.
 
-    ``as_of`` is the cutoff the exposure evidence was read at; the decision,
-    match and KEV state are the current server records.
+    Only exposure evidence is read as of ``as_of``. The decision, match, KEV
+    catalog and asset are current records; ``temporal`` names the time and
+    version that governs each, and lists as ``conflicts`` any recorded after
+    the cutoff, where the item would not be a coherent snapshot.
     """
 
     match = match or {}
     unknowns: list[str] = []
-    evidence = [item for item in finding.get("evidence") or [] if isinstance(item, Mapping)]
 
     identity = _product_identity(match)
     if identity["state"] != "reviewed":
@@ -134,18 +238,8 @@ def project_exposure(
     if match.get("match_status") in {None, "version-unknown", "insufficient-evidence", "unsupported-comparison"}:
         unknowns.append("VERSION_APPLICABILITY_NOT_ESTABLISHED")
 
-    kev_ids = sorted(_text(item.get("evidence_ref"), 80) for item in evidence if item.get("evidence_type") in KEV_EVIDENCE_TYPES)
-    catalog = (kev_status or {}).get("active_catalog") or None
-    kev_usable = bool(catalog) and (kev_status or {}).get("freshness") not in {"unavailable", "stale", "unknown"}
-    if decision.get("exploitation_status") == "known-exploited" and kev_ids:
-        active = {"state": "reported-in-kev", "source": "cisa-kev", "evidence_ids": kev_ids}
-    elif kev_usable:
-        active = {"state": "not-in-current-kev", "source": "cisa-kev", "evidence_ids": []}
-    else:
-        active = {"state": "unknown", "source": None, "evidence_ids": []}
-        unknowns.append("ACTIVE_EXPLOITATION_UNKNOWN")
-    if catalog:
-        active["catalog_version"] = _text(catalog.get("catalog_version"), 64) or None
+    active, exploitation_codes = _exploitation(decision, match, kev_catalog, kev_records)
+    unknowns.extend(exploitation_codes)
     unknowns.extend(("PUBLIC_EXPLOIT_AVAILABILITY_UNKNOWN", "EXPLOITATION_PROBABILITY_NOT_SOURCED"))
 
     services = sorted(
@@ -167,7 +261,7 @@ def project_exposure(
         ),
         key=lambda item: item["service_key"],
     )
-    asset_exposure, exposure_gaps = _asset_exposure(services)
+    asset_exposure, exposure_gaps = _asset_exposure(services, complete=services_complete)
     unknowns.extend(exposure_gaps)
     unknowns.append("COMPONENT_REACHABILITY_UNKNOWN")
 
@@ -208,6 +302,26 @@ def project_exposure(
         "revision": match.get("modified_at"),
         "checksum": _text(match.get("advisory_checksum") or match.get("checksum"), 64) or None,
     }
+    catalog = (kev_catalog or {}).get("active_catalog") or {}
+    inputs = {
+        "decision": {"recorded_at": _moment(decision.get("evaluated_at")), "version": decision.get("ruleset_version")},
+        "applicability": {
+            "recorded_at": _moment(match.get("evaluated_at")),
+            "version": match.get("engine_version"),
+            "advisory_revision": _moment(match.get("modified_at")),
+        },
+        "exploitation": {
+            "recorded_at": _moment((kev_catalog or {}).get("activated_at")),
+            "version": _text(catalog.get("catalog_version"), 64) or None,
+            "released_at": _moment(catalog.get("catalog_date_released")),
+        },
+        "exposure": {"recorded_at": None, "cutoff": as_of, "version": EXPOSURE_DERIVATION_VERSION},
+        "controls": {"recorded_at": _moment((asset or {}).get("last_seen_at") or (asset or {}).get("observed_at")),
+                     "version": None},
+    }
+    conflicts = sorted(
+        name for name, value in inputs.items() if value["recorded_at"] is not None and value["recorded_at"] > as_of
+    )
     return {
         "schema_version": SCHEMA_VERSION,
         "finding_id": _text(decision.get("finding_id"), 40),
@@ -255,6 +369,7 @@ def project_exposure(
             "derivation_version": EXPOSURE_DERIVATION_VERSION,
             "asset_exposure": asset_exposure,
             "services": services,
+            "services_complete": services_complete,
             "component_reachability": "unknown",
         },
         "controls": {"configured": configured, "effectiveness": "not-validated"},
@@ -266,6 +381,13 @@ def project_exposure(
         "remediation": {"action": action, "basis": basis, "finding_recommendation": finding.get("recommendation")},
         "evidence_freshness": freshness,
         "unknowns": list(dict.fromkeys(unknowns)),
+        "temporal": {
+            "as_of": as_of,
+            "historical_reconstruction": HISTORICAL_RECONSTRUCTION,
+            "inputs": inputs,
+            "conflicts": conflicts,
+        },
+        "ranking": {"complete": True},
     }
 
 
@@ -284,10 +406,14 @@ def _rank_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def rank_exposures(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+def rank_exposures(items: Iterable[Mapping[str, Any]], *, complete: bool = True) -> list[dict[str, Any]]:
     """Order by decision band, then reported exploitation, severity, exposure,
     importance and finding ID. The decision band always dominates; the rest only
-    order items within it, and equal items keep a stable order."""
+    order items within it, and equal items keep a stable order.
+
+    ``complete`` says whether ``items`` are every eligible item of the site.
+    Without that, positions are not global ranks and ``priority_rank`` is None.
+    """
 
     ranked = []
     for index, item in enumerate(sorted(items, key=_rank_key), start=1):
@@ -298,7 +424,14 @@ def rank_exposures(items: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
         basis.append(f"SEVERITY_{str(item['severity']['level'] or 'unknown').upper()}")
         basis.append(f"EXPOSURE_{item['exposure']['asset_exposure'].upper().replace('-', '_')}")
         basis.append(f"ASSET_IMPORTANCE_{item['impact']['asset_importance'].upper().replace('-', '_')}")
-        ranked.append({**item, "priority_rank": index, "priority_basis": basis})
+        ranked.append(
+            {
+                **item,
+                "priority_rank": index if complete else None,
+                "priority_basis": basis,
+                "ranking": {"complete": complete},
+            }
+        )
     return ranked
 
 
@@ -312,15 +445,52 @@ def packet_digest(packet: Mapping[str, Any]) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+# Every exported string must match its pattern or vocabulary; anything else is
+# withheld, recorded by path in ``withheld`` and marked PACKET_VALUE_WITHHELD.
+_PATTERNS = {
+    "ecosystem": re.compile(r"^[a-z0-9][a-z0-9._-]{0,39}$"),
+    "product": re.compile(r"^[a-z0-9][a-z0-9._+~-]{0,79}/[a-z0-9][a-z0-9._+~-]{0,79}$"),
+    "version": re.compile(r"^[0-9][0-9A-Za-z.+~_-]{0,63}$"),
+    "range": re.compile(r"^[0-9A-Za-z.,<>=!~^*+_ -]{1,300}$"),
+    "source": re.compile(r"^[a-z0-9][a-z0-9._-]{0,79}$"),
+    "record": re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,119}$"),
+    "checksum": re.compile(r"^[0-9a-f]{64}$"),
+    "service": re.compile(r"^(tcp|udp)/[0-9]{1,5}$"),
+    "policy": re.compile(r"^oaw\.[a-z0-9.-]{1,80}$"),
+    "code": re.compile(r"^[A-Z0-9_]{1,64}$"),
+}
+_PUBLIC_RELEASE = re.compile(r"^[0-9]{1,9}(?:\.[0-9]{1,9}){0,5}")
+_VOCABULARY = {
+    "identity": {"reviewed", "package-identifier", "candidate"},
+    "status": {
+        "affected", "not-affected", "fixed", "version-unknown", "identity-uncertain",
+        "unsupported-comparison", "insufficient-evidence", "advisory-withdrawn",
+    },
+    "severity": set(_SEVERITY_ORDER) | {"unknown"},
+    "exploitation": {"reported-in-kev", "not-in-current-kev", "stale", "unavailable", "unknown"},
+    "exposure": set(EXPOSURE_ORDER) | {"unknown"},
+    "configured": {"reported-gap", "reported-present", "unknown"},
+    "effectiveness": {"not-validated"},
+    "freshness": {"fresh", "aging", "stale", "unknown"},
+    "importance": set(_IMPORTANCE_ORDER),
+}
+# Codes that restate the deterministic conclusion; a blinded packet omits them.
+_CONCLUSION_CODES = frozenset({"VERSION_APPLICABILITY_NOT_ESTABLISHED", "DECISION_REEVALUATION_PENDING"})
+
+
 def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, Any]:
     """An allowlisted offline comparison packet for one ranked item.
 
-    Only the fields named here leave the product. Site, asset, finding and
-    evidence identifiers become packet-local aliases; host, user, network and
-    observed publisher values, free text and mapping internals are excluded.
+    Keys and values are both allowlisted. Site, asset, finding and evidence
+    identifiers become packet-local aliases; host, user, network and observed
+    publisher values, free text and mapping internals are excluded. An
+    installed version keeps only its public release; any qualifier is
+    withheld. ``blinded`` omits the applicability verdict, the decision and
+    every code that restates them. The digest covers exactly the delivered JSON.
     """
 
     aliases: dict[str, str] = {}
+    withheld: list[str] = []
 
     def alias(kind: str, value: Any) -> str | None:
         if not value:
@@ -330,19 +500,63 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
             aliases[key] = f"{kind}-{sum(1 for existing in aliases if existing.startswith(kind + ':')) + 1}"
         return aliases[key]
 
+    def safe(path: str, value: Any, kind: str) -> Any:
+        if value is None:
+            return None
+        text = value if isinstance(value, str) else None
+        if kind in _PATTERNS:
+            if text is not None and _PATTERNS[kind].fullmatch(text):
+                return text
+        elif text in _VOCABULARY[kind]:
+            return text
+        if path not in withheld:
+            withheld.append(path)
+        return None
+
+    def number(path: str, value: Any) -> float | None:
+        if value is None:
+            return None
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 10:
+            return float(value)
+        withheld.append(path)
+        return None
+
     software = item["software"]
     identity = software["product_identity"]
     applicability = item["applicability"]
     advisory = applicability["advisory"]
+
+    installed = software["installed_version"]
+    qualifier = None
+    if installed is not None:
+        release = _PUBLIC_RELEASE.match(str(installed))
+        if release is None:
+            withheld.append("software.installed_version")
+            installed, qualifier = None, "withheld"
+        elif release.group(0) != installed:
+            withheld.append("software.installed_version")
+            installed, qualifier = release.group(0), "withheld"
+
+    observations = [alias("evidence", value) for value in software["observation_evidence_ids"]]
+    services = []
+    for service in item["exposure"]["services"]:
+        services.append(
+            {
+                "service": safe("exposure.services.service", service["service_key"], "service"),
+                "state": safe("exposure.services.state", service["exposure_state"], "exposure"),
+                "evidence": [alias("evidence", value) for value in service["evidence_ids"]],
+            }
+        )
+
     packet: dict[str, Any] = {
         "schema_version": PACKET_SCHEMA_VERSION,
         "blinded": blinded,
         "as_of": _iso(item["as_of"]),
         "policy": {
             "critical_exposure": SCHEMA_VERSION,
-            "decision_ruleset": item["decision"]["ruleset_version"],
-            "matcher": applicability["engine_version"],
-            "exposure_derivation": item["exposure"]["derivation_version"],
+            "decision_ruleset": safe("policy.decision_ruleset", item["decision"]["ruleset_version"], "policy"),
+            "matcher": safe("policy.matcher", applicability["engine_version"], "policy"),
+            "exposure_derivation": safe("policy.exposure_derivation", item["exposure"]["derivation_version"], "policy"),
         },
         "question": PACKET_QUESTION,
         "subject": {
@@ -351,59 +565,73 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
             "finding": alias("finding", item["finding_id"]),
         },
         "software": {
-            "identity_state": identity["state"],
+            "identity_state": safe("software.identity_state", identity["state"], "identity"),
             "canonical_product": (
-                f"{identity['vendor']}/{identity['product']}" if identity["state"] == "reviewed" else None
+                safe("software.canonical_product", f"{identity['vendor']}/{identity['product']}", "product")
+                if identity["state"] == "reviewed"
+                else None
             ),
-            "ecosystem": software["ecosystem"],
-            "installed_version": software["installed_version"],
-            "observation_evidence": [alias("evidence", value) for value in software["observation_evidence_ids"]],
+            "ecosystem": safe("software.ecosystem", software["ecosystem"], "ecosystem"),
+            "installed_version": installed,
+            "installed_version_qualifier": qualifier,
+            "observation_evidence": observations,
         },
         "applicability": {
-            "status": applicability["match_status"],
-            "affected_range": applicability["affected_range"],
-            "fixed_version": applicability["fixed_version"],
-            "advisory_source": advisory["source"],
-            "advisory_record": advisory["source_record_id"],
+            "affected_range": safe("applicability.affected_range", applicability["affected_range"], "range"),
+            "fixed_version": safe("applicability.fixed_version", applicability["fixed_version"], "version"),
+            "advisory_source": safe("applicability.advisory_source", advisory["source"], "source"),
+            "advisory_record": safe("applicability.advisory_record", advisory["source_record_id"], "record"),
             "advisory_revision": _iso(advisory["revision"]),
-            "advisory_checksum": advisory["checksum"],
+            "advisory_checksum": safe("applicability.advisory_checksum", advisory["checksum"], "checksum"),
         },
-        "severity": dict(item["severity"]),
+        "severity": {
+            "level": safe("severity.level", item["severity"]["level"], "severity"),
+            "cvss": number("severity.cvss", item["severity"]["cvss"]),
+        },
         "exploitation": {
             "active": {
-                "state": item["exploitation"]["active"]["state"],
-                "source": item["exploitation"]["active"]["source"],
+                "state": safe("exploitation.active.state", item["exploitation"]["active"]["state"], "exploitation"),
+                "source": safe("exploitation.active.source", item["exploitation"]["active"]["source"], "source"),
                 "evidence": [alias("evidence", value) for value in item["exploitation"]["active"]["evidence_ids"]],
             },
             "public_exploit": item["exploitation"]["public_exploit"]["state"],
             "probability": item["exploitation"]["probability"]["state"],
         },
         "exposure": {
-            "asset_exposure": item["exposure"]["asset_exposure"],
+            "asset_exposure": safe("exposure.asset_exposure", item["exposure"]["asset_exposure"], "exposure"),
             "component_reachability": item["exposure"]["component_reachability"],
-            "services": [
-                {
-                    "service": service["service_key"],
-                    "state": service["exposure_state"],
-                    "evidence": [alias("evidence", value) for value in service["evidence_ids"]],
-                }
-                for service in item["exposure"]["services"]
-            ],
+            "services": services,
         },
-        "controls": dict(item["controls"]),
-        "impact": {"asset_importance": item["impact"]["asset_importance"], "severity": item["impact"]["severity"]},
-        "evidence_freshness": item["evidence_freshness"],
-        "unknowns": list(item["unknowns"]),
+        "controls": {
+            "configured": safe("controls.configured", item["controls"]["configured"], "configured"),
+            "effectiveness": safe("controls.effectiveness", item["controls"]["effectiveness"], "effectiveness"),
+        },
+        "impact": {
+            "asset_importance": safe("impact.asset_importance", item["impact"]["asset_importance"], "importance"),
+            "severity": safe("impact.severity", item["impact"]["severity"], "severity"),
+        },
+        "evidence_freshness": safe("evidence_freshness", item["evidence_freshness"], "freshness"),
         "rubric": list(PACKET_RUBRIC),
     }
     if not blinded:
+        packet["applicability"]["status"] = safe("applicability.status", applicability["match_status"], "status")
         packet["decision"] = {
             "action_band": item["decision"]["action_band"],
             "urgency": item["decision"]["urgency"],
-            "reason_codes": list(item["decision"]["reason_codes"]),
+            "reason_codes": [value for value in item["decision"]["reason_codes"] if _PATTERNS["code"].fullmatch(str(value))],
             "priority_rank": item["priority_rank"],
             "priority_basis": list(item["priority_basis"]),
             "recommended_action_basis": item["remediation"]["basis"],
         }
-    packet["content_digest"] = packet_digest(packet)
-    return packet
+    unknowns = [
+        value
+        for value in item["unknowns"]
+        if _PATTERNS["code"].fullmatch(str(value)) and not (blinded and value in _CONCLUSION_CODES)
+    ]
+    if withheld:
+        unknowns.append("PACKET_VALUE_WITHHELD")
+    packet["unknowns"] = unknowns
+    packet["withheld"] = withheld
+    delivered = json.loads(json.dumps(packet, default=_iso, ensure_ascii=True))
+    delivered["content_digest"] = packet_digest(delivered)
+    return delivered

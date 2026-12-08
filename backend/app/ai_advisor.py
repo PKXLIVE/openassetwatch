@@ -878,13 +878,7 @@ class ReadOnlyHubTools:
         self.sites = [dict(site) for site in sites]
         # Server-issued critical exposure items (`oaw.critical-exposure.v1`),
         # JSON-safe; the Advisor explains them and never re-decides them.
-        self.critical_exposures = [
-            # The impact block is withheld: the Advisor never receives importance inputs,
-            # only the server-issued band and priority basis that already reflect them.
-            json.loads(json.dumps({key: value for key, value in item.items() if key != "impact"},
-                                  default=_json_default))
-            for item in (critical_exposures or [])
-        ]
+        self.critical_exposures = [_advisor_exposure_view(item) for item in (critical_exposures or [])]
         self.authoritative_findings = findings is not None
         self.findings = [self._project_finding(finding) for finding in (findings or [])]
         self.asset_risks = {
@@ -2543,8 +2537,93 @@ def _json_default(value: Any) -> Any:
     raise TypeError(f"unsupported value {type(value).__name__}")
 
 
+_ADVISOR_CODE = re.compile(r"^[A-Z0-9_]{1,64}$")
+
+
+def _advisor_codes(values: Any, limit: int = 24) -> list[str]:
+    """Server codes the Advisor may see: well-formed and never about restricted importance inputs."""
+
+    return [
+        value
+        for value in (values if isinstance(values, list) else [])
+        if isinstance(value, str) and _ADVISOR_CODE.fullmatch(value) and "IMPORTANCE" not in value
+    ][:limit]
+
+
+def _advisor_exposure_view(item: Mapping[str, Any]) -> dict[str, Any]:
+    """The explicit field and value allowlist of a critical exposure item for the Advisor.
+
+    Importance never reaches the Advisor: not the impact block, not importance
+    reason, basis or unknown codes, and not the priority rank, which orders
+    items partly by importance. The authoritative decision band, the
+    applicability evidence and the citation identifiers are kept.
+    """
+
+    def get(*path: str) -> Any:
+        value: Any = item
+        for key in path:
+            value = value.get(key) if isinstance(value, Mapping) else None
+        return value
+
+    def short(*path: str, limit: int = 160) -> str | None:
+        value = get(*path)
+        return _text(value, limit=limit) or None if isinstance(value, str) else None
+
+    as_of = get("as_of")
+    return {
+        "finding_id": short("finding_id", limit=40),
+        "as_of": as_of.astimezone(timezone.utc).isoformat() if isinstance(as_of, datetime) else short("as_of", limit=40),
+        "decision": {
+            "action_band": short("decision", "action_band", limit=32),
+            "urgency": short("decision", "urgency", limit=32),
+            "ruleset_version": short("decision", "ruleset_version", limit=64),
+            "decision_rule_id": short("decision", "decision_rule_id", limit=64),
+            "finding_rule_id": short("decision", "finding_rule_id", limit=64),
+            "reason_codes": _advisor_codes(get("decision", "reason_codes")),
+        },
+        "software": {
+            "component_id": short("software", "component_id", limit=40),
+            "observed_name": short("software", "observed_name"),
+            "installed_version": short("software", "installed_version"),
+            "product_identity": {
+                "state": short("software", "product_identity", "state", limit=32),
+                "vendor": short("software", "product_identity", "vendor", limit=80),
+                "product": short("software", "product_identity", "product", limit=80),
+                "mapping_ref": short("software", "product_identity", "mapping_ref", limit=80),
+            },
+        },
+        "applicability": {
+            "match_id": short("applicability", "match_id", limit=40),
+            "match_status": short("applicability", "match_status", limit=32),
+            "affected_range": short("applicability", "affected_range", limit=300),
+            "fixed_version": short("applicability", "fixed_version"),
+            "advisory": {
+                "advisory_id": short("applicability", "advisory", "advisory_id", limit=80),
+                "source_record_id": short("applicability", "advisory", "source_record_id", limit=120),
+            },
+        },
+        "severity": short("severity", "level", limit=16),
+        "exploitation": {
+            "active": short("exploitation", "active", "state", limit=32),
+            "public_exploit": short("exploitation", "public_exploit", "state", limit=32),
+            "probability": short("exploitation", "probability", "state", limit=32),
+        },
+        "exposure": {
+            "asset_exposure": short("exposure", "asset_exposure", limit=32),
+            "component_reachability": short("exposure", "component_reachability", limit=32),
+        },
+        "controls": {
+            "configured": short("controls", "configured", limit=32),
+            "effectiveness": short("controls", "effectiveness", limit=32),
+        },
+        "remediation_action": short("remediation", "action", limit=300),
+        "priority_basis": _advisor_codes(get("priority_basis"), limit=8),
+        "unknowns": _advisor_codes(get("unknowns"), limit=32),
+    }
+
+
 def _critical_exposure_answer(item: Mapping[str, Any]) -> tuple[str, str]:
-    """A plain explanation of one server-issued critical exposure item and its action."""
+    """A plain explanation of one allowlisted critical exposure view and its action."""
 
     decision = item.get("decision") or {}
     software = item.get("software") or {}
@@ -2561,21 +2640,20 @@ def _critical_exposure_answer(item: Mapping[str, Any]) -> tuple[str, str]:
     )
     unknowns = ", ".join(item.get("unknowns") or []) or "none recorded"
     answer = (
-        f"Priority {item.get('priority_rank')} in this site: the decision band is {decision.get('action_band')} "
-        f"({decision.get('urgency')}) under {decision.get('ruleset_version')}. "
+        f"The decision band is {decision.get('action_band')} ({decision.get('urgency')}) under "
+        f"{decision.get('ruleset_version')}. "
         f"{product} version {software.get('installed_version') or 'unknown'} is "
         f"{applicability.get('match_status')} for advisory {advisory.get('source_record_id') or advisory.get('advisory_id')} "
         f"(range {applicability.get('affected_range') or 'not recorded'}; fixed version "
         f"{applicability.get('fixed_version') or 'not recorded'}). "
-        f"Reported exploitation: {(exploitation.get('active') or {}).get('state')}; public exploit availability: "
-        f"{(exploitation.get('public_exploit') or {}).get('state')}; exploitation probability: "
-        f"{(exploitation.get('probability') or {}).get('state')}. "
+        f"Reported exploitation: {exploitation.get('active')}; public exploit availability: "
+        f"{exploitation.get('public_exploit')}; exploitation probability: {exploitation.get('probability')}. "
         f"Asset exposure: {exposure.get('asset_exposure')}; reachability of the component itself: "
         f"{exposure.get('component_reachability')}. Security control: {controls.get('configured')}, effectiveness "
         f"{controls.get('effectiveness')}. Priority basis: {', '.join(item.get('priority_basis') or []) or 'none'}. "
         f"Unknown or not sourced: {unknowns}."
     )
-    return answer, str((item.get("remediation") or {}).get("action") or "")
+    return answer, str(item.get("remediation_action") or "")
 
 
 def select_tools(question: str) -> list[str]:

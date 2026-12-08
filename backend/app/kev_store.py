@@ -905,6 +905,19 @@ class SqlKevStore:
                                "catalog_date_released": active["catalog_date_released"]},
         }
 
+    def active_catalog_activated_at(self) -> datetime | None:
+        """When the active catalog became active; None when no catalog is active."""
+
+        self.ensure_schema()
+        with self._engine().begin() as connection:
+            return connection.execute(
+                text(
+                    "SELECT activated_at FROM kev_catalog_imports "
+                    "WHERE source_id = :source_id AND active = TRUE"
+                ),
+                {"source_id": CISA_KEV_SOURCE_ID},
+            ).scalar_one_or_none()
+
     def status(self, *, now: datetime | None = None) -> dict[str, Any]:
         self.ensure_schema()
         current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)

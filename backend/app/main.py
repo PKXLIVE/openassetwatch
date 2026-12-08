@@ -184,7 +184,8 @@ from .critical_exposure_contracts import (
     CriticalExposureResponse,
     ExposureEvaluationPacketResponse,
 )
-from .critical_exposure_service import CriticalExposureReader
+from .critical_exposure_service import MAX_ELIGIBLE as CRITICAL_EXPOSURE_MAX_ELIGIBLE
+from .critical_exposure_service import CriticalExposureReader, HistoricalSnapshotUnsupported
 from .verification import ruleset_public as verification_ruleset_public
 from .verification_contracts import (
     FindingVerificationResponse,
@@ -3581,6 +3582,11 @@ def _critical_exposure_reader() -> CriticalExposureReader:
     )
 
 
+_HISTORICAL_SNAPSHOT_DETAIL = (
+    "historical snapshot unsupported: a decision, match, KEV catalog or asset input was recorded after as_of"
+)
+
+
 def _visible_critical_exposure(
     site_ids: tuple[str, ...] | None, finding_id: str, as_of: datetime | None
 ) -> dict[str, Any]:
@@ -3590,6 +3596,8 @@ def _visible_critical_exposure(
     try:
         site_id = _finding_store().finding_site(finding_id)
         item = _critical_exposure_reader().finding_exposure(site_id, finding_id, as_of=as_of) if site_id else None
+    except HistoricalSnapshotUnsupported as exc:
+        raise HTTPException(status_code=409, detail=_HISTORICAL_SNAPSHOT_DETAIL) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail="as_of must be timezone-aware and not in the future") from exc
     except (SQLAlchemyError, ExposureEvidenceError) as exc:
@@ -3603,28 +3611,25 @@ def _visible_critical_exposure(
 def api_critical_exposures(
     site_id: str = Query(..., min_length=1, max_length=128),
     limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0, le=CRITICAL_EXPOSURE_MAX_ELIGIBLE),
     as_of: datetime | None = Query(default=None),
     *,
     request: Request,
 ):
-    """Read-only, ranked critical exposure decisions of one authorized site."""
+    """Read-only critical exposure decisions of one authorized site, ranked before paging."""
 
     with operator_read_sites(request, "decisions.read") as site_ids:
         if not site_visible(site_ids, site_id):
             raise HTTPException(status_code=404, detail="site not found")
         try:
-            items = _critical_exposure_reader().site_exposures(site_id, as_of=as_of)
+            listing = _critical_exposure_reader().site_listing(site_id, limit=limit, offset=offset, as_of=as_of)
+        except HistoricalSnapshotUnsupported as exc:
+            raise HTTPException(status_code=409, detail=_HISTORICAL_SNAPSHOT_DETAIL) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="as_of must be timezone-aware and not in the future") from exc
         except (SQLAlchemyError, ExposureEvidenceError) as exc:
             raise HTTPException(status_code=500, detail="failed to load critical exposures") from exc
-        return {
-            "schema_version": CRITICAL_EXPOSURE_SCHEMA_VERSION,
-            "site_id": site_id,
-            "items": items[:limit],
-            "total": len(items),
-            "truncated": len(items) > limit,
-        }
+        return {"schema_version": CRITICAL_EXPOSURE_SCHEMA_VERSION, "site_id": site_id, **listing}
 
 
 @app.get("/api/v1/critical-exposures/{finding_id}", response_model=CriticalExposureResponse)
@@ -4122,6 +4127,13 @@ def _site_kev_status(status: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _selected_critical_exposure(site_id: str, finding: dict[str, Any] | None) -> list[dict[str, Any]]:
+    if finding is None or finding.get("site_id") != site_id or not finding.get("finding_id"):
+        return []
+    item = _critical_exposure_reader().finding_exposure(site_id, str(finding["finding_id"]))
+    return [item] if item is not None else []
+
+
 def build_site_advisor_tools(
     site_id: str,
     *,
@@ -4170,11 +4182,9 @@ def build_site_advisor_tools(
         ),
         advisory_feed_evidence=[],
         kev_status=_site_kev_status(_kev_store().public_catalog_status()),
-        # A selected vulnerability finding is explained from its server-issued
-        # critical exposure decision; nothing else is projected.
-        critical_exposures=(
-            _critical_exposure_reader().site_exposures(site_id) if finding is not None else []
-        ),
+        # A selected vulnerability finding is explained from its own server-issued
+        # critical exposure decision, read by ID; nothing else is projected.
+        critical_exposures=_selected_critical_exposure(site_id, finding),
     )
 
 

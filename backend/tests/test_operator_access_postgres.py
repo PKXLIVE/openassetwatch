@@ -9,6 +9,7 @@ test chooses are sent back.
 
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -2619,6 +2620,14 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         for code in ("COMPONENT_REACHABILITY_UNKNOWN", "CONTROL_EFFECTIVENESS_NOT_VALIDATED",
                      "PUBLIC_EXPLOIT_AVAILABILITY_UNKNOWN", "EXPLOITATION_PROBABILITY_NOT_SOURCED"):
             self.assertIn(code, item["unknowns"])
+        # No KEV catalog is active in this run: exploitation is unavailable, never a negative.
+        self.assertEqual(item["exploitation"]["active"]["state"], "unavailable")
+        self.assertIn("ACTIVE_EXPLOITATION_UNKNOWN", item["unknowns"])
+        self.assertTrue(listing["ordering_complete"])
+        self.assertEqual((listing["offset"], listing["truncated"]), (0, False))
+        self.assertEqual(item["temporal"]["conflicts"], [])
+        self.assertEqual(item["temporal"]["historical_reconstruction"], "exposure-evidence-only")
+        self.assertTrue(item["exposure"]["services_complete"])
         # The protected decision read and the critical exposure view agree.
         decision = self.body(alice, f"/decisions/findings/{finding_id}")
         self.assertEqual((item["decision"]["action_band"], item["decision"]["urgency"],
@@ -2640,6 +2649,13 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         # A viewer without advisor.query cannot export; the site is hidden exactly like a missing finding.
         self.assertParity(alice, f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true",
                           f"/critical-exposures/{missing}/evaluation-packet?blinded=true")
+        # A cutoff before the decision cannot be reconstructed: refused, never mixed. Authorization comes first.
+        old = "as_of=2000-01-01T00:00:00%2B00:00"
+        self.assertEqual(alice.call("GET", f"/critical-exposures?site_id=site-a&{old}").status, 409)
+        self.assertEqual(alice.call("GET", f"/critical-exposures/{finding_id}?{old}").status, 409)
+        self.assertEqual(rita.call("GET", f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true&{old}")
+                         .status, 409)
+        self.assertParity(bob, f"/critical-exposures/{finding_id}?{old}", f"/critical-exposures/{missing}?{old}")
 
         # The sanitized packet: identical for the identical snapshot, allowlisted, optionally blinded.
         as_of = item["as_of"].replace("+", "%2B")
@@ -2657,6 +2673,15 @@ class OperatorAccessPostgresTests(unittest.TestCase):
             self.assertNotIn(sensitive, serialized)
         self.assertEqual(first["software"]["canonical_product"], "git-scm/git")
         self.assertEqual(first["applicability"]["advisory_record"], "OAW-SYNTHETIC-2099-0001")
+        self.assertEqual(first["applicability"]["status"], "affected")
+        self.assertNotIn("status", blinded["applicability"])
+        self.assertEqual(blinded["software"]["installed_version"], "2.49.0")
+        # The digest covers exactly the delivered JSON.
+        for packet in (first, blinded):
+            content = {key: value for key, value in packet.items() if key != "content_digest"}
+            self.assertEqual(packet["content_digest"], hashlib.sha256(
+                json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            ).hexdigest())
 
         # The Advisor explains the same server-issued decision and cites the finding first.
         before = self.deterministic_state()
@@ -2668,6 +2693,8 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertIn("git-scm/git", reply.body["answer"])
         self.assertIn("COMPONENT_REACHABILITY_UNKNOWN", reply.body["answer"])
         self.assertIn(item["decision"]["action_band"], reply.body["answer"])
+        self.assertNotIn("importance", reply.body["answer"].lower())
+        self.assertNotIn("priority 1", reply.body["answer"].lower())
         self.assertEqual(self.deterministic_state(), before)
 
         # A withdrawn mapping removes the identity, never the vulnerability.
@@ -2686,6 +2713,21 @@ class OperatorAccessPostgresTests(unittest.TestCase):
             self.assertEqual(entry["applicability"]["match_status"], "identity-uncertain")
             self.assertEqual(entry["software"]["product_identity"]["state"], "candidate")
             self.assertIn("PRODUCT_IDENTITY_NOT_REVIEWED", entry["unknowns"])
+
+        # A missing mapping (catalog without it) keeps the uncertainty, the history and the open findings.
+        with open(os.path.join(directory, "product-mappings.json"), "w", encoding="utf-8") as handle:
+            json.dump({"schema_version": "oaw.product-mappings.v1", "catalog_version": "controlled-r3",
+                       "mappings": []}, handle)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        missing_mapping = {entry["asset_id"]: entry for entry in
+                           SqlVulnerabilityStore().list_matches(site_id="site-a", limit=200)["items"]}["host-win-a"]
+        self.assertEqual(missing_mapping["match_status"], "identity-uncertain")
+        self.assertIsNone(missing_mapping.get("resolved_at"))
+        history = SqlVulnerabilityStore().list_history(match_id=missing_mapping["match_id"], limit=50)
+        self.assertIn("affected", {entry.get("current_status") for entry in history})
+        self.assertEqual(sorted(entry["decision"]["finding_rule_id"]
+                                for entry in self.body(alice, "/critical-exposures?site_id=site-a")["items"]),
+                         ["advisory-identity-uncertain", "vulnerable-component"])
 
         # Revocation ends access to the export within the same session.
         self.revoke(admin, rita_summary["operator_id"], "site-a")

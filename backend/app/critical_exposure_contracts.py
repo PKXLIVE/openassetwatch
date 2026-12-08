@@ -22,8 +22,10 @@ class CriticalExposureResponse(_Strict):
     asset_id: str | None = Field(default=None, max_length=160)
     as_of: datetime
     decision_evaluated_at: datetime | None = None
-    priority_rank: int = Field(..., ge=1)
+    priority_rank: int | None = Field(default=None, ge=1)
     priority_basis: list[str] = Field(..., max_length=8)
+    ranking: dict[str, Any]
+    temporal: dict[str, Any]
     decision: dict[str, Any]
     software: dict[str, Any]
     applicability: dict[str, Any]
@@ -34,15 +36,19 @@ class CriticalExposureResponse(_Strict):
     impact: dict[str, Any]
     remediation: dict[str, Any]
     evidence_freshness: str = Field(..., max_length=16)
-    unknowns: list[str] = Field(..., max_length=32)
+    unknowns: list[str] = Field(..., max_length=40)
 
 
 class CriticalExposureListResponse(_Strict):
     schema_version: Literal["oaw.critical-exposure.v1"]
     site_id: str = Field(..., pattern=SITE_ID_PATTERN)
+    as_of: datetime
     items: list[CriticalExposureResponse] = Field(max_length=200)
     total: int = Field(..., ge=0)
+    offset: int = Field(..., ge=0)
     truncated: bool
+    ordering_complete: bool
+    processing_cap: int = Field(..., ge=1)
 
 
 class ExposureEvaluationPacketResponse(_Strict):
@@ -60,7 +66,8 @@ class ExposureEvaluationPacketResponse(_Strict):
     controls: dict[str, Any]
     impact: dict[str, Any]
     evidence_freshness: str = Field(..., max_length=16)
-    unknowns: list[str] = Field(..., max_length=32)
+    unknowns: list[str] = Field(..., max_length=40)
+    withheld: list[str] = Field(..., max_length=40)
     rubric: list[str] = Field(..., max_length=8)
     decision: dict[str, Any] | None = None
     content_digest: str = Field(..., pattern=r"^[0-9a-f]{64}$")

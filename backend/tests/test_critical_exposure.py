@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from app.critical_exposure import (
     PACKET_RUBRIC,
@@ -19,6 +20,7 @@ COMPONENT = "cmp_" + "1" * 32
 MATCH = "vmt_" + "2" * 32
 OBSERVATION = "cpv_" + "4" * 32
 KEV_RECORD = "kev_" + "5" * 32
+CVE = "CVE-2099-0001"
 
 
 def decision(**updates):
@@ -40,7 +42,7 @@ def decision(**updates):
         "verification_required": False,
         "uncertainty_present": False,
         "input_digest": "d" * 64,
-        "evaluated_at": AS_OF,
+        "evaluated_at": AS_OF - timedelta(hours=1),
     }
     value.update(updates)
     return value
@@ -85,6 +87,8 @@ def match(**updates):
         "engine_version": "oaw.vulnerabilities.v1",
         "reason_codes": ["reviewed-product-mapping-match", "installed-version-in-affected-range"],
         "evidence_ids": [OBSERVATION, COMPONENT, "adv_" + "3" * 32],
+        "aliases": [CVE, "OAW-SYNTHETIC-2099-0001"],
+        "evaluated_at": AS_OF - timedelta(hours=1),
     }
     value.update(updates)
     return value
@@ -96,6 +100,7 @@ def asset(**updates):
         "hostname": "alice-laptop.corp.example",
         "ip_address": "10.20.30.40",
         "metadata": {"security_coverage": "covered", "owner": "alice@example.com"},
+        "last_seen_at": AS_OF - timedelta(hours=2),
     }
     value.update(updates)
     return value
@@ -111,7 +116,15 @@ def exposure(state="internet-reachable", service="tcp/443", evidence=("exv_" + "
     }
 
 
-KEV_AVAILABLE = {"freshness": "fresh", "active_catalog": {"catalog_version": "2026.12.01"}}
+KEV_AVAILABLE = {
+    "freshness": "fresh",
+    "active_catalog": {"catalog_version": "2026.12.01", "catalog_date_released": datetime(2026, 12, 1, tzinfo=timezone.utc)},
+    "activated_at": AS_OF - timedelta(days=1),
+}
+KEV_STALE = {**KEV_AVAILABLE, "freshness": "stale"}
+KEV_UNAVAILABLE = {"freshness": "unavailable", "active_catalog": None, "activated_at": None}
+LISTED = {CVE: {"kev_record_id": KEV_RECORD, "cve_id": CVE}}
+NOT_LISTED = {CVE: None}
 
 
 def project(**overrides):
@@ -121,7 +134,8 @@ def project(**overrides):
         "match": match(),
         "asset": asset(),
         "service_exposures": [exposure()],
-        "kev_status": KEV_AVAILABLE,
+        "kev_catalog": KEV_AVAILABLE,
+        "kev_records": LISTED,
         "as_of": AS_OF,
     }
     values.update(overrides)
@@ -167,19 +181,85 @@ class CriticalExposureProjectionTests(unittest.TestCase):
         reachable = project(service_exposures=[exposure("internally-reachable", "tcp/22"), exposure("unknown")])
         self.assertEqual(reachable["exposure"]["asset_exposure"], "internally-reachable")
 
-    def test_reported_exploitation_and_catalog_absence_are_distinct(self) -> None:
-        not_listed = project(
-            decision=decision(exploitation_status="unknown", action_band="plan", urgency="scheduled"),
-            finding=finding(evidence=finding()["evidence"][:2]),
-        )
-        self.assertEqual(not_listed["exploitation"]["active"]["state"], "not-in-current-kev")
-        unavailable = project(
-            decision=decision(exploitation_status="unknown"),
-            finding=finding(evidence=finding()["evidence"][:2]),
-            kev_status={"freshness": "unavailable", "active_catalog": None},
-        )
-        self.assertEqual(unavailable["exploitation"]["active"]["state"], "unknown")
+    def test_negative_kev_requires_verified_advisory_linkage(self) -> None:
+        quiet = decision(exploitation_status="unknown", action_band="plan", urgency="scheduled")
+        not_listed = project(decision=quiet, kev_records=NOT_LISTED)
+        active = not_listed["exploitation"]["active"]
+        self.assertEqual(active["state"], "not-in-current-kev")
+        self.assertEqual(active["checked_aliases"], [CVE])
+        self.assertEqual(active["catalog_version"], "2026.12.01")
+        self.assertNotIn("ACTIVE_EXPLOITATION_UNKNOWN", not_listed["unknowns"])
+        # No CVE alias: the catalog cannot speak about this advisory.
+        unlinked = project(decision=quiet, match=match(aliases=["OAW-SYNTHETIC-2099-0001"]), kev_records={})
+        self.assertEqual(unlinked["exploitation"]["active"]["state"], "unknown")
+        self.assertIn("ADVISORY_KEV_LINKAGE_MISSING", unlinked["unknowns"])
+        self.assertIn("ACTIVE_EXPLOITATION_UNKNOWN", unlinked["unknowns"])
+        # Membership never looked up: not a negative either.
+        unchecked = project(decision=quiet, kev_records={})
+        self.assertEqual(unchecked["exploitation"]["active"]["state"], "unknown")
+        stale = project(decision=quiet, kev_catalog=KEV_STALE, kev_records=NOT_LISTED)
+        self.assertEqual(stale["exploitation"]["active"]["state"], "stale")
+        self.assertIn("KEV_CATALOG_STALE", stale["unknowns"])
+        self.assertIn("ACTIVE_EXPLOITATION_UNKNOWN", stale["unknowns"])
+        unavailable = project(decision=quiet, kev_catalog=KEV_UNAVAILABLE, kev_records=None)
+        self.assertEqual(unavailable["exploitation"]["active"]["state"], "unavailable")
         self.assertIn("ACTIVE_EXPLOITATION_UNKNOWN", unavailable["unknowns"])
+        for item in (unlinked, unchecked, stale, unavailable):
+            self.assertNotEqual(item["exploitation"]["active"]["state"], "not-in-current-kev")
+
+    def test_catalog_rotation_before_reevaluation_is_reported_not_hidden(self) -> None:
+        rotated_out = project(kev_records=NOT_LISTED)  # decision still says known-exploited
+        self.assertEqual(rotated_out["exploitation"]["active"]["state"], "not-in-current-kev")
+        self.assertFalse(rotated_out["exploitation"]["active"]["decision_consistent"])
+        self.assertIn("DECISION_REEVALUATION_PENDING", rotated_out["unknowns"])
+        rotated_in = project(decision=decision(exploitation_status="unknown"), finding=finding(evidence=finding()["evidence"][:2]))
+        self.assertEqual(rotated_in["exploitation"]["active"]["state"], "reported-in-kev")
+        self.assertEqual(rotated_in["exploitation"]["active"]["evidence_ids"], [KEV_RECORD])
+        self.assertIn("DECISION_REEVALUATION_PENDING", rotated_in["unknowns"])
+        consistent = project()
+        self.assertTrue(consistent["exploitation"]["active"]["decision_consistent"])
+        self.assertNotIn("DECISION_REEVALUATION_PENDING", consistent["unknowns"])
+
+    def test_reported_exploitation_does_not_depend_on_the_applicability_verdict(self) -> None:
+        for status in ("affected", "not-affected", "fixed", "identity-uncertain"):
+            with self.subTest(status=status):
+                item = project(match=match(match_status=status))
+                self.assertEqual(item["exploitation"]["active"]["state"], "reported-in-kev")
+
+    def test_each_factor_names_its_governing_time_and_version(self) -> None:
+        temporal = project()["temporal"]
+        self.assertEqual(temporal["as_of"], AS_OF)
+        self.assertEqual(temporal["historical_reconstruction"], "exposure-evidence-only")
+        inputs = temporal["inputs"]
+        self.assertEqual(inputs["decision"]["recorded_at"], AS_OF - timedelta(hours=1))
+        self.assertEqual(inputs["decision"]["version"], "oaw.decision.rules.v2")
+        self.assertEqual(inputs["applicability"]["recorded_at"], AS_OF - timedelta(hours=1))
+        self.assertEqual(inputs["applicability"]["advisory_revision"], datetime(2026, 12, 1, tzinfo=timezone.utc))
+        self.assertEqual(inputs["exploitation"]["recorded_at"], AS_OF - timedelta(days=1))
+        self.assertEqual(inputs["exploitation"]["version"], "2026.12.01")
+        self.assertEqual(inputs["exposure"]["cutoff"], AS_OF)
+        self.assertEqual(inputs["controls"]["recorded_at"], AS_OF - timedelta(hours=2))
+        self.assertEqual(temporal["conflicts"], [])
+
+    def test_inputs_newer_than_the_cutoff_are_named_conflicts(self) -> None:
+        later = AS_OF + timedelta(minutes=5)
+        item = project(
+            decision=decision(evaluated_at=later),
+            match=match(evaluated_at=later.isoformat()),
+            kev_catalog={**KEV_AVAILABLE, "activated_at": later},
+        )
+        self.assertEqual(item["temporal"]["conflicts"], ["applicability", "decision", "exploitation"])
+
+    def test_partial_service_read_never_supports_a_negative_exposure(self) -> None:
+        partial = project(service_exposures=[exposure("not-reachable", "tcp/22")], services_complete=False)
+        self.assertEqual(partial["exposure"]["asset_exposure"], "unknown")
+        self.assertFalse(partial["exposure"]["services_complete"])
+        self.assertIn("ASSET_EXPOSURE_EVIDENCE_PARTIAL", partial["unknowns"])
+        internal = project(service_exposures=[exposure("internally-reachable", "tcp/22")], services_complete=False)
+        self.assertEqual(internal["exposure"]["asset_exposure"], "unknown")
+        internet = project(service_exposures=[exposure("internet-reachable")], services_complete=False)
+        self.assertEqual(internet["exposure"]["asset_exposure"], "internet-reachable")
+        self.assertIn("ASSET_EXPOSURE_EVIDENCE_PARTIAL", internet["unknowns"])
 
     def test_controls_report_configuration_never_effectiveness(self) -> None:
         for metadata, configured in (
@@ -257,6 +337,128 @@ class EvaluationPacketTests(unittest.TestCase):
         self.assertIn("question", packet)
         self.assertEqual(packet["content_digest"], packet_digest(packet))
 
+
+def scalar_values(value):
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from scalar_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from scalar_values(item)
+    else:
+        yield value
+
+
+class PacketPrivacyAndBlindingTests(unittest.TestCase):
+    def test_identifying_version_annotation_never_leaves_the_product(self) -> None:
+        annotated = "2.49.0 (built for alice-laptop.corp.example by alice@example.com)"
+        item = rank_exposures([project(match=match(installed_version=annotated))])[0]
+        for blinded in (False, True):
+            with self.subTest(blinded=blinded):
+                packet = evaluation_packet(item, blinded=blinded)
+                serialized = json.dumps(packet)
+                for sensitive in ("alice", "corp.example", "built for"):
+                    self.assertNotIn(sensitive, serialized)
+                # The public release stays comparable; the annotation is marked, not silently dropped.
+                self.assertEqual(packet["software"]["installed_version"], "2.49.0")
+                self.assertEqual(packet["software"]["installed_version_qualifier"], "withheld")
+                self.assertIn("software.installed_version", packet["withheld"])
+        opaque = evaluation_packet(rank_exposures([project(match=match(installed_version="alice-build"))])[0], blinded=True)
+        self.assertIsNone(opaque["software"]["installed_version"])
+        self.assertIn("software.installed_version", opaque["withheld"])
+        plain = evaluation_packet(rank_exposures([project()])[0], blinded=True)
+        self.assertEqual(plain["software"]["installed_version"], "2.49.0")
+        self.assertIsNone(plain["software"]["installed_version_qualifier"])
+        self.assertEqual(plain["withheld"], [])
+
+    def test_adversarial_nested_values_are_withheld(self) -> None:
+        hostile = match(
+            ecosystem="generic alice@example.com",
+            source_record_id="OAW alice@example.com",
+            fixed_version="2.49.1 for alice-laptop",
+            affected_range=">=2.0.0; alice-laptop.corp.example",
+            cvss="9.1 alice",
+            advisory_checksum="alice",
+        )
+        item = rank_exposures([project(match=hostile, service_exposures=[exposure(service="tcp/443 alice")])])[0]
+        for blinded in (False, True):
+            packet = evaluation_packet(item, blinded=blinded)
+            self.assertNotIn("alice", json.dumps(packet))
+            for path in (
+                "software.ecosystem", "applicability.advisory_record", "applicability.fixed_version",
+                "applicability.affected_range", "applicability.advisory_checksum", "severity.cvss",
+                "exposure.services.service",
+            ):
+                self.assertIn(path, packet["withheld"])
+            self.assertIn("PACKET_VALUE_WITHHELD", packet["unknowns"])
+
+    def test_blinded_packet_withholds_every_conclusion_including_indirect_codes(self) -> None:
+        cases = (
+            ("affected", {}),
+            ("identity-uncertain", {"matched_identifier": "generic:the-git/git"}),
+            ("version-unknown", {"installed_version": None}),
+        )
+        verdicts = {
+            "affected", "not-affected", "fixed", "identity-uncertain", "version-unknown",
+            "act-now", "immediate", "advisory-fixed-version", "applicability-not-established",
+        }
+        for status, extra in cases:
+            with self.subTest(status=status):
+                # NOT_LISTED with a known-exploited decision also raises the reevaluation code.
+                item = rank_exposures([project(match=match(match_status=status, **extra), kev_records=NOT_LISTED)])[0]
+                packet = evaluation_packet(item, blinded=True)
+                self.assertNotIn("decision", packet)
+                self.assertNotIn("status", packet["applicability"])
+                self.assertFalse(verdicts & {value for value in scalar_values(packet) if isinstance(value, str)})
+                for code in ("VERSION_APPLICABILITY_NOT_ESTABLISHED", "DECISION_REEVALUATION_PENDING"):
+                    self.assertNotIn(code, packet["unknowns"])
+                unblinded = evaluation_packet(item, blinded=False)
+                self.assertEqual(unblinded["applicability"]["status"], status)
+
+    def test_digest_is_computed_from_the_delivered_json(self) -> None:
+        for blinded in (False, True):
+            packet = evaluation_packet(rank_exposures([project()])[0], blinded=blinded)
+            delivered = json.loads(json.dumps(packet))
+            self.assertEqual(delivered, packet)
+            content = {key: value for key, value in delivered.items() if key != "content_digest"}
+            expected = hashlib.sha256(
+                json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+            ).hexdigest()
+            self.assertEqual(packet["content_digest"], expected)
+
+
+class AdvisorIsolationTests(unittest.TestCase):
+    def test_importance_never_reaches_advisor_context_or_answer(self) -> None:
+        from app.ai_advisor import ReadOnlyHubTools, _critical_exposure_answer, build_tool_context
+
+        for importance in ("high", "unknown"):
+            with self.subTest(importance=importance):
+                code = f"ASSET_IMPORTANCE_{importance.upper()}"
+                item = rank_exposures([
+                    project(decision=decision(
+                        asset_importance=importance,
+                        reason_codes=["VULNERABILITY_CONFIRMED", "EXPLOITATION_KNOWN", code],
+                    ))
+                ])[0]
+                self.assertIn(code, item["priority_basis"])  # the server-side item keeps its full basis
+                tools = ReadOnlyHubTools(
+                    sites=[{"site_id": "site-sensitive-alpha", "name": "Alpha", "description": "Alpha"}],
+                    sensors=[], assets=[], critical_exposures=[item], now=AS_OF,
+                )
+                context, _, _ = build_tool_context(
+                    tools, question="Why is this urgent?", site_id="site-sensitive-alpha", asset_id=None,
+                    finding_id=FINDING,
+                )
+                view = context["critical_exposure"]
+                serialized = json.dumps({"stored": tools.critical_exposures, "context": view}, default=str).lower()
+                self.assertNotIn("importance", serialized)
+                self.assertNotIn("priority_rank", serialized)
+                answer, action = _critical_exposure_answer(view)
+                self.assertNotIn("importance", (answer + action).lower())
+                # Authoritative band and citations survive.
+                self.assertEqual(view["decision"]["action_band"], "act-now")
+                self.assertEqual(view["applicability"]["match_id"], MATCH)
+                self.assertIn("act-now", answer)
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,7 +1,10 @@
 """Read the authoritative records behind critical exposure decisions.
 
 Every read is bounded to one site that the caller has already authorized; the
-site is applied in each query, not only to the output.
+site is applied in each query, not only to the output. All eligible decisions
+of the site, up to a fixed processing cap, are projected and ranked before any
+page is cut, so a page never hides a higher-ranked item. Beyond the cap the
+ranking is reported incomplete instead of being implied.
 """
 
 from __future__ import annotations
@@ -9,12 +12,34 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any, Callable, Mapping
 
-from .critical_exposure import VULNERABILITY_FINDING_RULES, project_exposure, rank_exposures
+from .critical_exposure import VULNERABILITY_FINDING_RULES, cve_aliases, project_exposure, rank_exposures
 from .database import list_control_tower_assets
 
 
-MAX_ITEMS = 200
+MAX_ELIGIBLE = 1_000
 MAX_SERVICES_PER_ASSET = 64
+MAX_KEV_LOOKUPS = 2_000
+_DECISION_PAGE = 200
+_MAX_DECISION_OFFSET = 10_000
+_MATCH_CHUNK = 200
+
+
+class HistoricalSnapshotUnsupported(Exception):
+    """An input without history was recorded after the requested cutoff."""
+
+    def __init__(self, conflicts: list[str]) -> None:
+        super().__init__("historical snapshot unsupported: " + ", ".join(conflicts))
+        self.conflicts = conflicts
+
+
+def eligible(decision: Mapping[str, Any] | None, site_id: str) -> bool:
+    return (
+        decision is not None
+        and decision.get("site_id") == site_id
+        and decision.get("decision_state", "current") == "current"
+        and decision.get("finding_rule_id") in VULNERABILITY_FINDING_RULES
+        and not decision.get("prioritization_excluded")
+    )
 
 
 class CriticalExposureReader:
@@ -27,6 +52,7 @@ class CriticalExposureReader:
         exposure_store: Any,
         kev_store: Any,
         list_assets: Callable[..., list[dict[str, Any]]] = list_control_tower_assets,
+        max_eligible: int = MAX_ELIGIBLE,
     ) -> None:
         self._decisions = decision_store
         self._findings = finding_store
@@ -34,116 +60,175 @@ class CriticalExposureReader:
         self._exposure = exposure_store
         self._kev = kev_store
         self._list_assets = list_assets
+        self._max_eligible = max_eligible
 
-    def _current_decisions(self, site_id: str) -> list[dict[str, Any]]:
+    @staticmethod
+    def _cutoff(as_of: datetime | None) -> tuple[datetime, bool]:
+        if as_of is None:
+            return datetime.now(timezone.utc), False
+        if as_of.tzinfo is None:
+            raise ValueError("as_of must include a timezone")
+        return as_of.astimezone(timezone.utc), True
+
+    def _eligible_decisions(self, site_id: str) -> tuple[list[dict[str, Any]], bool]:
+        """Eligible current decisions of the site and whether that is all of them."""
+
         items: list[dict[str, Any]] = []
         offset = 0
-        while len(items) < MAX_ITEMS:
-            page = self._decisions.list_decisions(
-                site_id=site_id, decision_state="current", limit=200, offset=offset, authorized_sites=(site_id,)
-            )
-            items.extend(
-                item
-                for item in page["items"]
-                if item.get("site_id") == site_id
-                and item.get("finding_rule_id") in VULNERABILITY_FINDING_RULES
-                and not item.get("prioritization_excluded")
-            )
-            if not page.get("truncated"):
-                break
-            offset += 200
-        return items[:MAX_ITEMS]
-
-    def _asset_matches(self, site_id: str, asset_id: str) -> dict[str, dict[str, Any]]:
-        matches: dict[str, dict[str, Any]] = {}
-        offset = 0
         while True:
+            page = self._decisions.list_decisions(
+                site_id=site_id, decision_state="current", limit=_DECISION_PAGE, offset=offset,
+                authorized_sites=(site_id,),
+            )
+            items.extend(item for item in page["items"] if eligible(item, site_id))
+            if len(items) > self._max_eligible:
+                return items[: self._max_eligible], False
+            if not page.get("truncated"):
+                return items, True
+            offset += _DECISION_PAGE
+            if offset > _MAX_DECISION_OFFSET:
+                return items, False
+
+    def _linked_matches(self, site_id: str, match_ids: set[str]) -> dict[str, dict[str, Any]]:
+        """The exact matches the findings cite, without listing an asset's matches."""
+
+        matches: dict[str, dict[str, Any]] = {}
+        ordered = sorted(match_ids)
+        for start in range(0, len(ordered), _MATCH_CHUNK):
             page = self._matches.list_matches(
-                site_id=site_id, asset_id=asset_id, limit=200, offset=offset, authorized_sites=(site_id,)
+                site_id=site_id, match_ids=ordered[start : start + _MATCH_CHUNK], limit=_MATCH_CHUNK,
+                offset=0, authorized_sites=(site_id,),
             )
             for item in page["items"]:
-                if item.get("site_id") == site_id and item.get("match_id"):
+                if item.get("site_id") == site_id and item.get("match_id") in match_ids:
                     matches[str(item["match_id"])] = item
-            if not page.get("truncated") or offset >= 2_000:
-                return matches
-            offset += 200
+        return matches
 
-    def _service_exposures(self, site_id: str, asset_id: str, as_of: Any) -> list[dict[str, Any]]:
+    def _service_exposures(self, site_id: str, asset_id: str, as_of: datetime) -> tuple[list[dict[str, Any]], bool]:
+        """Up to the per-asset cap of service results, and whether that is every service."""
+
+        keys = self._exposure.asset_service_keys(site_id, asset_id=asset_id, limit=MAX_SERVICES_PER_ASSET + 1)
+        complete = len(keys) <= MAX_SERVICES_PER_ASSET
         values = []
-        for service_key in self._exposure.asset_service_keys(
-            site_id, asset_id=asset_id, limit=MAX_SERVICES_PER_ASSET
-        ):
+        for service_key in keys[:MAX_SERVICES_PER_ASSET]:
             protocol, _, port = service_key.partition("/")
             result = self._exposure.service_exposure(
                 site_id, asset_id=asset_id, protocol=protocol, port=int(port), as_of=as_of
             )
             if result is not None:
                 values.append(result)
-        return values
+        return values, complete
 
     def _project(
-        self, site_id: str, decisions: list[Mapping[str, Any]], as_of: datetime
+        self, site_id: str, decisions: list[Mapping[str, Any]], as_of: datetime, *, explicit: bool, complete: bool
     ) -> list[dict[str, Any]]:
         if not decisions:
             return []
-        finding_ids = {str(item["finding_id"]) for item in decisions}
         findings: dict[str, dict[str, Any]] = {}
-        for finding_id in sorted(finding_ids):
+        for finding_id in sorted({str(item["finding_id"]) for item in decisions}):
             finding = self._findings.get_finding(finding_id)
             if finding is not None and finding.get("site_id") == site_id:
                 findings[finding_id] = finding
+
+        def linked(finding: Mapping[str, Any]) -> list[str]:
+            return [
+                str(item.get("evidence_ref"))
+                for item in finding.get("evidence") or []
+                if item.get("evidence_type") == "vulnerability-match" and item.get("evidence_ref")
+            ]
+
+        matches = self._linked_matches(site_id, {value for finding in findings.values() for value in linked(finding)})
         asset_ids = sorted({str(item["asset_id"]) for item in decisions if item.get("asset_id")})
         assets = {
             str(asset["asset_id"]): asset
             for asset in self._list_assets(site_id=site_id, authorized_sites=(site_id,), asset_ids=asset_ids)
             if asset.get("site_id") == site_id
         }
-        matches = {asset_id: self._asset_matches(site_id, asset_id) for asset_id in asset_ids}
-        kev_status = self._kev.public_catalog_status()
+        services = {asset_id: self._service_exposures(site_id, asset_id, as_of) for asset_id in asset_ids}
+
+        kev_catalog = dict(self._kev.public_catalog_status(now=as_of))
+        kev_catalog["activated_at"] = self._kev.active_catalog_activated_at() if kev_catalog.get("active_catalog") else None
+        memberships: dict[str, Any] = {}
+
         items = []
         for decision in decisions:
             finding = findings.get(str(decision["finding_id"]))
             if finding is None:
                 continue
             asset_id = str(decision.get("asset_id") or "")
-            match_ids = [
-                str(item.get("evidence_ref"))
-                for item in finding.get("evidence") or []
-                if item.get("evidence_type") == "vulnerability-match"
-            ]
-            asset_matches = matches.get(asset_id, {})
-            match = next((asset_matches[value] for value in match_ids if value in asset_matches), None)
-            items.append(
-                project_exposure(
-                    decision=decision,
-                    finding=finding,
-                    match=match,
-                    asset=assets.get(asset_id),
-                    service_exposures=(
-                        self._service_exposures(site_id, asset_id, as_of) if asset_id else []
-                    ),
-                    kev_status=kev_status,
-                    as_of=as_of,
-                )
+            match = next((matches[value] for value in linked(finding) if value in matches), None)
+            records: dict[str, Any] | None = None
+            if kev_catalog.get("active_catalog") and match is not None:
+                records = {}
+                for alias in cve_aliases(match):
+                    if alias not in memberships and len(memberships) < MAX_KEV_LOOKUPS:
+                        memberships[alias] = self._kev.get_record(alias)
+                    if alias in memberships:
+                        records[alias] = memberships[alias]
+            asset_services, services_complete = services.get(asset_id, ([], True))
+            item = project_exposure(
+                decision=decision,
+                finding=finding,
+                match=match,
+                asset=assets.get(asset_id),
+                service_exposures=asset_services,
+                services_complete=services_complete,
+                kev_catalog=kev_catalog,
+                kev_records=records,
+                as_of=as_of,
             )
-        return rank_exposures(items)
+            if explicit and item["temporal"]["conflicts"]:
+                raise HistoricalSnapshotUnsupported(item["temporal"]["conflicts"])
+            items.append(item)
+        return rank_exposures(items, complete=complete)
 
     def site_exposures(self, site_id: str, *, as_of: datetime | None = None) -> list[dict[str, Any]]:
-        """Ranked critical exposure items of one site, with exposure evidence as known at ``as_of``.
+        """Every eligible item of one site (up to the cap), in authoritative order.
 
-        Without ``as_of`` the current second is used; an explicit cutoff makes
-        the same snapshot reproducible.
+        Without ``as_of`` the current time is used. An explicit cutoff is
+        reproducible while no input without history changes; once one was
+        recorded after it, ``HistoricalSnapshotUnsupported`` is raised.
         """
 
-        cutoff = as_of or datetime.now(timezone.utc).replace(microsecond=0)
-        if cutoff.tzinfo is None:
-            raise ValueError("as_of must include a timezone")
-        return self._project(site_id, self._current_decisions(site_id), cutoff.astimezone(timezone.utc))
+        cutoff, explicit = self._cutoff(as_of)
+        decisions, complete = self._eligible_decisions(site_id)
+        return self._project(site_id, decisions, cutoff, explicit=explicit, complete=complete)
+
+    def site_listing(
+        self, site_id: str, *, limit: int, offset: int = 0, as_of: datetime | None = None
+    ) -> dict[str, Any]:
+        """One page of the ranked site items; the page is cut after ordering."""
+
+        cutoff, explicit = self._cutoff(as_of)
+        decisions, complete = self._eligible_decisions(site_id)
+        ranked = self._project(site_id, decisions, cutoff, explicit=explicit, complete=complete)
+        page = ranked[offset : offset + limit]
+        return {
+            "as_of": cutoff,
+            "items": page,
+            "total": len(ranked),
+            "offset": offset,
+            "truncated": offset + len(page) < len(ranked),
+            "ordering_complete": complete,
+            "processing_cap": self._max_eligible,
+        }
 
     def finding_exposure(
         self, site_id: str, finding_id: str, *, as_of: datetime | None = None
     ) -> dict[str, Any] | None:
-        """The item of one finding, ranked within its site, or None."""
+        """The item of one eligible finding of the site, or None.
 
-        ranked = self.site_exposures(site_id, as_of=as_of)
-        return next((item for item in ranked if item["finding_id"] == finding_id), None)
+        The finding is read by its ID, so its list position never hides it. It
+        carries a global rank only when the site's ranking is complete.
+        """
+
+        cutoff, explicit = self._cutoff(as_of)
+        decision = self._decisions.get_decision(finding_id)
+        if not eligible(decision, site_id):
+            return None
+        decisions, complete = self._eligible_decisions(site_id)
+        if complete:
+            ranked = self._project(site_id, decisions, cutoff, explicit=explicit, complete=True)
+            return next((item for item in ranked if item["finding_id"] == finding_id), None)
+        items = self._project(site_id, [decision], cutoff, explicit=explicit, complete=False)
+        return items[0] if items else None
