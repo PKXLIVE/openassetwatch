@@ -34,7 +34,75 @@ ADVISORY_ID = "adv_" + "3" * 32
 KEV_RECORD_ID = "kev_" + "4" * 64
 
 
-def kev_tools(*, ransomware_status: str = "Unknown") -> ReadOnlyHubTools:
+IDENTITY_BASIS = {
+    "ecosystem": "generic", "canonical_identifier": None, "normalized_name": "fictional component",
+    "vendor": "fictional vendor", "architecture": None, "asset_platform": None,
+    "mapping": {"state": "unmapped", "reviewed_product": None, "candidate_products": [], "catalog_version": None},
+}
+
+
+def kev_match(*, ransomware_status: str = "Unknown", **updates) -> dict:
+    """A match row as the store reads it, with its latest evaluation record."""
+
+    value = {
+        "match_id": MATCH_ID,
+        "site_id": "site-kev",
+        "asset_id": "asset-kev",
+        "component_id": COMPONENT_ID,
+        "advisory_id": ADVISORY_ID,
+        "match_status": "affected",
+        "match_confidence": 1.0,
+        "installed_version": "1.0.0",
+        "fixed_version": "2.0.0",
+        "affected_range": "<2.0.0",
+        "component_name": "Fictional Component",
+        "ecosystem": "generic",
+        "severity": "high",
+        "known_exploited": False,
+        "source": "Synthetic Advisory Laboratory",
+        "source_record_id": "OAW-SYNTH-2099-0001",
+        "catalog_version": "synthetic-2099.1",
+        "source_license": "Apache-2.0",
+        "provenance": "Fictional test data.",
+        "aliases": ["CVE-2099-10001"],
+        "references": [],
+        "component_freshness": "fresh",
+        "evaluated_at": NOW,
+        "advisory_checksum": "a" * 64,
+        "evaluated_advisory_checksum": "a" * 64,
+        "evaluated_status": "affected",
+        "evaluated_version": "1.0.0",
+        "evaluation_recorded_at": NOW,
+        "component_identity": deepcopy(IDENTITY_BASIS),
+        "reason_codes": ["installed-version-in-affected-range"],
+        "kev": {
+            "status": "known_exploited",
+            "source_id": "cisa-kev-official",
+            "freshness": "fresh",
+            "catalog_version": "2099.01.03",
+            "exact_cve_aliases": ["CVE-2099-10001"],
+            "records": [
+                {
+                    "kev_record_id": KEV_RECORD_ID,
+                    "cve_id": "CVE-2099-10001",
+                    "priority_status": "known_exploited",
+                    "vendor_project": "Fictional Vendor",
+                    "product": "Fictional Component",
+                    "date_added": "2099-01-01",
+                    "required_action": "Review the fictional component.",
+                    "cisa_due_date": "2099-01-31",
+                    "ransomware_campaign_status": ransomware_status,
+                    "source_freshness": "fresh",
+                    "adjusted_weight": 12.0,
+                }
+            ],
+        },
+    }
+    value.update(updates)
+    return value
+
+
+def kev_tools(*, ransomware_status: str = "Unknown", matches=None) -> ReadOnlyHubTools:
     return ReadOnlyHubTools(
         sites=[{"site_id": "site-kev", "name": "Synthetic KEV Site"}],
         sensors=[],
@@ -56,56 +124,7 @@ def kev_tools(*, ransomware_status: str = "Unknown") -> ReadOnlyHubTools:
                 "observed_at": NOW,
             }
         ],
-        vulnerability_matches=[
-            {
-                "match_id": MATCH_ID,
-                "site_id": "site-kev",
-                "asset_id": "asset-kev",
-                "component_id": COMPONENT_ID,
-                "advisory_id": ADVISORY_ID,
-                "match_status": "affected",
-                "match_confidence": 1.0,
-                "installed_version": "1.0.0",
-                "fixed_version": "2.0.0",
-                "affected_range": "<2.0.0",
-                "component_name": "Fictional Component",
-                "ecosystem": "generic",
-                "severity": "high",
-                "known_exploited": False,
-                "source": "Synthetic Advisory Laboratory",
-                "source_record_id": "OAW-SYNTH-2099-0001",
-                "catalog_version": "synthetic-2099.1",
-                "source_license": "Apache-2.0",
-                "provenance": "Fictional test data.",
-                "aliases": ["CVE-2099-10001"],
-                "references": [],
-                "component_freshness": "fresh",
-                "evaluated_at": NOW,
-                "reason_codes": ["installed-version-in-affected-range"],
-                "kev": {
-                    "status": "known_exploited",
-                    "source_id": "cisa-kev-official",
-                    "freshness": "fresh",
-                    "catalog_version": "2099.01.03",
-                    "exact_cve_aliases": ["CVE-2099-10001"],
-                    "records": [
-                        {
-                            "kev_record_id": KEV_RECORD_ID,
-                            "cve_id": "CVE-2099-10001",
-                            "priority_status": "known_exploited",
-                            "vendor_project": "Fictional Vendor",
-                            "product": "Fictional Component",
-                            "date_added": "2099-01-01",
-                            "required_action": "Review the fictional component.",
-                            "cisa_due_date": "2099-01-31",
-                            "ransomware_campaign_status": ransomware_status,
-                            "source_freshness": "fresh",
-                            "adjusted_weight": 12.0,
-                        }
-                    ],
-                },
-            }
-        ],
+        vulnerability_matches=matches if matches is not None else [kev_match(ransomware_status=ransomware_status)],
         kev_status={
             "status": "available",
             "source_id": "cisa-kev-official",
@@ -233,8 +252,8 @@ class KevAiTests(unittest.TestCase):
 
     def test_shared_kev_record_remains_global_and_risk_binding_stays_on_match(self) -> None:
         first = kev_tools()
-        second_match = deepcopy(first.vulnerability_matches[0])
-        second_match.update(
+        first_match = kev_match()
+        second_match = kev_match(
             match_id="vmt_" + "7" * 32,
             site_id="site-other",
             asset_id="asset-other",
@@ -267,7 +286,7 @@ class KevAiTests(unittest.TestCase):
             sensors=[],
             assets=[],
             components=first.components,
-            vulnerability_matches=[first.vulnerability_matches[0], second_match],
+            vulnerability_matches=[first_match, second_match],
             findings=[finding_other, finding_first],
             asset_risks=[
                 {"site_id": "site-other", "asset_id": "asset-other", "score": 91, "factors": []},
@@ -317,6 +336,75 @@ class KevUiTests(unittest.TestCase):
         self.assertIn(".settings-grid", self.page)
         self.assertIn("@media", self.page)
         self.assertIn('id="kev-status"', self.page)
+
+
+class AdvisoryRevisionAdvisorTests(unittest.TestCase):
+    """The Advisor applies the reader's evaluation-record rule and offers nothing of an unverified revision."""
+
+    QUESTION = "Which fixed version is available for this vulnerable component?"
+
+    def view(self, **updates):
+        tools = kev_tools(matches=[kev_match(**updates)])
+        return tools, tools.run("vulnerability_evidence", site_id="site-kev")["items"][0]
+
+    def answer(self, tools):
+        context, _, evidence = build_tool_context(tools, question=self.QUESTION, site_id="site-kev",
+                                                  asset_id="asset-kev")
+        return DeterministicDemoProvider().generate(question=self.QUESTION, context=context), evidence
+
+    def assert_withheld(self, item):
+        self.assertEqual(item["severity"], "unknown")
+        self.assertEqual((item["aliases"], item["kev"]["records"]), ([], []))
+        self.assertEqual(item["catalog_version"], "")
+        self.assertIsNone(item["fixed_version"])
+        self.assertIsNone(item["affected_range"])
+
+    def test_the_reader_and_the_advisor_agree_on_incoherent_records(self) -> None:
+        from app.critical_exposure import bind_advisory_evidence
+
+        cases = {
+            "older record without an identity basis": {"component_identity": None},
+            "record later than the match": {"evaluation_recorded_at": NOW.replace(second=1)},
+            "malformed identity basis": {"component_identity": {"mapping": {"reviewed_product": {"vendor": "x"}}}},
+        }
+        row = {"advisory_id": ADVISORY_ID, "checksum": "a" * 64, "current": True}
+        for name, updates in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(bind_advisory_evidence(kev_match(**updates), [row])["state"], "unavailable")
+                _, item = self.view(**updates)
+                self.assertEqual(item["advisory_revision_state"], "unavailable")
+                self.assert_withheld(item)
+        _, item = self.view()
+        self.assertEqual(item["advisory_revision_state"], "verified")
+        self.assertEqual((item["fixed_version"], item["severity"]), ("2.0.0", "high"))
+
+    def test_a_pending_match_offers_no_fixed_version(self) -> None:
+        tools, item = self.view(advisory_checksum="b" * 64)
+        self.assertEqual(item["advisory_revision_state"], "pending-reevaluation")
+        self.assert_withheld(item)
+        self.assertEqual(tools.run("fixed_version_availability", site_id="site-kev")["items"], [])
+        answer, _ = self.answer(tools)
+        self.assertNotIn("2.0.0", answer.answer)
+        self.assertNotIn("<2.0.0", answer.answer)
+        self.assertIn("ADVISORY_REVISION_REEVALUATION_PENDING", answer.answer)
+        verified, _ = self.answer(kev_tools())
+        self.assertIn("2.0.0", verified.answer)
+
+    def test_unavailable_records_are_not_described_as_another_revision(self) -> None:
+        tools, _ = self.view(evaluated_advisory_checksum=None)
+        _, evidence = self.answer(tools)
+        summary = next(item.summary for item in evidence if item.evidence_id == MATCH_ID)
+        self.assertIn("ADVISORY_REVISION_EVIDENCE_UNAVAILABLE", summary)
+        self.assertNotIn("not the current one", summary)
+
+    def test_the_catalog_record_is_described_from_a_verified_match(self) -> None:
+        pending = kev_match(advisory_checksum="a" * 64, evaluated_advisory_checksum="b" * 64)
+        current = kev_match(match_id="vmt_" + "9" * 32, component_id="cmp_" + "8" * 32)
+        _, evidence = self.answer(kev_tools(matches=[pending, current]))
+        summary = next(item.summary for item in evidence if item.evidence_id == ADVISORY_ID)
+        self.assertIn("synthetic-2099.1", summary)
+        self.assertIn("Apache-2.0", summary)
+        self.assertNotIn("(, )", summary)
 
 
 if __name__ == "__main__":

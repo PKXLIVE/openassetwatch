@@ -25,6 +25,7 @@ from .local_ai import (
     RuntimeHealthStatus,
     load_qualification_result,
 )
+from .critical_exposure import evaluation_record_coherent
 from .local_ai_transport import LocalAITransportSecurityError, local_ai_request
 from .model_artifact_provenance import (
     ArtifactAdvisoryState,
@@ -1078,11 +1079,16 @@ class ReadOnlyHubTools:
         self,
         item: dict[str, Any],
     ) -> dict[str, Any]:
-        aliases = item.get("aliases")
-        references = item.get("references")
-        kev = item.get("kev") if isinstance(item.get("kev"), dict) else {}
+        # Advisory-derived values belong to the advisory's current revision;
+        # they describe this match only when it evaluated that revision.
+        revision = _advisory_revision_state(item)
+        verified = revision == "verified"
+        aliases = item.get("aliases") if verified else []
+        references = item.get("references") if verified else []
+        kev = item.get("kev") if verified and isinstance(item.get("kev"), dict) else {}
         kev_records = kev.get("records") if isinstance(kev.get("records"), list) else []
         return {
+            "advisory_revision_state": revision,
             "match_id": _text(item.get("match_id"), limit=80),
             "site_id": _text(item.get("site_id"), limit=128),
             "asset_id": _text(item.get("asset_id"), limit=160),
@@ -1099,14 +1105,18 @@ class ReadOnlyHubTools:
                 limit=160,
             )
             or None,
-            "fixed_version": _text(item.get("fixed_version"), limit=160)
-            or None,
-            "affected_range": _text(item.get("affected_range"), limit=320)
-            or None,
+            # The range and fixed version the evaluation recorded are given
+            # only while the evaluated revision is verified.
+            "fixed_version": (_text(item.get("fixed_version"), limit=160) or None)
+            if verified
+            else None,
+            "affected_range": (_text(item.get("affected_range"), limit=320) or None)
+            if verified
+            else None,
             "component_name": _text(item.get("component_name"), limit=240),
             "ecosystem": _text(item.get("ecosystem"), limit=40),
-            "severity": _text(item.get("severity"), limit=32),
-            "known_exploited": bool(item.get("known_exploited")),
+            "severity": _text(item.get("severity"), limit=32) if verified else "unknown",
+            "known_exploited": verified and bool(item.get("known_exploited")),
             "source": _text(item.get("source"), limit=120),
             "source_record_id": _text(
                 item.get("source_record_id"),
@@ -1115,12 +1125,12 @@ class ReadOnlyHubTools:
             "catalog_version": _text(
                 item.get("catalog_version"),
                 limit=120,
-            ),
+            ) if verified else "",
             "source_license": _text(
                 item.get("source_license"),
                 limit=120,
-            ),
-            "provenance": _text(item.get("provenance"), limit=500),
+            ) if verified else "",
+            "provenance": _text(item.get("provenance"), limit=500) if verified else "",
             "aliases": [
                 _text(value, limit=120)
                 for value in (aliases if isinstance(aliases, list) else [])[:32]
@@ -1852,6 +1862,7 @@ class ReadOnlyHubTools:
                         "site_id": item["site_id"],
                         "asset_id": item["asset_id"],
                         "fixed_version": item["fixed_version"],
+                        "advisory_revision_state": item["advisory_revision_state"],
                         "source": item["source"],
                         "authority": item["authority"],
                     }
@@ -2167,7 +2178,21 @@ class ReadOnlyHubTools:
             )
         advisory_evidence_ids: set[str] = set()
         kev_evidence_ids: set[str] = set()
-        for item in self._filtered_vulnerability_matches(site_id, asset_id):
+        matches = self._filtered_vulnerability_matches(site_id, asset_id)
+        # An advisory's current catalog record is cited only for matches that
+        # evaluated its current revision.
+        evaluated_current = {
+            item["advisory_id"] for item in matches if item["advisory_revision_state"] == "verified"
+        }
+        # The catalog record is described from a match that evaluated it, when one is cited.
+        advisory_items: dict[str, dict[str, Any]] = {}
+        for item in matches:
+            if item["advisory_id"] and (
+                item["advisory_id"] not in advisory_items or item["advisory_revision_state"] == "verified"
+                and advisory_items[item["advisory_id"]]["advisory_revision_state"] != "verified"
+            ):
+                advisory_items[item["advisory_id"]] = item
+        for item in matches:
             evidence.append(
                 EvidenceItem(
                     evidence_id=item["match_id"],
@@ -2177,6 +2202,7 @@ class ReadOnlyHubTools:
                         f"{item['component_id']} to advisory "
                         f"{item['advisory_id']} as "
                         f"{item['match_status']}."
+                        + _REVISION_STATE_NOTES.get(item["advisory_revision_state"], "")
                     ),
                     site_id=item["site_id"],
                     asset_id=item["asset_id"],
@@ -2192,21 +2218,27 @@ class ReadOnlyHubTools:
                 and item["advisory_id"] not in advisory_evidence_ids
             ):
                 advisory_evidence_ids.add(item["advisory_id"])
+                record_item = advisory_items[item["advisory_id"]]
                 evidence.append(
                     EvidenceItem(
-                        evidence_id=item["advisory_id"],
+                        evidence_id=record_item["advisory_id"],
                         evidence_type="reviewed_advisory_record",
                         summary=(
-                            f"{item['advisory_id']} is reviewed catalog record "
-                            f"{item['source_record_id']} from {item['source']} "
-                            f"({item['catalog_version']}, "
-                            f"{item['source_license']})."
+                            f"{record_item['advisory_id']} is reviewed catalog record "
+                            f"{record_item['source_record_id']} from {record_item['source']} "
+                            f"({record_item['catalog_version']}, "
+                            f"{record_item['source_license']})."
+                            if record_item["advisory_id"] in evaluated_current
+                            else f"{record_item['advisory_id']} is catalog record "
+                            f"{record_item['source_record_id']} from {record_item['source']}; "
+                            "its current revision has not been evaluated for "
+                            "the matches cited here."
                         ),
-                        site_id=item["site_id"],
-                        asset_id=item["asset_id"],
+                        site_id=record_item["site_id"],
+                        asset_id=record_item["asset_id"],
                         authority="normalized-evidence",
                         source="reviewed-advisory-catalog",
-                        observed_at=item["evaluated_at"],
+                        observed_at=record_item["evaluated_at"],
                         freshness="unknown",
                         confidence=1.0,
                     )
@@ -2553,6 +2585,51 @@ def _advisor_codes(values: Any, limit: int = 24) -> list[str]:
     ][:limit]
 
 
+_REVISION_STATE_NOTES = {
+    "pending-reevaluation": " It was evaluated against an advisory revision that is not the current one "
+    "(ADVISORY_REVISION_REEVALUATION_PENDING); reevaluation is pending.",
+    "unavailable": " No consistent evaluation record ties it to an advisory revision "
+    "(ADVISORY_REVISION_EVIDENCE_UNAVAILABLE); reevaluation is needed.",
+}
+
+
+def _advisory_revision_state(item: Mapping[str, Any]) -> str:
+    """Whether a match row evaluated the advisory revision joined onto it.
+
+    The row carries the match's latest evaluation record from the same
+    statement. ``verified`` needs a record that is coherent by the reader's
+    rule (``evaluation_record_coherent``) and names the current revision
+    (and, unless the match already says so, a current advisory); a record of
+    another revision is ``pending-reevaluation``; no usable record is
+    ``unavailable``.
+    """
+
+    if not evaluation_record_coherent(item):
+        return "unavailable"
+    if item.get("evaluated_advisory_checksum") != item.get("advisory_checksum"):
+        return "pending-reevaluation"
+    if item.get("advisory_current") is False and item.get("match_status") != "advisory-withdrawn":
+        return "pending-reevaluation"
+    return "verified"
+
+
+def _fixed_version_clause(match: Mapping[str, Any]) -> str:
+    """The fixed version of a match, only from a verified evaluated revision."""
+
+    state = match.get("advisory_revision_state")
+    if state != "verified":
+        code = (
+            "ADVISORY_REVISION_REEVALUATION_PENDING"
+            if state == "pending-reevaluation"
+            else "ADVISORY_REVISION_EVIDENCE_UNAVAILABLE"
+        )
+        return (
+            "No fixed version is given: the match was not evaluated against the advisory's "
+            f"current revision ({code}); reevaluate before planning remediation. "
+        )
+    return f"Fixed version {match.get('fixed_version') or 'is not supplied by the reviewed catalog'}. "
+
+
 def _advisor_exposure_view(item: Mapping[str, Any]) -> dict[str, Any]:
     """The explicit field and value allowlist of a critical exposure item for the Advisor.
 
@@ -2603,6 +2680,7 @@ def _advisor_exposure_view(item: Mapping[str, Any]) -> dict[str, Any]:
             "advisory": {
                 "advisory_id": short("applicability", "advisory", "advisory_id", limit=80),
                 "source_record_id": short("applicability", "advisory", "source_record_id", limit=120),
+                "evidence_state": short("applicability", "advisory", "evidence_state", limit=32),
             },
         },
         "severity": short("severity", "level", limit=16),
@@ -2642,13 +2720,19 @@ def _critical_exposure_answer(item: Mapping[str, Any]) -> tuple[str, str]:
         else f"{software.get('observed_name') or 'the component'} (product identity not reviewed)"
     )
     unknowns = ", ".join(item.get("unknowns") or []) or "none recorded"
+    criteria = (
+        f"(range {applicability.get('affected_range') or 'not recorded'}; fixed version "
+        f"{applicability.get('fixed_version') or 'not recorded'})"
+        if advisory.get("evidence_state") == "verified"
+        else "(evaluated against an advisory revision that is not verified as current; its range and fixed "
+        "version are not a remediation basis until reevaluation)"
+    )
     answer = (
         f"The decision band is {decision.get('action_band')} ({decision.get('urgency')}) under "
         f"{decision.get('ruleset_version')}. "
         f"{product} version {software.get('installed_version') or 'unknown'} is "
         f"{applicability.get('match_status')} for advisory {advisory.get('source_record_id') or advisory.get('advisory_id')} "
-        f"(range {applicability.get('affected_range') or 'not recorded'}; fixed version "
-        f"{applicability.get('fixed_version') or 'not recorded'}). "
+        f"{criteria}. "
         f"Reported exploitation: {exploitation.get('active')}; public exploit availability: "
         f"{exploitation.get('public_exploit')}; exploitation probability: {exploitation.get('probability')}. "
         f"Asset exposure: {exposure.get('asset_exposure')}; reachability of the component itself: "
@@ -3109,8 +3193,7 @@ class DeterministicDemoProvider:
                     f"advisory {match['advisory_id']} "
                     f"({match['severity']}, installed "
                     f"{match['installed_version'] or 'version unknown'}). "
-                    f"Fixed version "
-                    f"{match['fixed_version'] or 'is not supplied by the reviewed catalog'}. "
+                    f"{_fixed_version_clause(match)}"
                     f"{source_clause}"
                     f"{finding_clause}"
                     f"{kev_clause}"

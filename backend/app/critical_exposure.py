@@ -3,11 +3,18 @@
 This module composes facts that already have an authority of their own:
 
 * the finding decision (``oaw.decision.rules.*``) decides the action band;
-* the deterministic matcher decides version applicability;
+* the deterministic matcher decides version applicability, and its
+  evaluation history records the advisory revision and the component identity
+  basis each evaluation used;
 * a reviewed product mapping decides product identity;
 * reviewed exposure evidence decides service reachability per boundary;
 * the active KEV catalog reports exploitation in the wild, checked by exact
   CVE alias of the advisory, independently of the applicability verdict.
+
+Advisory-derived evidence (declared criteria, CVE aliases, CVSS, source
+revision) is used only when the advisory entries read carry the checksum the
+stored match evaluated (``bind_advisory_evidence``); otherwise it is reported
+pending reevaluation or unavailable, never taken from a newer revision.
 
 It adds no score and changes no decision. Each factor keeps its own state, so
 severity, exploitation probability, public exploit availability, reported
@@ -29,12 +36,18 @@ from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
 from .advisory_catalog import MAX_EXACT_VERSIONS, MAX_FIXED_VERSIONS, MAX_RANGES
-from .component_intelligence import normalized_token, purl_identity
+from .component_intelligence import normalized_token
 from .decisions import band_rank
 from .exposure_evidence import DERIVATION_VERSION as EXPOSURE_DERIVATION_VERSION
 from .kev_catalog import normalize_cve
 from .product_identity import REVIEWED_PRODUCT_PREFIX
-from .vulnerability_matching import _constraint_applies, _range_description
+from .vulnerability_matching import (
+    _constraint_applies,
+    _range_description,
+    entry_identity,
+    observation_freshness as component_observation_freshness,
+    valid_identity_basis,
+)
 
 
 SCHEMA_VERSION = "oaw.critical-exposure.v1"
@@ -61,7 +74,9 @@ MAX_CVE_ALIASES = 32
 # Declared criteria are carried up to the catalog's own maxima; anything
 # beyond them is marked incomplete rather than silently dropped.
 _DECLARED_LIMITS = {"exact_versions": MAX_EXACT_VERSIONS, "fixed_versions": MAX_FIXED_VERSIONS, "ranges": MAX_RANGES}
-_CANDIDATE_PRODUCT_PREFIX = "reviewed-product-candidate:"
+# Criteria states that carry no values.
+_WITHHELD_CRITERIA = frozenset({"unavailable", "ambiguous", "pending"})
+EVIDENCE_STATES = ("verified", "pending-reevaluation", "unavailable")
 # Inputs without history: the projection is only coherent when none was
 # recorded after the cutoff. Exposure evidence is read as of the cutoff.
 HISTORICAL_RECONSTRUCTION = "exposure-evidence-only"
@@ -91,6 +106,27 @@ def _product_identity(match: Mapping[str, Any]) -> dict[str, Any]:
         return {"state": "reviewed", "vendor": vendor, "product": name, "mapping_ref": mapping_ref or None}
     if identifier.startswith("pkg:") and match.get("match_status") != "identity-uncertain":
         return {"state": "package-identifier", "vendor": None, "product": identifier, "mapping_ref": None}
+    return {"state": "candidate", "vendor": None, "product": None, "mapping_ref": None}
+
+
+def basis_identity(basis: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The product identity of a recorded identity basis, independent of any entry or outcome.
+
+    A current reviewed mapping gives ``reviewed``; otherwise an exact package
+    identifier gives ``package-identifier``; anything else (withdrawn,
+    conflicted or no mapping, no identifier, or no recorded basis) is an
+    unresolved ``candidate`` and names no product.
+    """
+
+    basis = basis if valid_identity_basis(basis) else None
+    mapping = basis.get("mapping") if isinstance(basis, Mapping) else None
+    reviewed = mapping.get("reviewed_product") if isinstance(mapping, Mapping) else None
+    if isinstance(reviewed, Mapping) and reviewed.get("vendor") and reviewed.get("product"):
+        return {"state": "reviewed", "vendor": _text(reviewed.get("vendor"), 80),
+                "product": _text(reviewed.get("product"), 80), "mapping_ref": _text(reviewed.get("mapping_ref"), 80)}
+    if isinstance(basis, Mapping) and str(basis.get("canonical_identifier") or "").startswith("pkg:"):
+        return {"state": "package-identifier", "vendor": None, "product": _text(basis["canonical_identifier"], 600),
+                "mapping_ref": None}
     return {"state": "candidate", "vendor": None, "product": None, "mapping_ref": None}
 
 
@@ -178,77 +214,119 @@ def permitted_cve_aliases(match: Mapping[str, Any]) -> list[str]:
     return cve_aliases(match)[:MAX_CVE_ALIASES]
 
 
-def _row_identity(match: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
-    """Whether an affected entry names the product the match's identity basis names.
+def select_declared_criteria(basis: Mapping[str, Any] | None, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The one affected entry that names this software, chosen from the recorded identity basis alone.
 
-    The basis is the matched identifier (a reviewed or candidate product, or a
-    package identifier) or else the observed name and vendor. None of it
-    depends on which entry won or on the version comparison.
+    ``basis`` is the component identity basis the stored match was evaluated
+    with and ``rows`` the entries of the verified advisory revision. Entries
+    that name the component with an established identity (reviewed product,
+    exact package identifier) are preferred; only without any are entries
+    that name it uncertainly (by name, or by a product whose mapping is not
+    current) considered. Within that tier an entry applies when every
+    platform and architecture constraint admits the asset; one constraint
+    that excludes it excludes it even when another cannot be checked, and an
+    entry with a constraint that cannot be checked and none that excludes it
+    is undetermined. Exactly one applicable entry and none undetermined gives
+    ``declared``; several, or any undetermined, give ``ambiguous``; none gives
+    ``unavailable``. ``uncertain_entries`` reports that an entry not excluded
+    names the software only uncertainly: beside an established one, or as
+    the only kind (including after every established entry was excluded).
+    Neither the entry the match chose nor its outcome is consulted.
     """
 
-    if normalized_token(match.get("ecosystem"), limit=40) != normalized_token(row.get("ecosystem"), limit=40):
-        return False
-    identifier = str(match.get("matched_identifier") or "")
-    row_purl = purl_identity(row.get("canonical_identifier"))
-    for prefix in (REVIEWED_PRODUCT_PREFIX, _CANDIDATE_PRODUCT_PREFIX):
-        if identifier.startswith(prefix):
-            vendor, _, product = identifier[len(prefix):].partition("@")[0].partition("/")
-            return (
-                not row_purl
-                and normalized_token(vendor, limit=160) == normalized_token(row.get("vendor"), limit=160) != ""
-                and normalized_token(product) == normalized_token(row.get("normalized_name"))
-            )
-    if identifier.startswith("pkg:"):
-        return bool(row_purl) and purl_identity(identifier) == row_purl
-    name = normalized_token(match.get("normalized_name") or match.get("component_name"))
-    row_vendor = normalized_token(row.get("vendor"), limit=160)
-    return (
-        bool(name)
-        and name == normalized_token(row.get("normalized_name"))
-        and (not row_vendor or row_vendor == normalized_token(match.get("vendor"), limit=160))
-    )
-
-
-def select_declared_criteria(
-    match: Mapping[str, Any] | None, rows: Sequence[Mapping[str, Any]], *, asset_platform: Any
-) -> dict[str, Any]:
-    """The one affected entry of the match's advisory that applies to this software, chosen without the verdict.
-
-    An entry applies when it names the same product (see ``_row_identity``)
-    and its platform and architecture constraints admit the asset. An entry
-    whose constraint cannot be checked, because the platform or architecture
-    is not known, is undetermined. Exactly one applicable entry and none
-    undetermined gives its declared criteria; several, or any undetermined,
-    give ``ambiguous`` and the criteria are withheld; none gives
-    ``unavailable``. The entry the match chose is never consulted, because
-    that choice follows the match outcome.
-    """
-
-    if not match:
-        return {"state": "unavailable"}
-    advisory_id = str(match.get("advisory_id") or "")
-    eligible: list[Mapping[str, Any]] = []
-    undetermined = False
+    if not valid_identity_basis(basis):
+        return {"state": "unavailable", "uncertain_entries": False}
+    tiers: dict[str, list[tuple[Mapping[str, Any], str]]] = {"established": [], "uncertain": []}
     for row in rows:
-        if str(row.get("advisory_id") or "") != advisory_id or not _row_identity(match, row):
+        identity = entry_identity(basis, row)
+        if identity == "none":
             continue
-        applies = True
-        for actual, allowed in ((asset_platform, row.get("platforms")), (match.get("architecture"), row.get("architectures"))):
+        decided = "applies"
+        for actual, allowed in (
+            (basis.get("asset_platform"), row.get("platforms")),
+            (basis.get("architecture"), row.get("architectures")),
+        ):
             allowed = [str(value) for value in allowed] if isinstance(allowed, list) else []
             if not allowed:
                 continue
             if not normalized_token(actual, limit=80):
-                undetermined = True
-                applies = False
+                decided = "undetermined" if decided == "applies" else decided
             elif not _constraint_applies(actual, allowed):
-                applies = False
-        if applies:
-            eligible.append(row)
-    if len(eligible) == 1 and not undetermined:
-        return {**eligible[0], "state": "declared"}
-    if eligible or undetermined:
-        return {"state": "ambiguous"}
-    return {"state": "unavailable"}
+                decided = "excluded"
+        if decided != "excluded":
+            tiers[identity].append((row, decided))
+    candidates = tiers["established"] or tiers["uncertain"]
+    uncertain_entries = bool(tiers["uncertain"])
+    applicable = [row for row, decided in candidates if decided == "applies"]
+    undetermined = any(decided == "undetermined" for _, decided in candidates)
+    if len(applicable) == 1 and not undetermined:
+        return {**applicable[0], "state": "declared", "uncertain_entries": uncertain_entries}
+    if candidates:
+        return {"state": "ambiguous", "uncertain_entries": uncertain_entries}
+    return {"state": "unavailable", "uncertain_entries": False}
+
+
+def evaluation_record_coherent(match: Mapping[str, Any]) -> bool:
+    """Whether a match row's latest evaluation record can describe the match.
+
+    The record (read in the same statement as the match) must name a
+    revision checksum, agree with the match's status and installed version,
+    be recorded no later than the match's evaluation and carry a well-formed
+    identity basis. The reader and the Advisor both apply this rule.
+    """
+
+    evaluated = _moment(match.get("evaluated_at"))
+    recorded = _moment(match.get("evaluation_recorded_at"))
+    return (
+        bool(_text(match.get("evaluated_advisory_checksum"), 64))
+        and match.get("evaluated_status") == match.get("match_status")
+        and match.get("evaluated_version") == match.get("installed_version")
+        and recorded is not None
+        and evaluated is not None
+        and recorded <= evaluated
+        and valid_identity_basis(match.get("component_identity"))
+    )
+
+
+def bind_advisory_evidence(match: Mapping[str, Any] | None, rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Advisory-derived evidence of the revision the stored match evaluated, or why there is none.
+
+    The match row carries its latest evaluation record (checksum, status,
+    version, time and identity basis) read in the same statement as the
+    match. The record must agree with the match, and every entry read for the
+    advisory must carry the evaluated checksum; then the entries, their CVE
+    aliases, CVSS and source revision are ``verified``. Entries of another
+    revision (replaced, or rotated between reads), or of an advisory
+    withdrawn since a non-withdrawn outcome, give ``pending-reevaluation``; a missing or inconsistent record, or no entries,
+    gives ``unavailable``. Unverified evidence carries only the evaluated
+    checksum, never a value of the current revision.
+    """
+
+    empty = {"rows": [], "aliases": [], "cvss": None, "severity": None, "modified_at": None}
+    if not isinstance(match, Mapping):
+        return {"state": "unavailable", "checksum": None, **empty}
+    coherent = evaluation_record_coherent(match)
+    checksum = _text(match.get("evaluated_advisory_checksum"), 64) or None
+    advisory_id = str(match.get("advisory_id") or "")
+    entries = [row for row in rows if str(row.get("advisory_id") or "") == advisory_id]
+    if not coherent or not entries:
+        return {"state": "unavailable", "checksum": checksum if coherent else None, **empty}
+    if any(str(row.get("checksum") or "") != checksum for row in entries):
+        return {"state": "pending-reevaluation", "checksum": checksum, **empty}
+    if match.get("match_status") != "advisory-withdrawn" and any(row.get("current") is False for row in entries):
+        # Withdrawn after this evaluation: same content, but the outcome predates it.
+        return {"state": "pending-reevaluation", "checksum": checksum, **empty}
+    first = entries[0]
+    aliases = first.get("aliases")
+    return {
+        "state": "verified",
+        "checksum": checksum,
+        "rows": entries,
+        "aliases": [value for value in aliases if isinstance(value, str)] if isinstance(aliases, list) else [],
+        "cvss": first.get("cvss"),
+        "severity": first.get("severity") if first.get("severity") in _SEVERITY_ORDER else None,
+        "modified_at": first.get("modified_at"),
+    }
 
 
 def _declared(row: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -257,11 +335,13 @@ def _declared(row: Mapping[str, Any] | None) -> dict[str, Any]:
     They come from the advisory record, never from the match, so they do not
     vary with the applicability outcome. Values are kept up to the catalog
     maxima; ``complete`` is False when an entry holds more than that.
+    ``pending`` (the revision the match evaluated is no longer current),
+    ``ambiguous`` and ``unavailable`` carry no values.
     """
 
     state = row.get("state") if isinstance(row, Mapping) else None
-    if not isinstance(row, Mapping) or state in {"unavailable", "ambiguous"}:
-        return {"state": state if state == "ambiguous" else "unavailable", "exact_versions": [],
+    if not isinstance(row, Mapping) or state in _WITHHELD_CRITERIA:
+        return {"state": state if state in {"ambiguous", "pending"} else "unavailable", "exact_versions": [],
                 "fixed_versions": [], "ranges": [], "complete": True}
     complete = row.get("complete") is not False
 
@@ -294,20 +374,23 @@ def _declared(row: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def _exploitation(
     decision: Mapping[str, Any],
-    match: Mapping[str, Any],
+    evidence: Mapping[str, Any],
     kev_catalog: Mapping[str, Any] | None,
     kev_records: Mapping[str, Any] | None,
 ) -> tuple[dict[str, Any], list[str]]:
     """Reported exploitation from verified catalog membership.
 
-    A negative needs an available, non-stale catalog, at least one exact CVE
-    alias, and a lookup of every alias. Disagreement with the decision's own
-    KEV evidence (a catalog rotation before reevaluation) is reported.
+    The CVE aliases are those of the verified advisory revision; without one
+    the advisory's linkage to the catalog is not established. A negative
+    needs an available, non-stale catalog, at least one exact CVE alias, and a
+    lookup of every alias. Disagreement with the decision's own KEV evidence
+    (a catalog rotation before reevaluation) is reported.
     """
 
     catalog = (kev_catalog or {}).get("active_catalog") or None
     freshness = _text((kev_catalog or {}).get("freshness"), 16) or "unavailable"
-    every_alias = cve_aliases(match)
+    verified = evidence.get("state") == "verified"
+    every_alias = cve_aliases(evidence) if verified else []
     aliases = every_alias[:MAX_CVE_ALIASES]
     beyond_limit = len(every_alias) > MAX_CVE_ALIASES
     records = kev_records or {}
@@ -316,6 +399,9 @@ def _exploitation(
     if not catalog:
         state = "unavailable"
         codes += ["ACTIVE_EXPLOITATION_UNKNOWN", "KEV_CATALOG_UNAVAILABLE"]
+    elif not verified:
+        state = "unknown"
+        codes.append("ACTIVE_EXPLOITATION_UNKNOWN")
     elif not aliases:
         state = "unknown"
         codes += ["ACTIVE_EXPLOITATION_UNKNOWN", "ADVISORY_KEV_LINKAGE_MISSING"]
@@ -371,6 +457,8 @@ def project_exposure(
     as_of: datetime,
     services_complete: bool = True,
     declared_criteria: Mapping[str, Any] | None = None,
+    advisory_evidence: Mapping[str, Any] | None = None,
+    identity_basis: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """One explained critical exposure item from authoritative records.
 
@@ -379,18 +467,38 @@ def project_exposure(
     version that governs each, lists as ``conflicts`` any recorded after the
     cutoff, and as ``unverifiable`` any whose time cannot be established. In
     either case the item would not be a coherent snapshot of the cutoff.
+
+    ``advisory_evidence`` comes from ``bind_advisory_evidence``; advisory
+    values are used only when it is verified, and anything else is
+    unverifiable. ``identity_basis`` is the identity basis recorded with the
+    evaluation; it names the observed identity independently of the outcome.
     """
 
     has_match = bool(match)
     match = match or {}
+    evidence = advisory_evidence if isinstance(advisory_evidence, Mapping) else {}
+    evidence_state = evidence.get("state") if evidence.get("state") in EVIDENCE_STATES else "unavailable"
+    verified = evidence_state == "verified"
     unknowns: list[str] = []
-    criteria = _declared(declared_criteria)
+    if evidence_state == "pending-reevaluation":
+        unknowns.append("ADVISORY_REVISION_REEVALUATION_PENDING")
+        # The decision was issued with a revision that is no longer current.
+        unknowns.append("DECISION_REEVALUATION_PENDING")
+    elif evidence_state == "unavailable":
+        unknowns.append("ADVISORY_REVISION_EVIDENCE_UNAVAILABLE")
+    criteria = _declared(declared_criteria if verified else {"state": "pending" if has_match and
+                                                             evidence_state == "pending-reevaluation"
+                                                             else "unavailable"})
     if criteria["state"] == "ambiguous":
         unknowns.append("ADVISORY_CRITERIA_SELECTION_AMBIGUOUS")
-    elif criteria["state"] != "declared":
+    elif criteria["state"] == "unavailable":
         unknowns.append("ADVISORY_VERSION_CRITERIA_UNAVAILABLE")
     if not criteria["complete"]:
         unknowns.append("ADVISORY_CRITERIA_INCOMPLETE")
+    if verified and isinstance(declared_criteria, Mapping) and declared_criteria.get("uncertain_entries"):
+        unknowns.append("ADVISORY_ENTRY_IDENTITY_UNCERTAIN")
+    if not valid_identity_basis(identity_basis):
+        unknowns.append("COMPONENT_IDENTITY_BASIS_UNAVAILABLE")
 
     identity = _product_identity(match)
     if identity["state"] != "reviewed":
@@ -401,7 +509,7 @@ def project_exposure(
     if match.get("match_status") in {None, "version-unknown", "insufficient-evidence", "unsupported-comparison"}:
         unknowns.append("VERSION_APPLICABILITY_NOT_ESTABLISHED")
 
-    active, exploitation_codes = _exploitation(decision, match, kev_catalog, kev_records)
+    active, exploitation_codes = _exploitation(decision, evidence, kev_catalog, kev_records)
     unknowns.extend(exploitation_codes)
     unknowns.extend(("PUBLIC_EXPLOIT_AVAILABILITY_UNKNOWN", "EXPLOITATION_PROBABILITY_NOT_SOURCED"))
 
@@ -443,11 +551,23 @@ def project_exposure(
         unknowns.append("EVIDENCE_FRESHNESS_UNKNOWN")
 
     fixed = _text(match.get("fixed_version"))
+    revision_bound = verified or not has_match
+    severity_level = (_text(decision.get("severity"), 16) or None) if revision_bound else "unknown"
+    # Judged at the cutoff from the observation time, so one snapshot gives one value.
+    observation_freshness = component_observation_freshness(_moment(match.get("component_last_seen_at")), as_of)
     product_label = (
         f"{identity['vendor']}/{identity['product']}" if identity["state"] == "reviewed" else _text(match.get("component_name"))
     )
     if not decision.get("action_band"):
         action, basis = "No action: the decision is not current.", "decision-not-current"
+    elif has_match and not verified:
+        # The evaluated revision is no longer the advisory's current one (or
+        # cannot be established): its fixed version is not a remediation basis.
+        action = (
+            "Reevaluate the match against the current advisory revision before planning remediation; "
+            "the recorded evaluation used a revision that is no longer verified."
+        )
+        basis = "advisory-revision-pending"
     elif match.get("match_status") == "affected" and identity["state"] != "candidate" and fixed:
         action = f"Plan and test an upgrade of {product_label} to {fixed} or later; no automatic patching occurs."
         basis = "advisory-fixed-version"
@@ -458,12 +578,15 @@ def project_exposure(
         action = "Confirm product identity and installed version before planning remediation."
         basis = "applicability-not-established"
 
+    # The source and record ID name the advisory, not a revision; every
+    # revision value is that of the evaluated revision, and only once verified.
     advisory = {
         "advisory_id": _text(match.get("advisory_id"), 80) or None,
         "source": _text(match.get("source"), 80) or None,
         "source_record_id": _text(match.get("source_record_id"), 120) or None,
-        "revision": match.get("modified_at"),
-        "checksum": _text(match.get("advisory_checksum") or match.get("checksum"), 64) or None,
+        "revision": evidence.get("modified_at") if verified else None,
+        "checksum": _text(evidence.get("checksum"), 64) or None,
+        "evidence_state": evidence_state,
     }
     catalog = (kev_catalog or {}).get("active_catalog") or {}
     inputs = {
@@ -471,7 +594,9 @@ def project_exposure(
         "applicability": {
             "recorded_at": _moment(match.get("evaluated_at")),
             "version": match.get("engine_version"),
-            "advisory_revision": _moment(match.get("modified_at")),
+            "advisory_revision": _moment(evidence.get("modified_at")) if verified else None,
+            "advisory_checksum": advisory["checksum"],
+            "advisory_evidence": evidence_state,
         },
         "exploitation": {
             "recorded_at": _moment((kev_catalog or {}).get("activated_at")),
@@ -488,7 +613,9 @@ def project_exposure(
     # read as of the cutoff and needs none.
     present = {"decision": True, "applicability": has_match, "exploitation": bool(catalog), "controls": True}
     unverifiable = sorted(
-        name for name, required in present.items() if required and inputs[name]["recorded_at"] is None
+        [name for name, required in present.items() if required and inputs[name]["recorded_at"] is None]
+        # Advisory evidence of another or an unknown revision cannot be placed at any cutoff.
+        + (["advisory_revision"] if has_match and not verified else [])
     )
     return {
         "schema_version": SCHEMA_VERSION,
@@ -516,21 +643,34 @@ def project_exposure(
             "ecosystem": _text(match.get("ecosystem"), 40) or None,
             "installed_version": _text(match.get("installed_version")) or None,
             "product_identity": identity,
-            # The identity the matched identifier names, independent of the match outcome.
-            "identifier_identity": _product_identity({"matched_identifier": match.get("matched_identifier")}),
+            # The identity of the basis the evaluation recorded, independent of the outcome.
+            "observed_identity": basis_identity(identity_basis),
             "observation_evidence_ids": observations[:8],
+            # The component observation's freshness at ``as_of``, the same whatever
+            # finding rule the outcome produced.
+            "observation_freshness": observation_freshness,
         },
         "applicability": {
             "match_id": _text(match.get("match_id"), 40) or None,
             "match_status": match.get("match_status"),
-            "affected_range": _text(match.get("affected_range"), 300) or None,
-            "fixed_version": fixed or None,
+            # The match's own range and fixed version belong to the evaluated
+            # revision; they are given only while it is verified.
+            "affected_range": (_text(match.get("affected_range"), 300) or None) if revision_bound else None,
+            "fixed_version": (fixed or None) if revision_bound else None,
             "engine_version": match.get("engine_version"),
             "reason_codes": list(match.get("reason_codes") or [])[:16],
             "advisory": advisory,
             "declared_criteria": criteria,
         },
-        "severity": {"level": decision.get("severity"), "cvss": match.get("cvss")},
+        # The decision's severity was taken from the revision current when it was
+        # issued, so it stands only while that revision is the one evaluated.
+        # ``advisory`` is the evaluated revision's own severity, independent of
+        # the outcome and of the finding rule.
+        "severity": {
+            "level": severity_level,
+            "advisory": evidence.get("severity") if verified else None,
+            "cvss": evidence.get("cvss") if verified else None,
+        },
         "exploitation": {
             "active": active,
             "public_exploit": {"state": "unknown", "reason": "no approved public exploit source"},
@@ -547,7 +687,7 @@ def project_exposure(
         "impact": {
             "asset_importance": importance,
             "affected_software": product_label or None,
-            "severity": decision.get("severity"),
+            "severity": severity_level,
         },
         "remediation": {"action": action, "basis": basis, "finding_recommendation": finding.get("recommendation")},
         "evidence_freshness": freshness,
@@ -645,12 +785,18 @@ _VOCABULARY = {
     "effectiveness": {"not-validated"},
     "freshness": {"fresh", "aging", "stale", "unknown"},
     "importance": set(_IMPORTANCE_ORDER),
+    "evidence": set(EVIDENCE_STATES),
 }
 # Codes that restate the deterministic conclusion; a blinded packet omits them.
-# Product identity review is restated from the matched identifier alone.
+# Product identity review is restated from the recorded identity basis alone.
 _CONCLUSION_CODES = frozenset(
     {"VERSION_APPLICABILITY_NOT_ESTABLISHED", "DECISION_REEVALUATION_PENDING", "PRODUCT_IDENTITY_NOT_REVIEWED"}
 )
+# Freshness codes judged from the decision's evidence; the finding rule an
+# outcome produced decides that clock, so a blinded packet restates them from
+# the observation's own freshness instead.
+_FRESHNESS_CODES = {"stale": "EVIDENCE_STALE", "unknown": "EVIDENCE_FRESHNESS_UNKNOWN"}
+_DECISION_FRESHNESS_CODES = frozenset(_FRESHNESS_CODES.values())
 _RANGE_BOUNDS = ("introduced", "fixed", "last_affected")
 
 
@@ -669,7 +815,8 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
     outcome; the installed version is kept only to their precision, and any
     finer annotation is withheld. ``blinded`` omits the applicability verdict,
     the decision and every code that restates them, and names the identity of
-    the matched identifier. The digest covers exactly the delivered JSON.
+    the basis the evaluation recorded, never the identity of the entry the
+    outcome chose. The digest covers exactly the delivered JSON.
     """
 
     aliases: dict[str, str] = {}
@@ -705,10 +852,15 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
         return None
 
     software = item["software"]
-    # A blinded packet names the identity the matched identifier declares, so
-    # it does not restate an identity verdict of the match.
-    identity = software.get("identifier_identity") if blinded else software["product_identity"]
+    # A blinded packet names the identity of the recorded basis, so it neither
+    # restates an identity verdict nor follows the entry the outcome chose.
+    identity = software.get("observed_identity") if blinded else software["product_identity"]
     identity = identity or {"state": "candidate", "vendor": None, "product": None}
+    # A finding rule issues its decision's severity and judges its evidence
+    # freshness for its own outcome; a blinded packet takes the evaluated
+    # revision's severity and the observation's freshness instead.
+    severity_level = (item["severity"].get("advisory") or "unknown") if blinded else item["severity"]["level"]
+    freshness = software.get("observation_freshness", "unknown") if blinded else item["evidence_freshness"]
     applicability = item["applicability"]
     advisory = applicability["advisory"]
 
@@ -801,9 +953,12 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
             "advisory_record": safe("applicability.advisory_record", advisory["source_record_id"], "record"),
             "advisory_revision": _iso(advisory["revision"]),
             "advisory_checksum": safe("applicability.advisory_checksum", advisory["checksum"], "checksum"),
+            "advisory_evidence_state": safe(
+                "applicability.advisory_evidence_state", advisory.get("evidence_state"), "evidence"
+            ),
         },
         "severity": {
-            "level": safe("severity.level", item["severity"]["level"], "severity"),
+            "level": safe("severity.level", severity_level, "severity"),
             "cvss": number("severity.cvss", item["severity"]["cvss"]),
         },
         "exploitation": {
@@ -826,9 +981,9 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
         },
         "impact": {
             "asset_importance": safe("impact.asset_importance", item["impact"]["asset_importance"], "importance"),
-            "severity": safe("impact.severity", item["impact"]["severity"], "severity"),
+            "severity": safe("impact.severity", severity_level, "severity"),
         },
-        "evidence_freshness": safe("evidence_freshness", item["evidence_freshness"], "freshness"),
+        "evidence_freshness": safe("evidence_freshness", freshness, "freshness"),
         "rubric": list(PACKET_RUBRIC),
     }
     if not blinded:
@@ -844,8 +999,11 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
     unknowns = [
         value
         for value in item["unknowns"]
-        if _PATTERNS["code"].fullmatch(str(value)) and not (blinded and value in _CONCLUSION_CODES)
+        if _PATTERNS["code"].fullmatch(str(value))
+        and not (blinded and (value in _CONCLUSION_CODES or value in _DECISION_FRESHNESS_CODES))
     ]
+    if blinded and freshness in _FRESHNESS_CODES:
+        unknowns.append(_FRESHNESS_CODES[freshness])
     if blinded and identity["state"] != "reviewed":
         unknowns.append("PRODUCT_IDENTITY_NOT_REVIEWED")
     if withheld:

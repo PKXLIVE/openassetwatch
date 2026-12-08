@@ -129,6 +129,44 @@ LISTED = {CVE: {"kev_record_id": KEV_RECORD, "cve_id": CVE}}
 NOT_LISTED = {CVE: None}
 
 
+def verified(value):
+    """Advisory evidence verified for the revision the match evaluated (the match's own fixture values)."""
+
+    value = value or {}
+    return {
+        "state": "verified",
+        "checksum": value.get("advisory_checksum"),
+        "aliases": list(value.get("aliases") or []),
+        "cvss": value.get("cvss"),
+        "severity": value.get("severity"),
+        "modified_at": value.get("modified_at"),
+    }
+
+
+def basis(**updates):
+    """The component identity basis recorded with an evaluation."""
+
+    value = {
+        "ecosystem": "generic",
+        "canonical_identifier": None,
+        "normalized_name": "git",
+        "vendor": "the git development community",
+        "architecture": "amd64",
+        "asset_platform": "windows",
+        "mapping": {
+            "state": "reviewed",
+            "reviewed_product": {"vendor": "git-scm", "product": "git", "mapping_ref": "pmap-git-for-windows@r1"},
+            "candidate_products": [],
+            "catalog_version": "controlled-r1",
+        },
+    }
+    value.update(updates)
+    return value
+
+
+UNMAPPED = {"state": "unmapped", "reviewed_product": None, "candidate_products": [], "catalog_version": None}
+
+
 def project(**overrides):
     values = {
         "decision": decision(),
@@ -140,8 +178,10 @@ def project(**overrides):
         "kev_records": LISTED,
         "as_of": AS_OF,
         "declared_criteria": DECLARED,
+        "identity_basis": basis(),
     }
     values.update(overrides)
+    values.setdefault("advisory_evidence", verified(values["match"]))
     return project_exposure(**values)
 
 
@@ -690,7 +730,7 @@ MULTI_ROW_ADVISORY = [
 
 
 class DeclaredCriteriaSelectionTests(unittest.TestCase):
-    """The affected entry is chosen by identity and platform, never by the match outcome."""
+    """The affected entry is chosen by the recorded identity basis and platform, never by the match outcome."""
 
     OUTCOMES = {
         "affected": {"installed_version": "2.49.0"},
@@ -700,16 +740,16 @@ class DeclaredCriteriaSelectionTests(unittest.TestCase):
                             "reason_codes": ["reviewed-product-mapping-match", "installed-version-missing"]},
     }
 
-    def select(self, rows=MULTI_ROW_ADVISORY, platform="windows", **updates):
+    def select(self, rows=MULTI_ROW_ADVISORY, **updates):
         from app.critical_exposure import select_declared_criteria
 
-        return select_declared_criteria(match(**updates), rows, asset_platform=platform)
+        return select_declared_criteria(basis(**updates), rows)
 
     def test_blinded_packets_agree_across_outcomes_and_winning_entries(self) -> None:
         packets = {}
         for status, values in self.OUTCOMES.items():
             for winner in ("aff_windows", "aff_linux", "aff_helper"):
-                selected = self.select(match_status=status, affected_id=winner, **values)
+                selected = self.select()
                 self.assertEqual(selected["state"], "declared")
                 self.assertEqual(selected["affected_id"], "aff_windows")
                 item = rank_exposures([project(match=match(match_status=status, affected_id=winner, **values),
@@ -723,24 +763,21 @@ class DeclaredCriteriaSelectionTests(unittest.TestCase):
         self.assertEqual(len({frozenset(value) for value in presence.values()}), 1)
 
     def test_identity_paths_select_the_same_entry(self) -> None:
-        cases = {
-            "reviewed product": {},
-            "observed name and vendor": {"matched_identifier": None, "normalized_name": "git", "vendor": "git-scm"},
-        }
-        for name, updates in cases.items():
-            with self.subTest(case=name):
-                self.assertEqual(self.select(**updates)["affected_id"], "aff_windows")
+        self.assertEqual(self.select()["affected_id"], "aff_windows")
+        # Without a mapping the observed name and vendor name the same entry, as an uncertain identity.
+        unmapped = self.select(vendor="git-scm", mapping=UNMAPPED)
+        self.assertEqual((unmapped["state"], unmapped["affected_id"]), ("declared", "aff_windows"))
         rows = [affected_row("aff_purl", canonical_identifier="pkg:generic/git-scm/git", platforms=[]),
                 affected_row("aff_other_purl", canonical_identifier="pkg:generic/other/git", platforms=[])]
-        selected = self.select(rows=rows, matched_identifier="pkg:generic/git-scm/git@2.49.0")
+        selected = self.select(rows=rows, canonical_identifier="pkg:generic/git-scm/git", mapping=UNMAPPED)
         self.assertEqual(selected["affected_id"], "aff_purl")
 
     def test_ambiguous_or_undeterminable_selection_is_withheld(self) -> None:
         duplicate = [*MULTI_ROW_ADVISORY, affected_row("aff_windows_again", fixed_versions=["2.49.2"])]
         self.assertEqual(self.select(rows=duplicate)["state"], "ambiguous")
         # Without a known asset platform the platform-specific entries cannot be told apart.
-        self.assertEqual(self.select(platform=None)["state"], "ambiguous")
-        # An architecture constraint the match cannot establish is not guessed.
+        self.assertEqual(self.select(asset_platform=None)["state"], "ambiguous")
+        # An architecture constraint the evaluation could not establish is not guessed.
         constrained = [affected_row("aff_windows", architectures=["arm64"])]
         self.assertEqual(self.select(rows=constrained, architecture=None)["state"], "ambiguous")
         self.assertEqual(self.select(rows=constrained, architecture="amd64")["state"], "unavailable")
@@ -757,6 +794,439 @@ class DeclaredCriteriaSelectionTests(unittest.TestCase):
                 self.assertNotIn("2.49.2", json.dumps(packet))
                 self.assertIn("ADVISORY_CRITERIA_SELECTION_AMBIGUOUS", packet["unknowns"])
                 self.assertIsNone(packet["software"]["installed_version"])
+
+    def test_a_definite_exclusion_is_not_made_ambiguous_by_an_unknown_constraint(self) -> None:
+        rows = [affected_row("aff_windows"),
+                affected_row("aff_linux_arm", platforms=["linux"], architectures=["arm64"], fixed_versions=["2.48.9"])]
+        # The platform excludes the Linux entry; its unknown architecture cannot bring it back.
+        selected = self.select(rows=rows, architecture=None)
+        self.assertEqual((selected["state"], selected["affected_id"]), ("declared", "aff_windows"))
+        # The same holds when the excluding constraint is the architecture.
+        rows = [affected_row("aff_windows", architectures=["amd64"]),
+                affected_row("aff_arm", architectures=["arm64"], platforms=["linux"], fixed_versions=["2.48.9"])]
+        selected = self.select(rows=rows, asset_platform=None)
+        self.assertEqual((selected["state"], selected.get("affected_id")), ("ambiguous", None))
+        selected = self.select(rows=rows[1:], asset_platform=None)
+        self.assertEqual(selected["state"], "unavailable")
+
+    def test_no_basis_gives_no_criteria(self) -> None:
+        from app.critical_exposure import select_declared_criteria
+
+        self.assertEqual(select_declared_criteria(None, MULTI_ROW_ADVISORY)["state"], "unavailable")
+
+
+PACKAGE = "pkg:deb/oaw-fixture-lib"
+PACKAGE_ADVISORY = [
+    affected_row("aff_package", ecosystem="deb", vendor=None, name="oaw-fixture-lib", normalized_name="oaw-fixture-lib",
+                 canonical_identifier=PACKAGE, platforms=[], exact_versions=["1.4.2"], fixed_versions=[], ranges=[]),
+    affected_row("aff_name_only", ecosystem="deb", vendor=None, name="oaw-fixture-lib",
+                 normalized_name="oaw-fixture-lib", platforms=[], fixed_versions=["3.0.0"],
+                 ranges=[{"introduced": "1.0.0", "introduced_inclusive": True, "fixed": "3.0.0"}]),
+]
+
+
+class IdentityBasisPacketTests(unittest.TestCase):
+    """Blinded identity and criteria follow the recorded identity basis, never the entry the outcome chose."""
+
+    def package_basis(self, **updates):
+        return basis(ecosystem="deb", canonical_identifier=PACKAGE, normalized_name="oaw-fixture-lib", vendor=None,
+                     asset_platform="linux", mapping=UNMAPPED, **updates)
+
+    def packets(self, identity, rows, outcomes):
+        from app.critical_exposure import select_declared_criteria
+
+        selected = select_declared_criteria(identity, rows)
+        result = {}
+        for name, values in outcomes.items():
+            item = rank_exposures([project(match=match(ecosystem=identity["ecosystem"], **values),
+                                           identity_basis=identity, declared_criteria=selected)])[0]
+            result[name] = evaluation_packet(item, blinded=True)
+        return selected, result
+
+    def assert_only_version_differs(self, first, second):
+        flat = [{path: value for path, value in scalar_paths(packet)} for packet in (first, second)]
+        self.assertEqual(set(flat[0]), set(flat[1]))
+        changed = {path for path in flat[0] if flat[0][path] != flat[1][path]}
+        self.assertLessEqual(changed, {"software.installed_version", "content_digest"})
+
+    def test_package_and_name_only_entries_give_one_evidence_set(self) -> None:
+        outcomes = {
+            "affected-package": {"match_status": "affected", "matched_identifier": PACKAGE,
+                                 "affected_id": "aff_package", "installed_version": "1.4.2",
+                                 "affected_range": "exact version list", "fixed_version": None},
+            "uncertain-name": {"match_status": "identity-uncertain", "matched_identifier": "deb:/oaw-fixture-lib",
+                               "affected_id": "aff_name_only", "installed_version": "1.4.3",
+                               "affected_range": None, "fixed_version": "3.0.0",
+                               "reason_codes": ["component-identity-lacks-reviewed-canonical-identifier"]},
+        }
+        selected, packets = self.packets(self.package_basis(), PACKAGE_ADVISORY, outcomes)
+        self.assertEqual((selected["state"], selected["affected_id"], selected["uncertain_entries"]),
+                         ("declared", "aff_package", True))
+        self.assert_only_version_differs(packets["affected-package"], packets["uncertain-name"])
+        for packet in packets.values():
+            self.assertEqual(packet["software"]["identity_state"], "package-identifier")
+            self.assertEqual(packet["applicability"]["version_criteria"]["exact_versions"], ["1.4.2"])
+            self.assertIn("ADVISORY_ENTRY_IDENTITY_UNCERTAIN", packet["unknowns"])
+            self.assertNotIn("3.0.0", json.dumps(packet))
+
+    def test_unresolved_identity_is_withheld_alike_for_every_outcome(self) -> None:
+        outcomes = {
+            "uncertain": {"match_status": "identity-uncertain", "matched_identifier": "generic:git-scm/git",
+                          "installed_version": "2.49.0"},
+            "affected-from-an-earlier-mapping": {"match_status": "affected", "installed_version": "2.49.0"},
+        }
+        for mapping in (
+            {"state": "withdrawn", "reviewed_product": None, "candidate_products": [["git-scm", "git"]],
+             "catalog_version": "controlled-r2"},
+            {**UNMAPPED},
+        ):
+            with self.subTest(mapping=mapping["state"]):
+                identity = basis(mapping=mapping, vendor="git-scm" if mapping["state"] == "unmapped" else None)
+                _, packets = self.packets(identity, MULTI_ROW_ADVISORY, outcomes)
+                self.assert_only_version_differs(packets["uncertain"], packets["affected-from-an-earlier-mapping"])
+                for packet in packets.values():
+                    self.assertEqual(packet["software"]["identity_state"], "candidate")
+                    self.assertIsNone(packet["software"]["canonical_product"])
+                    self.assertIn("PRODUCT_IDENTITY_NOT_REVIEWED", packet["unknowns"])
+                    self.assertNotIn("git-scm", json.dumps(packet))
+
+    def test_conflicting_mappings_name_no_single_entry(self) -> None:
+        rows = [affected_row("aff_git"), affected_row("aff_other", vendor="other-vendor", normalized_name="git",
+                                                      fixed_versions=["2.47.0"])]
+        conflicted = basis(vendor=None, mapping={"state": "conflicted", "reviewed_product": None,
+                                                 "candidate_products": [["git-scm", "git"], ["other-vendor", "git"]],
+                                                 "catalog_version": "controlled-r4"})
+        from app.critical_exposure import select_declared_criteria
+
+        self.assertEqual(select_declared_criteria(conflicted, rows)["state"], "ambiguous")
+
+    def test_unresolved_identity_names_no_product_anywhere(self) -> None:
+        from app.critical_exposure import basis_identity
+
+        unresolved = {
+            "withdrawn": basis(vendor=None, mapping={"state": "withdrawn", "reviewed_product": None,
+                                                     "candidate_products": [["git-scm", "git"]],
+                                                     "catalog_version": "controlled-r2"}),
+            "unmapped": basis(vendor="git-scm", mapping=UNMAPPED),
+            "conflicted": basis(vendor=None, mapping={"state": "conflicted", "reviewed_product": None,
+                                                      "candidate_products": [["git-scm", "git"],
+                                                                             ["other-vendor", "git"]],
+                                                      "catalog_version": "controlled-r4"}),
+        }
+        expected = {"state": "candidate", "vendor": None, "product": None, "mapping_ref": None}
+        for name, identity in unresolved.items():
+            with self.subTest(case=name):
+                self.assertEqual(basis_identity(identity), expected)
+                # The server-side item (detail views, Advisor) names no product either.
+                item = project(identity_basis=identity, declared_criteria={"state": "unavailable"})
+                self.assertEqual(item["software"]["observed_identity"], expected)
+                self.assertNotIn("git-scm", json.dumps(item["software"]["observed_identity"]))
+
+    def test_without_a_recorded_basis_the_identity_is_unavailable(self) -> None:
+        item = project(identity_basis=None, declared_criteria={"state": "unavailable"})
+        packet = evaluation_packet(rank_exposures([item])[0], blinded=True)
+        self.assertEqual(packet["software"]["identity_state"], "candidate")
+        self.assertIn("COMPONENT_IDENTITY_BASIS_UNAVAILABLE", packet["unknowns"])
+
+
+def scalar_paths(value, prefix=""):
+    if isinstance(value, dict):
+        for key, item in value.items():
+            yield from scalar_paths(item, f"{prefix}.{key}" if prefix else key)
+    else:
+        yield prefix, json.dumps(value, sort_keys=True)
+
+
+class AdvisoryEvidenceBindingTests(unittest.TestCase):
+    """Advisory-derived evidence is used only for the revision the stored match evaluated."""
+
+    def evaluated(self, **updates):
+        value = match(evaluated_advisory_checksum="c" * 64, evaluated_status="affected",
+                      evaluated_version="2.49.0", evaluation_recorded_at=AS_OF - timedelta(hours=1),
+                      component_identity=basis())
+        value.update(updates)
+        return value
+
+    def rows(self, checksum="c" * 64, **updates):
+        return [affected_row("aff_windows", checksum=checksum, aliases=[CVE], cvss=9.1,
+                             modified_at=datetime(2026, 12, 1, tzinfo=timezone.utc), **updates)]
+
+    def bind(self, value, rows):
+        from app.critical_exposure import bind_advisory_evidence
+
+        return bind_advisory_evidence(value, rows)
+
+    def test_the_evaluated_revision_is_verified(self) -> None:
+        evidence = self.bind(self.evaluated(), self.rows())
+        self.assertEqual(evidence["state"], "verified")
+        self.assertEqual((evidence["checksum"], evidence["aliases"], evidence["cvss"]), ("c" * 64, [CVE], 9.1))
+        self.assertEqual([row["affected_id"] for row in evidence["rows"]], ["aff_windows"])
+
+    def test_a_replacement_before_reevaluation_is_pending(self) -> None:
+        evidence = self.bind(self.evaluated(), self.rows(checksum="e" * 64, fixed_versions=["2.50.3"]))
+        self.assertEqual(evidence["state"], "pending-reevaluation")
+        self.assertEqual(evidence["checksum"], "c" * 64)
+        self.assertEqual((evidence["rows"], evidence["aliases"], evidence["cvss"], evidence["modified_at"]),
+                         ([], [], None, None))
+
+    def test_a_withdrawal_after_the_evaluation_is_pending(self) -> None:
+        self.assertEqual(self.bind(self.evaluated(), self.rows(current=False))["state"], "pending-reevaluation")
+        withdrawn = self.evaluated(match_status="advisory-withdrawn", evaluated_status="advisory-withdrawn")
+        self.assertEqual(self.bind(withdrawn, self.rows(current=False))["state"], "verified")
+
+    def test_missing_or_incoherent_evaluation_records_are_unavailable(self) -> None:
+        cases = {
+            "no record": {"evaluated_advisory_checksum": None},
+            "status disagrees": {"evaluated_status": "not-affected"},
+            "version disagrees": {"evaluated_version": "2.48.0"},
+            "recorded after the match": {"evaluation_recorded_at": AS_OF},
+            "no identity basis": {"component_identity": None},
+        }
+        for name, updates in cases.items():
+            with self.subTest(case=name):
+                evidence = self.bind(self.evaluated(**updates), self.rows())
+                self.assertEqual(evidence["state"], "unavailable")
+                self.assertEqual((evidence["rows"], evidence["aliases"]), ([], []))
+        self.assertEqual(self.bind(self.evaluated(), [])["state"], "unavailable")
+        self.assertEqual(self.bind(None, self.rows())["state"], "unavailable")
+
+    def test_pending_evidence_cites_nothing_from_the_current_revision(self) -> None:
+        pending = {"state": "pending-reevaluation", "checksum": "c" * 64, "aliases": [], "cvss": None,
+                   "modified_at": None}
+        item = project(advisory_evidence=pending, declared_criteria={"state": "pending"})
+        advisory = item["applicability"]["advisory"]
+        self.assertEqual((advisory["checksum"], advisory["evidence_state"], advisory["revision"]),
+                         ("c" * 64, "pending-reevaluation", None))
+        self.assertEqual(item["applicability"]["declared_criteria"]["state"], "pending")
+        # The KEV lookup never uses aliases of an unverified revision, even when the match row carries some.
+        self.assertEqual(item["exploitation"]["active"]["state"], "unknown")
+        self.assertEqual(item["exploitation"]["active"]["checked_aliases"], [])
+        self.assertIsNone(item["severity"]["cvss"])
+        self.assertIn("ADVISORY_REVISION_REEVALUATION_PENDING", item["unknowns"])
+        self.assertNotIn("ADVISORY_KEV_LINKAGE_MISSING", item["unknowns"])
+        self.assertEqual(item["remediation"]["basis"], "advisory-revision-pending")
+        self.assertNotIn("2.49.1", item["remediation"]["action"])
+        self.assertIn("advisory_revision", item["temporal"]["unverifiable"])
+        for blinded in (False, True):
+            packet = evaluation_packet(rank_exposures([item])[0], blinded=blinded)
+            self.assertEqual(packet["applicability"]["advisory_checksum"], "c" * 64)
+            self.assertEqual(packet["applicability"]["advisory_evidence_state"], "pending-reevaluation")
+            self.assertIsNone(packet["applicability"]["advisory_revision"])
+            self.assertEqual(packet["applicability"]["version_criteria"]["state"], "pending")
+            self.assertIn("ADVISORY_REVISION_REEVALUATION_PENDING", packet["unknowns"])
+
+    def test_unavailable_evidence_is_reported_and_unverifiable(self) -> None:
+        missing = {"state": "unavailable", "checksum": None, "aliases": [], "cvss": None, "modified_at": None}
+        item = project(advisory_evidence=missing, declared_criteria={"state": "unavailable"})
+        self.assertIn("ADVISORY_REVISION_EVIDENCE_UNAVAILABLE", item["unknowns"])
+        self.assertIn("advisory_revision", item["temporal"]["unverifiable"])
+        self.assertEqual(item["exploitation"]["active"]["state"], "unknown")
+        self.assertEqual(item["remediation"]["basis"], "advisory-revision-pending")
+        self.assertEqual(project()["temporal"]["unverifiable"], [])
+        self.assertEqual(project()["applicability"]["advisory"]["evidence_state"], "verified")
+
+    def test_unverified_evidence_never_uses_supplied_criteria_or_aliases(self) -> None:
+        """Criteria and aliases handed in beside unverified evidence are still not a basis."""
+
+        for state, criteria_state in (("pending-reevaluation", "pending"), ("unavailable", "unavailable")):
+            with self.subTest(state=state):
+                evidence = {"state": state, "checksum": "c" * 64, "aliases": [CVE], "cvss": 9.1,
+                            "severity": "critical", "modified_at": AS_OF - timedelta(days=1)}
+                item = project(advisory_evidence=evidence, declared_criteria=DECLARED, kev_records=LISTED)
+                self.assertEqual(item["applicability"]["declared_criteria"]["state"], criteria_state)
+                self.assertEqual(item["exploitation"]["active"]["state"], "unknown")
+                self.assertEqual(item["exploitation"]["active"]["checked_aliases"], [])
+                self.assertIsNone(item["severity"]["cvss"])
+                self.assertIsNone(item["severity"]["advisory"])
+                for blinded in (False, True):
+                    criteria = evaluation_packet(rank_exposures([item])[0], blinded=blinded)["applicability"][
+                        "version_criteria"]
+                    self.assertEqual(criteria["state"], criteria_state)
+                    self.assertNotIn("2.49.1", json.dumps(criteria))
+
+    def test_the_advisor_answer_offers_no_range_of_an_unverified_revision(self) -> None:
+        from app.ai_advisor import ReadOnlyHubTools, _critical_exposure_answer, build_tool_context
+
+        pending = {"state": "pending-reevaluation", "checksum": "c" * 64, "aliases": [], "cvss": None,
+                   "modified_at": None}
+        for name, item in (("verified", project()), ("pending", project(advisory_evidence=pending))):
+            with self.subTest(evidence=name):
+                tools = ReadOnlyHubTools(
+                    sites=[{"site_id": "site-sensitive-alpha", "name": "Alpha", "description": "Alpha"}],
+                    sensors=[], assets=[], critical_exposures=[rank_exposures([item])[0]], now=AS_OF,
+                )
+                context, _, _ = build_tool_context(
+                    tools, question="What should I do?", site_id="site-sensitive-alpha", asset_id=None,
+                    finding_id=FINDING,
+                )
+                answer, _ = _critical_exposure_answer(context["critical_exposure"])
+                if name == "verified":
+                    self.assertIn("(range >=2.0.0, <2.49.1; fixed version 2.49.1)", answer)
+                else:
+                    self.assertIn("not verified as current", answer)
+                    self.assertNotIn("(range ", answer)
+                    self.assertNotIn("2.49.1", answer)
+
+
+class OutcomeIndependentPacketTests(unittest.TestCase):
+    """What a blinded packet carries never depends on the decision a finding rule issued for the outcome."""
+
+    def outcome(self, status):
+        if status == "affected":
+            chosen = decision()
+            found = match(component_last_seen_at=AS_OF - timedelta(hours=2))
+        else:
+            # The uncertainty finding is informational and judges its evidence by its own clock.
+            chosen = decision(finding_rule_id="advisory-identity-uncertain", severity="informational",
+                              evidence_freshness="stale", action_band="monitor", urgency="routine",
+                              decision_rule_id="identity-uncertain", exploitation_status="unknown",
+                              reason_codes=["IDENTITY_UNCERTAIN"])
+            found = match(match_status="identity-uncertain", matched_identifier="generic:the-git/git",
+                          component_last_seen_at=AS_OF - timedelta(hours=2), reason_codes=["identity-uncertain"])
+        evidence = {**verified(found), "severity": "high"}
+        return rank_exposures([project(decision=chosen, match=found, advisory_evidence=evidence)])[0]
+
+    def test_blinded_packets_of_both_outcomes_are_identical(self) -> None:
+        packets = {status: evaluation_packet(self.outcome(status), blinded=True)
+                   for status in ("affected", "identity-uncertain")}
+        flat = [dict(scalar_paths(packet)) for packet in packets.values()]
+        self.assertEqual(set(flat[0]), set(flat[1]))
+        self.assertEqual({path for path in flat[0] if flat[0][path] != flat[1][path]}, set())
+        for packet in packets.values():
+            # Severity is the evaluated advisory revision's, freshness the observation's.
+            self.assertEqual((packet["severity"]["level"], packet["impact"]["severity"]), ("high", "high"))
+            self.assertEqual(packet["evidence_freshness"], "fresh")
+        # The unblinded packet still reports the decision's own severity.
+        self.assertEqual(evaluation_packet(self.outcome("identity-uncertain"), blinded=False)["severity"]["level"],
+                         "informational")
+
+    def test_unverified_revision_gives_no_severity(self) -> None:
+        pending = {"state": "pending-reevaluation", "checksum": "c" * 64, "aliases": [], "cvss": None,
+                   "severity": None, "modified_at": None}
+        item = rank_exposures([project(advisory_evidence=pending, declared_criteria={"state": "pending"})])[0]
+        # The decision's severity came from whatever revision was current when it was issued.
+        self.assertEqual((item["severity"]["level"], item["impact"]["severity"]), ("unknown", "unknown"))
+        self.assertIn("DECISION_REEVALUATION_PENDING", item["unknowns"])
+        # The match's own range and fixed version belong to a revision that is no longer verified.
+        self.assertIsNone(item["applicability"]["fixed_version"])
+        self.assertIsNone(item["applicability"]["affected_range"])
+        for blinded in (False, True):
+            packet = evaluation_packet(item, blinded=blinded)
+            self.assertEqual((packet["severity"]["level"], packet["impact"]["severity"]), ("unknown", "unknown"))
+            self.assertNotIn("2.49.1", json.dumps(packet))
+
+
+class ObservationFreshnessAtCutoffTests(unittest.TestCase):
+    """A blinded packet judges the observation's freshness at the cutoff, never at the time it is read."""
+
+    def packet(self, last_seen, read_time_freshness):
+        found = match(component_last_seen_at=last_seen, component_freshness=read_time_freshness)
+        return evaluation_packet(rank_exposures([project(match=found)])[0], blinded=True)
+
+    def test_freshness_is_judged_at_as_of(self) -> None:
+        cases = {
+            timedelta(hours=1): ("fresh", None),
+            timedelta(hours=100): ("aging", None),
+            timedelta(hours=800): ("stale", "EVIDENCE_STALE"),
+        }
+        for age, (expected, code) in cases.items():
+            with self.subTest(age=age):
+                packets = [self.packet(AS_OF - age, value) for value in ("fresh", "aging", "stale")]
+                # The read-time freshness the store computes never changes the packet for one cutoff.
+                self.assertEqual(len({packet["content_digest"] for packet in packets}), 1)
+                self.assertEqual(packets[0]["evidence_freshness"], expected)
+                if code:
+                    self.assertIn(code, packets[0]["unknowns"])
+        for last_seen in (None, AS_OF + timedelta(minutes=1)):
+            with self.subTest(last_seen=last_seen):
+                packet = self.packet(last_seen, "fresh")
+                self.assertEqual(packet["evidence_freshness"], "unknown")
+                self.assertIn("EVIDENCE_FRESHNESS_UNKNOWN", packet["unknowns"])
+
+    def test_thresholds_are_the_stores(self) -> None:
+        from app.vulnerability_matching import COMPONENT_AGING_HOURS, COMPONENT_FRESH_HOURS
+        from app.vulnerability_store import _COMPONENT_FRESHNESS_SQL
+
+        self.assertIn(f"INTERVAL '{COMPONENT_FRESH_HOURS} hours'", _COMPONENT_FRESHNESS_SQL)
+        self.assertIn(f"INTERVAL '{COMPONENT_AGING_HOURS} hours'", _COMPONENT_FRESHNESS_SQL)
+
+
+class IdentityTierFallbackTests(unittest.TestCase):
+    """Criteria chosen from entries that name the software only uncertainly are marked as such."""
+
+    def select(self, identity, rows):
+        from app.critical_exposure import select_declared_criteria
+
+        return select_declared_criteria(identity, rows)
+
+    def test_name_only_fallback_after_an_excluded_package_entry_is_marked(self) -> None:
+        rows = [{**PACKAGE_ADVISORY[0], "platforms": ["windows"]}, PACKAGE_ADVISORY[1]]
+        identity = basis(ecosystem="deb", canonical_identifier=PACKAGE, normalized_name="oaw-fixture-lib",
+                         vendor=None, asset_platform="linux", mapping=UNMAPPED)
+        selected = self.select(identity, rows)
+        self.assertEqual((selected["state"], selected["affected_id"], selected["uncertain_entries"]),
+                         ("declared", "aff_name_only", True))
+        item = project(match=match(ecosystem="deb"), identity_basis=identity, declared_criteria=selected)
+        self.assertIn("ADVISORY_ENTRY_IDENTITY_UNCERTAIN", item["unknowns"])
+
+    def test_only_uncertain_entries_are_marked(self) -> None:
+        selected = self.select(basis(vendor="git-scm", mapping=UNMAPPED), MULTI_ROW_ADVISORY)
+        self.assertEqual((selected["state"], selected["affected_id"], selected["uncertain_entries"]),
+                         ("declared", "aff_windows", True))
+        established = self.select(basis(), MULTI_ROW_ADVISORY)
+        self.assertEqual((established["affected_id"], established["uncertain_entries"]), ("aff_windows", False))
+
+    def test_a_mapping_that_is_no_longer_current_names_its_entry_only_uncertainly(self) -> None:
+        from app.vulnerability_matching import entry_identity
+
+        withdrawn = basis(vendor=None, mapping={"state": "withdrawn", "reviewed_product": None,
+                                                "candidate_products": [["git-scm", "git"]],
+                                                "catalog_version": "controlled-r2"})
+        self.assertEqual(entry_identity(withdrawn, MULTI_ROW_ADVISORY[0]), "uncertain")
+        self.assertEqual(entry_identity(basis(), MULTI_ROW_ADVISORY[0]), "established")
+        selected = self.select(withdrawn, MULTI_ROW_ADVISORY)
+        self.assertEqual((selected["state"], selected["affected_id"], selected["uncertain_entries"]),
+                         ("declared", "aff_windows", True))
+
+
+class MalformedIdentityBasisTests(unittest.TestCase):
+    """A recorded basis is untrusted JSON: a malformed one is unavailable, never an error."""
+
+    MALFORMED = (
+        {"mapping": {"state": "reviewed", "reviewed_product": {"vendor": "git-scm"}}},
+        {"mapping": "reviewed"},
+        {"ecosystem": "generic", "normalized_name": ["git"], "mapping": {}},
+        {"ecosystem": "generic", "mapping": {"candidate_products": [["git-scm"]]}},
+        {"ecosystem": "generic", "mapping": {"reviewed_product": {"vendor": "git-scm", "product": "git",
+                                                                  "mapping_ref": 7}}},
+    )
+
+    def test_malformed_bases_are_unavailable(self) -> None:
+        from app.critical_exposure import bind_advisory_evidence, select_declared_criteria
+
+        rows = [affected_row("aff_windows", checksum="c" * 64)]
+        for malformed in self.MALFORMED:
+            with self.subTest(basis=malformed):
+                value = match(evaluated_advisory_checksum="c" * 64, evaluated_status="affected",
+                              evaluated_version="2.49.0", evaluation_recorded_at=AS_OF - timedelta(hours=1),
+                              component_identity=malformed)
+                self.assertEqual(bind_advisory_evidence(value, rows)["state"], "unavailable")
+                self.assertEqual(select_declared_criteria(malformed, rows)["state"], "unavailable")
+                item = project(identity_basis=malformed, declared_criteria={"state": "unavailable"})
+                self.assertIn("COMPONENT_IDENTITY_BASIS_UNAVAILABLE", item["unknowns"])
+                self.assertEqual(item["software"]["observed_identity"]["state"], "candidate")
+
+
+class IdentityBasisComparisonTests(unittest.TestCase):
+    def test_only_matcher_inputs_decide_whether_a_basis_changed(self) -> None:
+        from app.vulnerability_matching import identity_basis_key
+
+        first = basis()
+        renamed_catalog = basis(mapping={**first["mapping"], "catalog_version": "controlled-r9"})
+        self.assertEqual(identity_basis_key(first), identity_basis_key(renamed_catalog))
+        self.assertNotEqual(identity_basis_key(first), identity_basis_key(basis(asset_platform="linux")))
+        self.assertNotEqual(identity_basis_key(first), identity_basis_key(basis(mapping=UNMAPPED)))
+        self.assertIsNone(identity_basis_key(None))
 
 
 class CatalogMaximumCriteriaTests(unittest.TestCase):

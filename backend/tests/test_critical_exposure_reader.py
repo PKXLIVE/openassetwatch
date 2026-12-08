@@ -78,7 +78,30 @@ def match(number: int, site: str = SITE, **updates):
         "evaluated_at": NOW - timedelta(hours=1),
     }
     value.update(updates)
+    # The store reads the latest evaluation record with the match; by default it
+    # is the record of this outcome, for the reviewed Git identity.
+    value.setdefault("evaluated_advisory_checksum", value["advisory_checksum"])
+    value.setdefault("evaluated_status", value["match_status"])
+    value.setdefault("evaluated_version", value["installed_version"])
+    value.setdefault("evaluation_recorded_at", value["evaluated_at"])
+    value.setdefault("component_identity", dict(BASIS))
     return value
+
+
+BASIS = {
+    "ecosystem": "generic",
+    "canonical_identifier": None,
+    "normalized_name": "git",
+    "vendor": "the git development community",
+    "architecture": "amd64",
+    "asset_platform": "windows",
+    "mapping": {
+        "state": "reviewed",
+        "reviewed_product": {"vendor": "git-scm", "product": "git", "mapping_ref": "pmap-git-for-windows@r1"},
+        "candidate_products": [],
+        "catalog_version": "controlled-r1",
+    },
+}
 
 
 class Decisions:
@@ -208,9 +231,10 @@ class Assets:
 class Advisories:
     """Advisory rows; ``extra`` adds affected entries for other products or platforms to every advisory."""
 
-    def __init__(self, missing=(), extra=()):
+    def __init__(self, missing=(), extra=(), aliases=None):
         self.missing = set(missing)
         self.extra = list(extra)
+        self.aliases = dict(aliases or {})
 
     def list_advisories_for_matching(self, *, advisory_ids, limit):
         rows = []
@@ -222,7 +246,9 @@ class Advisories:
                     "architectures": [], "platforms": ["windows"], "exact_versions": [],
                     "fixed_versions": ["2.49.1"],
                     "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": "2.49.1",
-                                "fixed_inclusive": False}]}
+                                "fixed_inclusive": False}],
+                    "checksum": "c" * 64, "current": True, "aliases": self.aliases.get(value, [cve(int(value[4:], 16))]),
+                    "cvss": None, "modified_at": NOW - timedelta(days=3)}
             rows.append(base)
             rows.extend({**base, **updates, "affected_id": f"aff_extra_{index}_" + value[4:]}
                         for index, updates in enumerate(self.extra))
@@ -386,10 +412,25 @@ class KevMembershipTests(unittest.TestCase):
     def test_advisory_listed_only_under_alias_17_of_32(self) -> None:
         aliases = [f"CVE-2099-{number:05d}" for number in range(100, 132)]
         kev = Kev(listed={aliases[16]})
-        source = reader([decision(1)], matches=Matches([match(1, aliases=aliases)]), kev=kev)
+        # The aliases are those of the advisory revision the match evaluated.
+        advisories = Advisories(aliases={"adv_" + f"{1:032x}": aliases})
+        source = reader([decision(1)], matches=Matches([match(1, aliases=aliases)]), kev=kev,
+                        advisories=advisories)
         item = source.finding_exposure(SITE, fid(1), as_of=NOW)
         self.assertEqual(item["exploitation"]["active"]["state"], "reported-in-kev")
         self.assertEqual(set(kev.calls[0][0]), set(aliases))
+
+    def test_kev_linkage_uses_only_the_verified_revisions_aliases(self) -> None:
+        # The match listing joined another revision's aliases (the advisory was
+        # replaced and then restored between the two reads); the advisory rows
+        # read afterwards are the evaluated revision again and are verified.
+        kev = Kev(listed={cve(1), cve(999)})
+        source = reader([decision(1)], matches=Matches([match(1, aliases=[cve(999)])]), kev=kev)
+        item = source.finding_exposure(SITE, fid(1), as_of=NOW)
+        self.assertEqual(item["applicability"]["advisory"]["evidence_state"], "verified")
+        self.assertEqual(item["exploitation"]["active"]["state"], "reported-in-kev")
+        self.assertEqual(item["exploitation"]["active"]["checked_aliases"], [cve(1)])
+        self.assertEqual(set(kev.calls[0][0]), {cve(1)})
 
 
 class AssetBatchTests(unittest.TestCase):
@@ -451,10 +492,13 @@ class DeclaredCriteriaTests(unittest.TestCase):
         self.assertEqual(criteria["state"], "declared")
         self.assertEqual(criteria["fixed_versions"], ["2.49.1"])
         missing = reader([decision(1)], advisories=Advisories(missing={"adv_" + f"{1:032x}"}))
-        self.assertEqual(
-            missing.finding_exposure(SITE, fid(1), as_of=NOW)["applicability"]["declared_criteria"]["state"],
-            "unavailable",
-        )
+        current = missing.finding_exposure(SITE, fid(1))
+        self.assertEqual(current["applicability"]["declared_criteria"]["state"], "unavailable")
+        self.assertEqual(current["applicability"]["advisory"]["evidence_state"], "unavailable")
+        self.assertIn("ADVISORY_REVISION_EVIDENCE_UNAVAILABLE", current["unknowns"])
+        # Without the evaluated revision an explicit cutoff cannot be verified.
+        with self.assertRaises(service.HistoricalSnapshotUnsupported):
+            missing.finding_exposure(SITE, fid(1), as_of=NOW)
 
 
 if __name__ == "__main__":

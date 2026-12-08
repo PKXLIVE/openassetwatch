@@ -336,8 +336,20 @@ class VerificationPostgresTests(unittest.TestCase):
         self.assertIsNone(match["component_not_observed_at"])
         self.assertEqual(match["component_source_snapshot_id"], self.first_snapshot)
         # The list route's match contract accepts the new projection fields.
-        listed = SqlVulnerabilityStore().list_matches(site_id="site-a")["items"][0]
-        VulnerabilityMatchResponse.model_validate({key: value for key, value in listed.items() if key != "kev"})
+        # Only the named internal enrichment stays behind the HTTP boundary:
+        # KEV detail and the latest evaluation record (revision and identity
+        # basis), which the reader and Advisor use and the route never emits.
+        page = SqlVulnerabilityStore().list_matches(site_id="site-a")
+        listed = page["items"][0]
+        internal = {"kev", "evaluated_advisory_checksum", "evaluated_status", "evaluated_version",
+                    "evaluation_recorded_at", "component_identity"}
+        self.assertEqual(set(listed) - set(VulnerabilityMatchResponse.model_fields), internal)
+        VulnerabilityMatchResponse.model_validate({key: value for key, value in listed.items() if key not in internal})
+        from app.main import _published_vulnerability_page
+
+        (published,) = _published_vulnerability_page(page)["items"]
+        self.assertFalse(internal & set(published))
+        VulnerabilityMatchResponse.model_validate(published)
         self._evaluate(at(0.5))
         finding = self.findings.list_findings(site_id="site-a", rule_id="vulnerable-component")["items"][0]
         self.assertEqual(finding["evidence_observed_at"], at(0))

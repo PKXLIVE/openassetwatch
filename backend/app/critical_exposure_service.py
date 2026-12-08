@@ -8,7 +8,11 @@ ranking is reported incomplete instead of being implied.
 
 Reported exploitation comes from one catalog-only membership read per
 projection, so every item names the same catalog revision and no site's
-priority factors are read. Cutoffs in the future are refused; an explicit
+priority factors are read. Advisory-derived evidence is bound to the revision
+each match evaluated: the match read carries its evaluation record, and the
+advisory entries read afterwards are used only when they still carry that
+revision's checksum, so a replacement or a rotation between the two reads is
+reported pending reevaluation instead of being combined. Cutoffs in the future are refused; an explicit
 cutoff is refused when any input was recorded after it or its time cannot be
 established.
 """
@@ -20,6 +24,7 @@ from typing import Any, Callable, Mapping
 
 from .critical_exposure import (
     VULNERABILITY_FINDING_RULES,
+    bind_advisory_evidence,
     permitted_cve_aliases,
     project_exposure,
     rank_exposures,
@@ -192,13 +197,19 @@ class CriticalExposureReader:
 
         matches = self._linked_matches(site_id, {value for finding in findings.values() for value in linked(finding)})
         advisory_rows = self._advisory_rows(matches)
+        # Each match's advisory evidence, verified against the revision it evaluated.
+        evidence = {
+            match_id: bind_advisory_evidence(match, advisory_rows.get(str(match.get("advisory_id") or ""), []))
+            for match_id, match in matches.items()
+        }
         asset_ids = sorted({str(item["asset_id"]) for item in decisions if item.get("asset_id")})
         assets = self._assets(site_id, asset_ids)
         services = {asset_id: self._service_exposures(site_id, asset_id, as_of) for asset_id in asset_ids}
 
         # One read: catalog revision, freshness at the cutoff, activation time
-        # and membership of every permitted alias of every linked match.
-        aliases = sorted({alias for item in matches.values() for alias in permitted_cve_aliases(item)})
+        # and membership of every permitted alias of every verified revision.
+        aliases = sorted({alias for item in evidence.values() if item["state"] == "verified"
+                          for alias in permitted_cve_aliases(item)})
         membership = self._kev.catalog_membership(aliases, now=as_of)
         kev_catalog = {key: membership.get(key) for key in ("freshness", "active_catalog", "activated_at")}
         checked = membership.get("records") or {}
@@ -210,9 +221,12 @@ class CriticalExposureReader:
                 continue
             asset_id = str(decision.get("asset_id") or "")
             match = next((matches[value] for value in linked(finding) if value in matches), None)
+            bound = evidence.get(str(match["match_id"])) if match is not None else None
+            bound = bound or bind_advisory_evidence(None, [])
+            basis = match.get("component_identity") if match is not None else None
             records: dict[str, Any] | None = None
-            if kev_catalog.get("active_catalog") and match is not None:
-                records = {alias: checked[alias] for alias in permitted_cve_aliases(match) if alias in checked}
+            if kev_catalog.get("active_catalog") and bound["state"] == "verified":
+                records = {alias: checked[alias] for alias in permitted_cve_aliases(bound) if alias in checked}
             asset_services, services_complete = services.get(asset_id, ([], True))
             item = project_exposure(
                 decision=decision,
@@ -224,11 +238,9 @@ class CriticalExposureReader:
                 kev_catalog=kev_catalog,
                 kev_records=records,
                 as_of=as_of,
-                declared_criteria=select_declared_criteria(
-                    match,
-                    advisory_rows.get(str((match or {}).get("advisory_id") or ""), []),
-                    asset_platform=(assets.get(asset_id) or {}).get("platform"),
-                ),
+                declared_criteria=select_declared_criteria(basis, bound["rows"]),
+                advisory_evidence=bound,
+                identity_basis=basis,
             )
             temporal = item["temporal"]
             if explicit and (temporal["conflicts"] or temporal["unverifiable"]):

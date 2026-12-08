@@ -2531,22 +2531,24 @@ class OperatorAccessPostgresTests(unittest.TestCase):
     GIT_PUBLISHER = "The Git Development Community"
 
     @staticmethod
-    def synthetic_git_catalog(affected: list[dict[str, Any]] | None = None):
+    def synthetic_git_catalog(affected: list[dict[str, Any]] | None = None, *, aliases: list[str] | None = None,
+                              catalog_version: str = "controlled-git-2026.1",
+                              modified_at: str = "2026-12-01T00:00:00Z", cvss: float = 9.1):
         """Controlled synthetic advisory for git-scm/git. It is not a real vulnerability."""
 
         from app.advisory_catalog import parse_catalog_bytes
 
         return parse_catalog_bytes(json.dumps({
-            "schema_version": "oaw.advisory-catalog.v1", "catalog_version": "controlled-git-2026.1",
+            "schema_version": "oaw.advisory-catalog.v1", "catalog_version": catalog_version,
             "source": {"name": "OpenAssetWatch Controlled Fixture", "version": "2026.1", "license": "Apache-2.0",
                        "provenance": "Controlled synthetic record for critical exposure tests; not a real advisory."},
             "generated_at": "2026-12-01T00:00:00Z",
             "advisories": [{
-                "id": "OAW-SYNTHETIC-2099-0001", "aliases": [],
+                "id": "OAW-SYNTHETIC-2099-0001", "aliases": aliases or [],
                 "title": "Controlled synthetic advisory (not a real vulnerability)",
                 "summary": "Fictional range used only to exercise critical exposure decisions.",
-                "severity": "critical", "cvss": 9.1, "known_exploited": False,
-                "published_at": "2026-11-01T00:00:00Z", "modified_at": "2026-12-01T00:00:00Z",
+                "severity": "critical", "cvss": cvss, "known_exploited": False,
+                "published_at": "2026-11-01T00:00:00Z", "modified_at": modified_at,
                 "affected": affected or [{"ecosystem": "generic", "name": "git", "vendor": "git-scm",
                                           "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True,
                                                       "fixed": "2.49.1", "fixed_inclusive": False}],
@@ -3040,6 +3042,489 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.revoke(admin, rita_summary["operator_id"], "site-a")
         self.assertParity(rita, packet_path + "&blinded=true",
                           f"/critical-exposures/{missing}/evaluation-packet?blinded=true")
+
+    # ------------------------------------------------- advisory evidence integrity
+
+    FIXTURE_PACKAGE = "oaw-fixture-lib"
+
+    def ingest_linux_packages(self, site: str, observed: datetime, packages: dict[str, str], batch: str) -> None:
+        """A complete dpkg inventory of host-linux-a through the authenticated production write path."""
+
+        from app import main
+        from app.canonical_ingestion import endpoint_envelope, ingest
+        from app.endpoint_agent_contracts import EndpointInventoryRequest
+        from app.endpoint_agent_identity import authenticate_agent_request
+
+        context = authenticate_agent_request(provided_token=self.issue_agent_credential(site, platform="linux"))
+        payload = EndpointInventoryRequest.model_validate({
+            "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": batch,
+            "observed_at": observed.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
+            "platform": "linux", "architecture": "amd64",
+            "software_sources": [{"source_id": "linux-dpkg", "platform": "linux", "status": "complete",
+                                  "observed_at": observed.isoformat(), "record_count": len(packages),
+                                  "truncated": False}],
+            "assets": [{"asset_id": "host-linux-a", "hostname": "host-linux-a.example.test",
+                        "os": "Fictional Linux 1", "platform": "linux", "architecture": "amd64",
+                        "components": [{"component_type": "operating-system-package", "ecosystem": "deb",
+                                        "name": name, "version": version, "architecture": "amd64",
+                                        "package_manager": "dpkg", "install_scope": "system",
+                                        "collection_source_id": "linux-dpkg", "source_record_id": f"{name}:amd64",
+                                        "evidence_method": "dpkg-native-query", "observed_at": observed.isoformat(),
+                                        "confidence": 0.95} for name, version in sorted(packages.items())]}]})
+        acknowledgement = ingest(endpoint_envelope(payload=payload, context=context, received_at=observed))
+        main._run_canonical_inventory_evaluation(canonical_collection_id=acknowledgement.canonical_collection_id)
+
+    @staticmethod
+    def package_catalog(affected: list[dict[str, Any]]):
+        """One controlled synthetic package advisory. It is not a real vulnerability."""
+
+        from app.advisory_catalog import parse_catalog_bytes
+
+        return parse_catalog_bytes(json.dumps({
+            "schema_version": "oaw.advisory-catalog.v1", "catalog_version": "controlled-package-2026.1",
+            "source": {"name": "OpenAssetWatch Controlled Fixture", "version": "2026.1", "license": "Apache-2.0",
+                       "provenance": "Controlled synthetic record for critical exposure tests; not a real advisory."},
+            "generated_at": "2026-12-01T00:00:00Z",
+            "advisories": [{
+                "id": "OAW-SYNTHETIC-2099-0002", "aliases": [],
+                "title": "Controlled synthetic package advisory (not a real vulnerability)",
+                "summary": "Fictional entries used only to exercise identity-independent evidence export.",
+                "severity": "high", "cvss": 8.1, "known_exploited": False,
+                "published_at": "2026-11-01T00:00:00Z", "modified_at": "2026-12-01T00:00:00Z",
+                "affected": affected,
+                "references": [{"type": "advisory",
+                                "url": "https://advisories.example.invalid/OAW-SYNTHETIC-2099-0002"}],
+            }],
+        }).encode("utf-8"))
+
+    @staticmethod
+    def flattened(value: Any, prefix: str = "") -> dict[str, Any]:
+        if isinstance(value, dict):
+            return {path: item for key, child in value.items()
+                    for path, item in OperatorAccessPostgresTests.flattened(child, f"{prefix}.{key}").items()}
+        return {prefix: value}
+
+    def test_package_and_name_only_entries_export_one_evidence_set_for_every_outcome(self) -> None:
+        """One advisory with a package-specific exact version and a name-only range for the same product.
+        The real matcher's winner switches from affected/package to uncertain/name-only with the installed
+        version; the blinded identity, criteria, codes and field presence do not."""
+
+        from app.advisory_store import SqlAdvisoryStore
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        first = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        self.ingest_linux_packages("site-a", first, {self.FIXTURE_PACKAGE: "1.4.2"}, "lin-site-a-1")
+        identifier = self.rows("SELECT canonical_identifier FROM asset_components WHERE site_id = 'site-a' "
+                               "AND normalized_name = :name", name=self.FIXTURE_PACKAGE)[0]["canonical_identifier"]
+        self.assertTrue(identifier.startswith("pkg:deb/"), identifier)
+        catalog, checksum = self.package_catalog([
+            {"ecosystem": "deb", "name": self.FIXTURE_PACKAGE, "identifier": identifier,
+             "exact_versions": ["1.4.2"]},
+            {"ecosystem": "deb", "name": self.FIXTURE_PACKAGE,
+             "ranges": [{"introduced": "1.0.0", "introduced_inclusive": True, "fixed": "3.0.0",
+                         "fixed_inclusive": False}], "fixed_versions": ["3.0.0"]},
+        ])
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=first)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+
+        def read(finding_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+            match = SqlVulnerabilityStore().list_matches(site_id="site-a", limit=10)["items"][0]
+            items = self.body(rita, "/critical-exposures?site_id=site-a")["items"]
+            item = next(entry for entry in items if entry["finding_id"] == finding_id) if finding_id else next(
+                entry for entry in items if entry["decision"]["finding_rule_id"] == "vulnerable-component")
+            return match, item, self.body(rita, f"/critical-exposures/{item['finding_id']}/evaluation-packet"
+                                                "?blinded=true")
+
+        affected_match, affected_item, affected_packet = read()
+        self.assertEqual((affected_match["match_status"], affected_match["matched_identifier"]),
+                         ("affected", identifier))
+        self.ingest_linux_packages("site-a", first + timedelta(minutes=5), {self.FIXTURE_PACKAGE: "1.4.3"},
+                                   "lin-site-a-2")
+        uncertain_match, uncertain_item, uncertain_packet = read(affected_item["finding_id"])
+        self.assertEqual(uncertain_match["match_id"], affected_match["match_id"])
+        self.assertEqual(uncertain_match["match_status"], "identity-uncertain")
+        self.assertNotEqual(uncertain_match["affected_id"], affected_match["affected_id"])
+        self.assertNotEqual(uncertain_match["matched_identifier"], identifier)
+
+        # Only facts allowed to change differ: the installed version and its observation evidence (the
+        # component's own records, the same for every entry), the read time and the digest.
+        before, after = self.flattened(affected_packet), self.flattened(uncertain_packet)
+        changed = {path for path in set(before) | set(after) if before.get(path) != after.get(path)}
+        self.assertEqual(changed, {".as_of", ".software.installed_version", ".software.observation_evidence",
+                                   ".content_digest"},
+                         {path: (before.get(path), after.get(path)) for path in changed})
+        self.assertEqual(set(before), set(after))
+        self.assertEqual(affected_packet["unknowns"], uncertain_packet["unknowns"])
+        self.assertEqual(affected_packet["withheld"], uncertain_packet["withheld"])
+        # The identity basis is the observed package identifier, whatever entry won.
+        for packet in (affected_packet, uncertain_packet):
+            self.assertEqual(packet["software"]["identity_state"], "package-identifier")
+            self.assertIsNone(packet["software"]["canonical_product"])
+            self.assertEqual(packet["applicability"]["version_criteria"],
+                             {"state": "declared", "exact_versions": ["1.4.2"], "fixed_versions": [], "ranges": [],
+                              "complete": True})
+            self.assertIn("ADVISORY_ENTRY_IDENTITY_UNCERTAIN", packet["unknowns"], packet["withheld"])
+            self.assertNotIn("3.0.0", json.dumps(packet))
+            self.assertNotIn("status", packet["applicability"])
+            self.assertNotIn("decision", packet)
+        self.assertEqual((before[".software.installed_version"], after[".software.installed_version"]),
+                         ("1.4.2", "1.4.3"))
+        for packet in (affected_packet, uncertain_packet):
+            content = {key: value for key, value in packet.items() if key != "content_digest"}
+            self.assertEqual(packet["content_digest"], hashlib.sha256(json.dumps(
+                content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")).hexdigest())
+        # The detail view carries the same outcome-independent identity basis.
+        self.assertEqual(affected_item["software"]["observed_identity"], uncertain_item["software"]["observed_identity"])
+        self.assertEqual(affected_item["applicability"]["declared_criteria"],
+                         uncertain_item["applicability"]["declared_criteria"])
+        # The unblinded packet still states each verdict.
+        statuses = [self.body(rita, f"/critical-exposures/{affected_item['finding_id']}/evaluation-packet"
+                                    "?blinded=false")["applicability"]["status"]]
+        self.assertEqual(statuses, ["identity-uncertain"])
+
+        # The finding the uncertain outcome itself produced (an informational rule with its own freshness
+        # clock) exports the same blinded evidence as the affected outcome's finding did.
+        items = self.body(rita, "/critical-exposures?site_id=site-a")["items"]
+        own = next(entry for entry in items if entry["decision"]["finding_rule_id"] == "advisory-identity-uncertain")
+        own_packet = self.body(rita, f"/critical-exposures/{own['finding_id']}/evaluation-packet?blinded=true")
+        own_flat = self.flattened(own_packet)
+        changed = {path for path in set(before) | set(own_flat) if before.get(path) != own_flat.get(path)}
+        self.assertEqual(changed, {".as_of", ".software.installed_version", ".software.observation_evidence",
+                                   ".content_digest"},
+                         {path: (before.get(path), own_flat.get(path)) for path in changed})
+        self.assertEqual(own_packet["unknowns"], affected_packet["unknowns"])
+        self.assertEqual(own_packet["severity"], affected_packet["severity"])
+
+    def import_git_revision(self, imported_at: datetime, **values: Any) -> str:
+        """Replace the controlled git advisory under the same source ID; returns the new record checksum."""
+
+        from app.advisory_store import SqlAdvisoryStore
+
+        catalog, checksum = self.synthetic_git_catalog(**values)
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=imported_at)
+        return self.rows("SELECT checksum FROM advisories WHERE source_record_id = 'OAW-SYNTHETIC-2099-0001'"
+                         )[0]["checksum"]
+
+    REVISION_2 = {
+        "affected": [{"ecosystem": "generic", "name": "git", "vendor": "git-scm", "platforms": ["windows"],
+                      "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": "2.50.3",
+                                  "fixed_inclusive": False}], "fixed_versions": ["2.50.3"]}],
+        "catalog_version": "controlled-git-2026.2", "modified_at": "2026-12-07T13:31:17Z", "cvss": 7.7,
+    }
+
+    def test_replaced_advisory_revision_is_never_cited_for_a_match_evaluated_before_it(self) -> None:
+        """Old match, replacement under the same source ID, failed, delayed and retried reevaluation."""
+
+        from pathlib import Path
+
+        from app.kev_catalog import canonical_kev_bytes, normalize_cisa_kev_catalog, parse_cisa_kev_bytes
+        from app.kev_store import import_kev_catalog
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        directory = self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+        store = SqlVulnerabilityStore()
+        match = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        old_checksum = match["advisory_checksum"]
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        item = self.body(rita, "/critical-exposures?site_id=site-a")["items"][0]
+        finding_id = item["finding_id"]
+        self.assertEqual(item["applicability"]["advisory"]["checksum"], old_checksum)
+        self.assertEqual(item["applicability"]["declared_criteria"]["fixed_versions"], ["2.49.1"])
+        cutoff = datetime.now(timezone.utc)
+        query = "as_of=" + cutoff.isoformat().replace("+", "%2B")
+        cutoff_paths = (f"/critical-exposures?site_id=site-a&{query}", f"/critical-exposures/{finding_id}?{query}",
+                        f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true&{query}")
+        for path in cutoff_paths:
+            self.assertEqual(rita.call("GET", path).status, 200, path)
+        time.sleep(0.05)
+
+        # An active KEV catalog lists a CVE that only the replacement revision declares.
+        fixture = Path(__file__).resolve().parent / "fixtures" / "cisa-kev" / "catalog-v1.json"
+        kev = normalize_cisa_kev_catalog(parse_cisa_kev_bytes(fixture.read_bytes()))
+        cve = kev.records[0].cve_id
+        with self.database_engine.begin() as connection:
+            import_kev_catalog(connection, catalog=kev, checksum=hashlib.sha256(canonical_kev_bytes(kev)).hexdigest(),
+                               imported_at=now, catalog_sequence=1, source_digest="c" * 64,
+                               provenance={"source": kev.source.model_dump(mode="json")})
+        new_checksum = self.import_git_revision(datetime.now(timezone.utc), aliases=[cve], **self.REVISION_2)
+        self.assertNotEqual(new_checksum, old_checksum)
+        history = store.list_history(match_id=match["match_id"], limit=50)
+
+        def assert_pending(label: str) -> None:
+            listing = self.body(rita, "/critical-exposures?site_id=site-a")
+            detail = self.body(rita, f"/critical-exposures/{finding_id}")
+            packets = [self.body(rita, f"/critical-exposures/{finding_id}/evaluation-packet?blinded={flag}")
+                       for flag in ("true", "false")]
+            reply = self.ask(rita, {"question": "Why does this finding matter?", "site_id": "site-a",
+                                    "finding_id": finding_id})
+            self.assertEqual(reply.status, 200, reply.body)
+            serialized = json.dumps([listing, detail, packets, reply.body])
+            for current in (new_checksum, "2.50.3", "controlled-git-2026.2", cve, "13:31:17"):
+                self.assertNotIn(current, serialized, (label, current))
+            for path in cutoff_paths:
+                self.assertEqual(rita.call("GET", path).status, 409, (label, path))
+            for entry in (listing["items"][0], detail):
+                advisory = entry["applicability"]["advisory"]
+                self.assertEqual((advisory["checksum"], advisory.get("evidence_state")),
+                                 (old_checksum, "pending-reevaluation"), label)
+                self.assertIsNone(advisory["revision"], label)
+                self.assertEqual(entry["applicability"]["declared_criteria"]["state"], "pending", label)
+                self.assertEqual(entry["exploitation"]["active"]["state"], "unknown", label)
+                self.assertIsNone(entry["severity"]["cvss"], label)
+                self.assertIn("ADVISORY_REVISION_REEVALUATION_PENDING", entry["unknowns"], label)
+                self.assertEqual(entry["remediation"]["basis"], "advisory-revision-pending", label)
+                self.assertNotIn("2.49.1", entry["remediation"]["action"], label)
+                self.assertIn("advisory_revision", entry["temporal"]["unverifiable"], label)
+            for packet in packets:
+                self.assertEqual(packet["applicability"]["advisory_checksum"], old_checksum, label)
+                self.assertEqual(packet["applicability"]["advisory_evidence_state"], "pending-reevaluation", label)
+                self.assertEqual(packet["applicability"]["version_criteria"]["state"], "pending", label)
+                self.assertIn("ADVISORY_REVISION_REEVALUATION_PENDING", packet["unknowns"], label)
+            self.assertIn("ADVISORY_REVISION_REEVALUATION_PENDING", reply.body["answer"], label)
+            # No false remediation: the finding and the match outcome stay open.
+            self.assertEqual(self.body(rita, f"/findings/{finding_id}")["status"], "active", label)
+            stored = store.list_matches(site_id="site-a", limit=10)["items"][0]
+            self.assertEqual((stored["match_status"], stored.get("resolved_at")), ("affected", None), label)
+
+        assert_pending("replacement before reevaluation")
+
+        # A failed reevaluation (unreadable reviewed mappings) changes no match and no history.
+        mapping_path = os.path.join(directory, "product-mappings.json")
+        with open(mapping_path, "w", encoding="utf-8") as handle:
+            handle.write("{not json")
+        with self.assertRaises(Exception):
+            evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        self.assertEqual(self.rows("SELECT status FROM vulnerability_evaluation_runs ORDER BY started_at DESC "
+                                   "LIMIT 1")[0]["status"], "failed")
+        self.write_product_mappings(directory)
+        self.assertEqual(store.list_history(match_id=match["match_id"], limit=50), history)
+        assert_pending("after a failed reevaluation")
+
+        # A delayed run that read the advisory before the current match evaluation never applies.
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a",
+                                 now=match["evaluated_at"] - timedelta(minutes=1))
+        self.assertEqual(store.list_history(match_id=match["match_id"], limit=50), history)
+        assert_pending("after a delayed run")
+
+        # The retried reevaluation evaluates the replacement; history keeps both revisions.
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        reevaluated = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual((reevaluated["match_status"], reevaluated["installed_version"]), ("affected", "2.49.0"))
+        latest = store.list_history(match_id=match["match_id"], limit=50)
+        self.assertEqual(len(latest), len(history) + 1)
+        self.assertEqual((latest[0]["previous_advisory_checksum"], latest[0]["current_advisory_checksum"]),
+                         (old_checksum, new_checksum))
+        self.assertIn(old_checksum, {entry["current_advisory_checksum"] for entry in latest[1:]})
+        detail = self.body(rita, f"/critical-exposures/{finding_id}")
+        advisory = detail["applicability"]["advisory"]
+        self.assertEqual((advisory["checksum"], advisory.get("evidence_state")), (new_checksum, "verified"))
+        self.assertEqual(detail["applicability"]["declared_criteria"]["fixed_versions"], ["2.50.3"])
+        self.assertEqual(detail["exploitation"]["active"]["state"], "reported-in-kev")
+        self.assertEqual(detail["severity"]["cvss"], 7.7)
+        self.assertIn("2.50.3", detail["remediation"]["action"])
+        self.assertNotIn("ADVISORY_REVISION_REEVALUATION_PENDING", detail["unknowns"])
+        self.assertEqual(detail["temporal"]["unverifiable"], [])
+        self.assertEqual(self.body(rita, f"/findings/{finding_id}")["status"], "active")
+        self.assertIsNone(reevaluated.get("resolved_at"))
+        packet = self.body(rita, f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true")
+        self.assertEqual(packet["applicability"]["advisory_checksum"], new_checksum)
+        self.assertEqual(packet["applicability"]["version_criteria"]["fixed_versions"], ["2.50.3"])
+        # The earlier cutoff stays refused: the match it would need was replaced after it.
+        for path in cutoff_paths:
+            self.assertEqual(rita.call("GET", path).status, 409, path)
+
+    def test_rotation_between_the_match_and_advisory_reads_is_reported_not_combined(self) -> None:
+        """A replacement that lands between the reader's match read and its advisory read."""
+
+        from app.advisory_store import SqlAdvisoryStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        item = self.body(rita, "/critical-exposures?site_id=site-a")["items"][0]
+        old_checksum = item["applicability"]["advisory"]["checksum"]
+        original = SqlAdvisoryStore.list_advisories_for_matching
+        rotated: list[str] = []
+
+        def rotating(store: Any, **kwargs: Any) -> list[dict[str, Any]]:
+            if not rotated:
+                rotated.append(self.import_git_revision(datetime.now(timezone.utc), **self.REVISION_2))
+            return original(store, **kwargs)
+
+        with patch.object(SqlAdvisoryStore, "list_advisories_for_matching", rotating):
+            detail = self.body(rita, f"/critical-exposures/{item['finding_id']}")
+        self.assertEqual(len(rotated), 1)
+        # Never the old checksum beside the replacement's criteria, or the reverse.
+        serialized = json.dumps(detail)
+        for current in (rotated[0], "2.50.3", "13:31:17"):
+            self.assertNotIn(current, serialized)
+        advisory = detail["applicability"]["advisory"]
+        self.assertEqual((advisory["checksum"], advisory.get("evidence_state")),
+                         (old_checksum, "pending-reevaluation"))
+        self.assertEqual(detail["applicability"]["declared_criteria"]["state"], "pending")
+
+    def test_stale_path_records_the_revision_it_evaluated(self) -> None:
+        """A pair no longer produced keeps its status, but a new revision is still recorded as evaluated."""
+
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        directory = self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+        with open(os.path.join(directory, "product-mappings.json"), "w", encoding="utf-8") as handle:
+            json.dump({"schema_version": "oaw.product-mappings.v1", "catalog_version": "controlled-r3",
+                       "mappings": []}, handle)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        store = SqlVulnerabilityStore()
+        match = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual(match["match_status"], "identity-uncertain")
+        new_checksum = self.import_git_revision(datetime.now(timezone.utc), **self.REVISION_2)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        after = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual(after["match_status"], "identity-uncertain")
+        history = store.list_history(match_id=match["match_id"], limit=50)
+        self.assertEqual(history[0]["current_advisory_checksum"], new_checksum)
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        for item in self.body(rita, "/critical-exposures?site_id=site-a")["items"]:
+            advisory = item["applicability"]["advisory"]
+            self.assertEqual((advisory["checksum"], advisory.get("evidence_state")), (new_checksum, "verified"))
+            # The unmapped observation names no advisory entry: the identity stays unresolved.
+            self.assertEqual(item["software"]["observed_identity"]["state"], "candidate")
+            self.assertEqual(item["applicability"]["declared_criteria"]["state"], "unavailable")
+
+    def test_repeated_runs_and_mapping_catalog_edits_add_no_history(self) -> None:
+        """Only a change of what the matcher used is recorded: not a rerun, nor a catalog version alone."""
+
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        directory = self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+        path = os.path.join(directory, "product-mappings.json")
+        store = SqlVulnerabilityStore()
+        match = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual(match["match_status"], "affected")
+
+        def recatalog(version: str) -> None:
+            with open(path, encoding="utf-8") as handle:
+                catalog = json.load(handle)
+            catalog["catalog_version"] = version
+            with open(path, "w", encoding="utf-8") as handle:
+                json.dump(catalog, handle)
+
+        def assert_unchanged(label: str) -> None:
+            before = store.list_history(match_id=match["match_id"], limit=50)
+            evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+            self.assertEqual(store.list_history(match_id=match["match_id"], limit=50), before, label)
+
+        # Produced pairs (the matched path).
+        assert_unchanged("identical rerun")
+        recatalog("controlled-r1-renumbered")
+        assert_unchanged("catalog version only")
+        # Pairs no longer produced (the stale path).
+        recatalog("controlled-r3")
+        with open(path, encoding="utf-8") as handle:
+            catalog = json.load(handle)
+        catalog["mappings"] = []
+        with open(path, "w", encoding="utf-8") as handle:
+            json.dump(catalog, handle)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        self.assertEqual(store.list_matches(site_id="site-a", limit=10)["items"][0]["match_status"],
+                         "identity-uncertain")
+        assert_unchanged("identical stale rerun")
+        recatalog("controlled-r4")
+        assert_unchanged("stale catalog version only")
+
+    def test_a_new_identity_basis_alone_is_recorded_as_a_new_evaluation(self) -> None:
+        """A re-reviewed mapping keeps status, version and revision; its basis is still the evaluated one."""
+
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        directory = self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+        store = SqlVulnerabilityStore()
+        match = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual(match["component_identity"]["mapping"]["reviewed_product"]["mapping_ref"],
+                         "pmap-git-for-windows@r1")
+        before = store.list_history(match_id=match["match_id"], limit=50)
+        self.write_product_mappings(directory, revision=2)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        after = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual((after["match_status"], after["installed_version"], after["advisory_checksum"]),
+                         (match["match_status"], match["installed_version"], match["advisory_checksum"]))
+        history = store.list_history(match_id=match["match_id"], limit=50)
+        self.assertEqual(len(history), len(before) + 1)
+        self.assertEqual(after["component_identity"]["mapping"]["reviewed_product"]["mapping_ref"],
+                         "pmap-git-for-windows@r2")
+        self.assertEqual(after["evaluated_advisory_checksum"], match["advisory_checksum"])
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        (item,) = [entry for entry in self.body(rita, "/critical-exposures?site_id=site-a")["items"]
+                   if entry["applicability"]["match_id"] == match["match_id"]]
+        self.assertEqual(item["applicability"]["advisory"]["evidence_state"], "verified")
+        self.assertEqual(item["software"]["observed_identity"]["mapping_ref"], "pmap-git-for-windows@r2")
+
+    def test_a_pair_the_run_did_not_read_records_the_revision_that_decided_it(self) -> None:
+        """A reconciliation that did not read an advisory records a revision only when one decided it."""
+
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
+        self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+        store = SqlVulnerabilityStore()
+        match = store.list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual(match["match_status"], "affected")
+
+        def reconcile_without_reading() -> dict[str, Any]:
+            run_id = store.begin_run(trigger_type="manual", requested_by=None, site_id="site-a", asset_id=None,
+                                     component_id=None, advisory_id=None, engine_version="oaw.vulnerabilities.v1",
+                                     started_at=datetime.now(timezone.utc))
+            # The run produced no pair and read no advisory, but the prior pair is in its scope.
+            store.reconcile(run_id=run_id, matches=[], advisory_checksums={},
+                            scope_advisory_ids=[match["advisory_id"]], scope_site_id="site-a",
+                            evaluated_at=datetime.now(timezone.utc), component_identities={})
+            return store.list_history(match_id=match["match_id"], limit=50)[0]
+
+        # Not evaluated against any content: the revision is not claimed.
+        lost = reconcile_without_reading()
+        self.assertEqual(lost["current_status"], "identity-uncertain")
+        self.assertIsNone(lost["current_advisory_checksum"])
+        self.assertEqual(lost["previous_advisory_checksum"], match["advisory_checksum"])
+        # A withdrawal is decided by the revision the reconciliation read. (Withdrawal is set directly
+        # here; the catalog import's own withdrawal path is covered by the advisory store tests.)
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE advisories SET current = FALSE WHERE advisory_id = :advisory_id"),
+                               {"advisory_id": match["advisory_id"]})
+        withdrawn = reconcile_without_reading()
+        self.assertEqual(withdrawn["current_status"], "advisory-withdrawn")
+        self.assertEqual(withdrawn["current_advisory_checksum"], match["advisory_checksum"])
+
+        def resolved_at() -> Any:
+            with self.database_engine.begin() as connection:
+                return connection.execute(text("SELECT resolved_at FROM vulnerability_matches WHERE match_id = :id"),
+                                          {"id": match["match_id"]}).scalar_one()
+
+        first_resolved = resolved_at()
+        self.assertIsNotNone(first_resolved)
+        # The withdrawn record is replaced while it stays withdrawn: the new revision is recorded as
+        # evaluated, and the pair keeps the time it was first resolved.
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE advisories SET checksum = :checksum WHERE advisory_id = :advisory_id"),
+                               {"checksum": "f" * 64, "advisory_id": match["advisory_id"]})
+        rewithdrawn = reconcile_without_reading()
+        self.assertEqual((rewithdrawn["current_status"], rewithdrawn["current_advisory_checksum"],
+                          rewithdrawn["previous_advisory_checksum"]),
+                         ("advisory-withdrawn", "f" * 64, match["advisory_checksum"]))
+        self.assertEqual(resolved_at(), first_resolved)
 
 
 if __name__ == "__main__":
