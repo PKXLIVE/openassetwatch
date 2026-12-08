@@ -15,7 +15,12 @@ param(
     # never copied, printed or deleted.
     [string]$IdentityFile,
 
-    [string]$CredentialFile
+    [string]$CredentialFile,
+
+    # PEM CA file the agent trusts for this run's HTTPS hub connection only,
+    # for a hub whose private CA is not in the Windows store. Requires an
+    # enrolled identity and credential; Windows trust is never changed.
+    [string]$CaFile
 )
 
 $ErrorActionPreference = "Stop"
@@ -88,6 +93,19 @@ if ($enrolled) {
     $IdentityFile = (Resolve-Path -LiteralPath $IdentityFile).Path
     $CredentialFile = (Resolve-Path -LiteralPath $CredentialFile).Path
 }
+$caArgs = @()
+if ($CaFile) {
+    if (-not $enrolled) {
+        throw "CaFile requires an enrolled IdentityFile and CredentialFile."
+    }
+    if ($serverUri.Scheme -ne "https") {
+        throw "CaFile requires an https ServerUrl."
+    }
+    if (-not (Test-Path -LiteralPath $CaFile -PathType Leaf)) {
+        throw "The CA file must exist."
+    }
+    $caArgs = @("--ca-file", (Resolve-Path -LiteralPath $CaFile).Path)
+}
 $goCommand = Resolve-GoCommand
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "oaw-e2e-$([System.Guid]::NewGuid().ToString('N'))"
@@ -103,11 +121,15 @@ try {
     Push-Location $repoRoot
     $pushedLocation = $true
 
-    $healthUrl = Join-OawEndpoint -BaseUri $serverUri -Path "/health"
-    try {
-        Invoke-WebRequest -Method Get -Uri $healthUrl -TimeoutSec 5 -UseBasicParsing | Out-Null
-    } catch {
-        throw "Backend is not reachable at $healthUrl. Start the local backend before running this helper."
+    # With CaFile, Windows trust cannot verify the hub, so the agent's own
+    # verified requests below are the reachability check.
+    if (-not $CaFile) {
+        $healthUrl = Join-OawEndpoint -BaseUri $serverUri -Path "/health"
+        try {
+            Invoke-WebRequest -Method Get -Uri $healthUrl -TimeoutSec 5 -UseBasicParsing | Out-Null
+        } catch {
+            throw "Backend is not reachable at $healthUrl. Start the local backend before running this helper."
+        }
     }
 
     if ($UseConfig) {
@@ -138,7 +160,7 @@ try {
         if ($UseConfig) {
             $checkInOutput = & $goCommand run ./cmd/oaw-agent check-in --identity-file $identityPath --config $configPath 2>&1
         } else {
-            $checkInOutput = & $goCommand run ./cmd/oaw-agent check-in --identity-file $identityPath --server-url $ServerUrl @credentialArgs 2>&1
+            $checkInOutput = & $goCommand run ./cmd/oaw-agent check-in --identity-file $identityPath --server-url $ServerUrl @credentialArgs @caArgs 2>&1
         }
         $checkInExit = $LASTEXITCODE
         if ($checkInExit -ne 0) {
@@ -172,7 +194,7 @@ try {
     if ($UseConfig) {
         $submitOutput = & $goCommand run ./cmd/oaw-agent submit --file $inventoryPath --config $configPath 2>&1
     } else {
-        $submitOutput = & $goCommand run ./cmd/oaw-agent submit --file $inventoryPath --server-url $ServerUrl @credentialArgs 2>&1
+        $submitOutput = & $goCommand run ./cmd/oaw-agent submit --file $inventoryPath --server-url $ServerUrl @credentialArgs @caArgs 2>&1
     }
     $submitExit = $LASTEXITCODE
     if ($submitExit -ne 0) {

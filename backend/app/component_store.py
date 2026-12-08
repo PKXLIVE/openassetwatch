@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, Sequence
 
@@ -13,6 +14,10 @@ from .component_intelligence import (
     MAX_COMPONENTS_PER_ASSET,
     ComponentSourceSnapshot,
     NormalizedComponent,
+    native_identity_candidates,
+    native_source_record_accounting,
+    native_source_records,
+    resolve_native_identities,
 )
 
 
@@ -224,6 +229,53 @@ def _prune_component_rows(connection: Any, *, component_id: str) -> None:
             """
         ),
         {"component_id": component_id, "keep": MAX_COMPONENT_EVIDENCE_ROWS},
+    )
+
+
+def _resolve_persisted_native_identities(
+    connection: Any,
+    components: Sequence[NormalizedComponent],
+) -> tuple[NormalizedComponent, ...]:
+    """Bind Windows install identities to the components already persisted."""
+
+    candidates = native_identity_candidates(components)
+    if not candidates:
+        return tuple(components)
+    statement = text(
+        """
+        SELECT component_id, version
+        FROM asset_components
+        WHERE component_id IN :candidate_ids
+        """
+    ).bindparams(bindparam("candidate_ids", expanding=True))
+    persisted = {
+        str(row["component_id"]): row["version"]
+        for row in connection.execute(
+            statement, {"candidate_ids": sorted(candidates)}
+        ).mappings()
+    }
+    presence_statement = text(
+        """
+        SELECT component_id, agent_source_id, collection_source_id, active
+        FROM component_source_presence
+        WHERE component_id IN :candidate_ids
+        """
+    ).bindparams(bindparam("candidate_ids", expanding=True))
+    source_presence: dict[str, set[tuple[str, str, bool]]] = {}
+    for row in connection.execute(
+        presence_statement, {"candidate_ids": sorted(candidates)}
+    ).mappings():
+        source_presence.setdefault(str(row["component_id"]), set()).add(
+            (
+                str(row["agent_source_id"]),
+                str(row["collection_source_id"]),
+                bool(row["active"]),
+            )
+        )
+    return resolve_native_identities(
+        components,
+        persisted,
+        {key: frozenset(value) for key, value in source_presence.items()},
     )
 
 
@@ -519,6 +571,7 @@ def persist_components(
 
     inserted = updated = removed = 0
     observed_by_asset: dict[tuple[str, str, str], set[str]] = {}
+    components = _resolve_persisted_native_identities(connection, components)
     for component in components[: MAX_COMPONENTS_PER_ASSET * 500]:
         previous_row = connection.execute(
             text(
@@ -742,6 +795,13 @@ def persist_components(
               AND source_id = :source_id
               AND active = TRUE
               AND observed_at <= :observed_at
+              -- Native source presence is withdrawn only by explicit complete
+              -- coverage of its own agent and view, never by an outer
+              -- whole-inventory claim.
+              AND NOT EXISTS (
+                  SELECT 1 FROM component_source_presence sp
+                  WHERE sp.component_id = asset_components.component_id
+              )
             """
             + (
                 "\n              AND component_id NOT IN :observed_ids"
@@ -929,40 +989,48 @@ def persist_authenticated_endpoint_source_presence(
         snapshots_by_scope[scope] = snapshot
 
     observed_by_source: dict[tuple[str, str, str, str], set[str]] = {}
+    presence: list[tuple[NormalizedComponent, tuple[str, str, str, str]]] = []
+    # Same resolution as persist_components; it is a fixpoint, so the rows
+    # that call just wrote resolve to the identities it used.
+    components = _resolve_persisted_native_identities(connection, components)
     for component in components:
-        if not component.collection_source_id:
-            continue
-        scope = (
-            component.site_id,
-            component.asset_id,
-            component.source_id,
-            component.collection_source_id,
-        )
-        snapshot = snapshots_by_scope.get(scope)
-        if snapshot is None:
-            raise ValueError("native component lacks a validated source snapshot")
-        observed_by_source.setdefault(scope, set()).add(component.component_id)
+        for collection_source_id, record_id, method, _ in native_source_records(component):
+            scope = (
+                component.site_id,
+                component.asset_id,
+                component.source_id,
+                collection_source_id,
+            )
+            if scope not in snapshots_by_scope:
+                raise ValueError("native component lacks a validated source snapshot")
+            observed_by_source.setdefault(scope, set()).add(component.component_id)
+            presence.append(
+                (
+                    replace(
+                        component,
+                        collection_source_id=collection_source_id,
+                        source_record_id=record_id,
+                        evidence_method=method,
+                    ),
+                    scope,
+                )
+            )
+    # Every reported source record must be represented, once, by a retained
+    # component: equivalent duplicates count toward the component they merged
+    # into, so only genuinely unaccounted records fail the projection.
+    accounted = native_source_record_accounting(components)
     for scope, snapshot in snapshots_by_scope.items():
-        observed_count = len(observed_by_source.get(scope, set()))
-        if observed_count != snapshot.record_count:
+        if accounted.get(scope, 0) != snapshot.record_count:
             raise ValueError("native source snapshot record count mismatch")
-        if snapshot.collection_status in {"failed", "unsupported"} and observed_count:
+        if snapshot.collection_status in {"failed", "unsupported"} and observed_by_source.get(scope):
             raise ValueError("failed native source cannot report component presence")
 
     for snapshot in source_snapshots:
         _persist_source_snapshot(connection, snapshot)
-    for component in components:
-        if not component.collection_source_id:
-            continue
-        scope = (
-            component.site_id,
-            component.asset_id,
-            component.source_id,
-            component.collection_source_id,
-        )
+    for source_component, scope in presence:
         _upsert_source_presence(
             connection,
-            component=component,
+            component=source_component,
             snapshot=snapshots_by_scope[scope],
         )
     removed = 0

@@ -400,29 +400,38 @@ operators must replace their temporary password at first sign-in.
    protected file.
 3. Enroll the consented lab machine through the agent ingress. The agent
    verifies the ingress certificate, so it must trust `lab-ca.crt`:
-   - On Linux, point `SSL_CERT_FILE` at it for the agent process only.
-   - Go on Windows and macOS uses only the system store and ignores
-     `SSL_CERT_FILE`. Run the agent from a Linux container, or validate on
-     a Linux host. Never add the lab authority to the system store.
+   - On any platform, pass `--ca-file "$OAW_PRIVATE/tls/lab-ca.crt"` to
+     `enroll`, `check-in` and `submit`. The agent then trusts that CA for its
+     own hub connection only. Chain, validity and hostname are still
+     verified: use `https://localhost:18443`, the name on the edge
+     certificate. The file must hold only CA certificates. `--ca-file`
+     needs an enrolled credential and HTTPS; it is never used for legacy
+     unauthenticated routes.
+   - Go on Windows and macOS ignores `SSL_CERT_FILE`, so use `--ca-file`
+     there. On Linux, `SSL_CERT_FILE` for the agent process also works.
+   - Never add the lab authority to the system store.
 
    ```bash
-   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent enroll --server-url https://localhost:18443 \
+   go run ./cmd/oaw-agent enroll --server-url https://localhost:18443 --ca-file "$OAW_PRIVATE/tls/lab-ca.crt" \
      --enrollment-token-file <token file> --identity-file <state>/identity.json --credential-file <state>/credential.json
    ```
 
-4. Check in, collect and submit with the same trust:
+4. Check in, collect once and submit with the same trust. Collection needs no
+   network access:
 
    ```bash
-   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent check-in --server-url https://localhost:18443 \
+   go run ./cmd/oaw-agent check-in --server-url https://localhost:18443 --ca-file "$OAW_PRIVATE/tls/lab-ca.crt" \
      --identity-file <state>/identity.json --credential-file <state>/credential.json
-   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent collect --once --identity-file <state>/identity.json --output <state>/inventory.json
-   SSL_CERT_FILE="$OAW_PRIVATE/tls/lab-ca.crt" go run ./cmd/oaw-agent submit --file <state>/inventory.json --server-url https://localhost:18443 \
-     --credential-file <state>/credential.json
+   go run ./cmd/oaw-agent collect --once --identity-file <state>/identity.json --output <state>/inventory.json
+   go run ./cmd/oaw-agent submit --file <state>/inventory.json --server-url https://localhost:18443 \
+     --ca-file "$OAW_PRIVATE/tls/lab-ca.crt" --credential-file <state>/credential.json
    ```
 
-   The Windows helper `scripts/e2e/local_collect_submit.ps1` accepts
-   `-ServerUrl https://localhost:18443`. It needs a host that already trusts
-   the lab authority.
+   On Windows, `scripts/e2e/local_collect_submit.ps1 -ServerUrl https://localhost:18443
+   -IncludeCheckIn -IdentityFile <state>\identity.json -CredentialFile <state>\credential.json
+   -CaFile <private>\tls\lab-ca.crt` runs one on-demand check-in, collection
+   and submission with the same process-scoped trust. It installs nothing
+   and changes no Windows trust or proxy setting.
 
 ### 6. Stop and restart
 
