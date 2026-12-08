@@ -295,7 +295,8 @@ _RULE_KNOWN_EXPLOITED_CRITICAL_ASSET = DecisionRuleDefinition(
 )
 
 # Decision rules whose identifier reveals an operator-assigned importance.
-# Readers that must not learn importance (the AI Advisor) neutralize them.
+# Readers that must not learn importance (the AI Advisor) receive no decision
+# rule identifier at all.
 IMPORTANCE_DERIVED_DECISION_RULES = frozenset({_RULE_KNOWN_EXPLOITED_CRITICAL_ASSET.rule_id})
 
 

@@ -197,7 +197,8 @@ class Assets:
         self.requested.append(len(asset_ids))
         bounded = list(dict.fromkeys(asset_ids))[:500]
         return [
-            {"asset_id": asset_id, "site_id": site_id, "metadata": {}, "last_seen_at": NOW - timedelta(hours=2),
+            {"asset_id": asset_id, "site_id": site_id, "metadata": {}, "platform": "windows",
+             "last_seen_at": NOW - timedelta(hours=2), "updated_at": NOW - timedelta(hours=2),
              **self.overrides.get(asset_id, {})}
             for asset_id in bounded
             if asset_id not in self.missing
@@ -205,18 +206,27 @@ class Assets:
 
 
 class Advisories:
-    def __init__(self, missing=()):
+    """Advisory rows; ``extra`` adds affected entries for other products or platforms to every advisory."""
+
+    def __init__(self, missing=(), extra=()):
         self.missing = set(missing)
+        self.extra = list(extra)
 
     def list_advisories_for_matching(self, *, advisory_ids, limit):
-        return [
-            {"advisory_id": value, "affected_id": "aff_" + value[4:], "exact_versions": [],
-             "fixed_versions": ["2.49.1"],
-             "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": "2.49.1",
-                         "fixed_inclusive": False}]}
-            for value in advisory_ids
-            if value not in self.missing
-        ][:limit]
+        rows = []
+        for value in advisory_ids:
+            if value in self.missing:
+                continue
+            base = {"advisory_id": value, "affected_id": "aff_" + value[4:], "ecosystem": "generic",
+                    "vendor": "git-scm", "name": "git", "normalized_name": "git", "canonical_identifier": None,
+                    "architectures": [], "platforms": ["windows"], "exact_versions": [],
+                    "fixed_versions": ["2.49.1"],
+                    "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": "2.49.1",
+                                "fixed_inclusive": False}]}
+            rows.append(base)
+            rows.extend({**base, **updates, "affected_id": f"aff_extra_{index}_" + value[4:]}
+                        for index, updates in enumerate(self.extra))
+        return rows[:limit]
 
 
 def reader(decisions, *, matches=None, exposure=None, kev=None, assets=None, advisories=None, **options):
@@ -333,6 +343,9 @@ class TemporalBoundaryTests(unittest.TestCase):
             "asset without observation time": dict(
                 decisions=[decision(1)], assets=Assets({"asset-1": {"last_seen_at": None}})
             ),
+            "asset without server receipt time": dict(
+                decisions=[decision(1)], assets=Assets({"asset-1": {"updated_at": None}})
+            ),
             "catalog without activation time": dict(
                 decisions=[decision(1)], kev=Kev(revisions=[("2026.12.01", None, set())])
             ),
@@ -393,7 +406,45 @@ class AssetBatchTests(unittest.TestCase):
             reader(decisions, assets=newer).site_exposures(SITE, as_of=NOW - timedelta(minutes=30))
 
 
+class LateReceivedAssetStateTests(unittest.TestCase):
+    def test_asset_state_received_after_the_cutoff_is_rejected_whatever_its_observation_time(self) -> None:
+        # Observed before the cutoff, but the server only received it afterwards.
+        late = Assets({"asset-1": {"metadata": {"endpoint_security": False},
+                                   "last_seen_at": NOW - timedelta(hours=2),
+                                   "updated_at": NOW - timedelta(minutes=10)}})
+        cutoff = NOW - timedelta(minutes=30)
+        source = reader([decision(1)], assets=late)
+        with self.assertRaises(service.HistoricalSnapshotUnsupported):
+            source.finding_exposure(SITE, fid(1), as_of=cutoff)
+        with self.assertRaises(service.HistoricalSnapshotUnsupported):
+            source.site_exposures(SITE, as_of=cutoff)
+        controls = source.finding_exposure(SITE, fid(1), as_of=NOW)["temporal"]["inputs"]["controls"]
+        self.assertEqual(controls["recorded_at"], NOW - timedelta(minutes=10))
+        self.assertEqual(controls["observed_at"], NOW - timedelta(hours=2))
+        self.assertEqual(controls["received_at"], NOW - timedelta(minutes=10))
+
+
 class DeclaredCriteriaTests(unittest.TestCase):
+    def test_criteria_selection_does_not_use_the_winning_affected_id(self) -> None:
+        other_platform = {"platforms": ["linux"], "fixed_versions": ["2.48.9"]}
+        other_product = {"vendor": "other-vendor", "normalized_name": "git-helper", "fixed_versions": ["9.9.9"]}
+        advisories = Advisories(extra=[other_platform, other_product])
+        for winner in ("aff_" + f"{1:032x}", "aff_extra_0_" + f"{1:032x}", "aff_extra_1_" + f"{1:032x}"):
+            with self.subTest(winner=winner):
+                matches = Matches([match(1, affected_id=winner)])
+                item = reader([decision(1)], matches=matches, advisories=advisories).finding_exposure(
+                    SITE, fid(1), as_of=NOW)
+                criteria = item["applicability"]["declared_criteria"]
+                self.assertEqual(criteria["state"], "declared")
+                self.assertEqual(criteria["fixed_versions"], ["2.49.1"])
+
+    def test_two_eligible_entries_are_withheld_as_ambiguous(self) -> None:
+        advisories = Advisories(extra=[{"fixed_versions": ["2.49.2"]}])
+        item = reader([decision(1)], advisories=advisories).finding_exposure(SITE, fid(1), as_of=NOW)
+        self.assertEqual(item["applicability"]["declared_criteria"]["state"], "ambiguous")
+        self.assertEqual(item["applicability"]["declared_criteria"]["fixed_versions"], [])
+        self.assertIn("ADVISORY_CRITERIA_SELECTION_AMBIGUOUS", item["unknowns"])
+
     def test_declared_criteria_are_read_for_the_matched_affected_entry(self) -> None:
         item = reader([decision(1)]).finding_exposure(SITE, fid(1), as_of=NOW)
         criteria = item["applicability"]["declared_criteria"]

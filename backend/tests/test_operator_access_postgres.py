@@ -2531,7 +2531,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
     GIT_PUBLISHER = "The Git Development Community"
 
     @staticmethod
-    def synthetic_git_catalog():
+    def synthetic_git_catalog(affected: list[dict[str, Any]] | None = None):
         """Controlled synthetic advisory for git-scm/git. It is not a real vulnerability."""
 
         from app.advisory_catalog import parse_catalog_bytes
@@ -2547,10 +2547,10 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                 "summary": "Fictional range used only to exercise critical exposure decisions.",
                 "severity": "critical", "cvss": 9.1, "known_exploited": False,
                 "published_at": "2026-11-01T00:00:00Z", "modified_at": "2026-12-01T00:00:00Z",
-                "affected": [{"ecosystem": "generic", "name": "git", "vendor": "git-scm",
-                              "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True,
-                                          "fixed": "2.49.1", "fixed_inclusive": False}],
-                              "fixed_versions": ["2.49.1"]}],
+                "affected": affected or [{"ecosystem": "generic", "name": "git", "vendor": "git-scm",
+                                          "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True,
+                                                      "fixed": "2.49.1", "fixed_inclusive": False}],
+                                          "fixed_versions": ["2.49.1"]}],
                 "references": [{"type": "advisory",
                                 "url": "https://advisories.example.invalid/OAW-SYNTHETIC-2099-0001"}],
             }],
@@ -2599,6 +2599,241 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                                             "observed_at": now.isoformat(), "confidence": 0.9}]}]})
             acknowledgement = ingest(endpoint_envelope(payload=payload, context=context, received_at=now))
             main._run_canonical_inventory_evaluation(canonical_collection_id=acknowledgement.canonical_collection_id)
+
+    def reviewed_git_site(self, now: datetime, assets: dict[str, tuple[str, str]],
+                          affected: list[dict[str, Any]] | None = None) -> str:
+        """Reviewed Git mapping, the synthetic advisory and Windows Git on site-a; returns the mapping directory."""
+
+        import tempfile
+
+        from app.advisory_store import SqlAdvisoryStore
+
+        directory = tempfile.mkdtemp(prefix="oaw-product-mappings-")
+        self.addCleanup(lambda: [os.remove(os.path.join(directory, name)) for name in os.listdir(directory)]
+                        and os.rmdir(directory))
+        environment = patch.dict(os.environ, {
+            "OPENASSETWATCH_PRODUCT_MAPPINGS_PATH": self.write_product_mappings(directory)})
+        environment.start()
+        self.addCleanup(environment.stop)
+        catalog, checksum = self.synthetic_git_catalog(affected)
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
+        self.ingest_windows_software("site-a", now, assets)
+        return directory
+
+    def test_multi_entry_advisory_criteria_do_not_follow_the_entry_the_outcome_chose(self) -> None:
+        """Entries for other platforms and products: the real matcher's winning entry changes with the
+        outcome, the blinded criteria do not."""
+
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        def entry(platforms: list[str], fixed: str, *, vendor: str = "git-scm", name: str = "git") -> dict[str, Any]:
+            return {"ecosystem": "generic", "name": name, "vendor": vendor, "platforms": platforms,
+                    "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": fixed,
+                                "fixed_inclusive": False}], "fixed_versions": [fixed]}
+
+        affected = [entry(["windows"], "2.49.1"), entry(["linux"], "2.48.9"), entry(["darwin"], "2.48.8"),
+                    entry(["freebsd"], "2.48.7"), entry([], "9.9.9", vendor="other-vendor", name="git-helper")]
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+        directory = self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")}, affected)
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        expected = {"state": "declared", "exact_versions": [], "fixed_versions": ["2.49.1"],
+                    "ranges": [">=2.0.0, <2.49.1"], "complete": True}
+
+        def current() -> tuple[dict[str, Any], dict[str, Any]]:
+            match = SqlVulnerabilityStore().list_matches(site_id="site-a", limit=10)["items"][0]
+            item = next(entry for entry in self.body(rita, "/critical-exposures?site_id=site-a")["items"]
+                        if entry["applicability"]["match_id"] == match["match_id"])
+            return match, self.body(rita, f"/critical-exposures/{item['finding_id']}/evaluation-packet?blinded=true")
+
+        affected_match, affected_packet = current()
+        self.assertEqual(affected_match["match_status"], "affected")
+        self.write_product_mappings(directory, status="withdrawn", revision=2)
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a")
+        uncertain_match, uncertain_packet = current()
+        self.assertEqual(uncertain_match["match_status"], "identity-uncertain")
+        # The matcher's choice of entry follows the outcome ...
+        self.assertNotEqual(uncertain_match["affected_id"], affected_match["affected_id"])
+        # ... the declared criteria and the blinded field presence do not.
+        for packet in (affected_packet, uncertain_packet):
+            serialized = json.dumps(packet)
+            for foreign in ("2.48.9", "2.48.8", "2.48.7", "9.9.9", "git-helper"):
+                self.assertNotIn(foreign, serialized)
+        self.assertEqual(uncertain_packet["applicability"]["version_criteria"],
+                         affected_packet["applicability"]["version_criteria"])
+        self.assertEqual(affected_packet["applicability"]["version_criteria"], expected)
+
+        def presence(value: Any, prefix: str = "") -> set[str]:
+            if isinstance(value, dict):
+                return {path for key, item in value.items() for path in presence(item, f"{prefix}.{key}")}
+            return {prefix} if value not in (None, [], "") else set()
+
+        ignored = {".content_digest", ".software.identity_state", ".software.canonical_product"}
+        self.assertEqual(presence(affected_packet) - ignored, presence(uncertain_packet) - ignored)
+
+    def test_advisor_context_is_identical_for_ordinary_and_operator_critical_kev_assets(self) -> None:
+        """Paired KEV-linked assets: the critical-asset rule changes the band, and nothing else the Advisor sees."""
+
+        from pathlib import Path
+
+        from app import ai_advisor, main
+        from app.asset_importance_store import SqlAssetImportanceStore
+        from app.finding_service import evaluate_findings
+        from app.kev_catalog import canonical_kev_bytes, normalize_cisa_kev_catalog, parse_cisa_kev_bytes
+        from app.kev_store import import_kev_catalog
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+        self.reviewed_git_site(now, {"host-ordinary": (self.GIT_PUBLISHER, "2.49.0"),
+                                     "host-critical": (self.GIT_PUBLISHER, "2.49.0")})
+        fixture = Path(__file__).resolve().parent / "fixtures" / "cisa-kev" / "catalog-v1.json"
+        catalog = normalize_cisa_kev_catalog(parse_cisa_kev_bytes(fixture.read_bytes()))
+        with self.database_engine.begin() as connection:
+            connection.execute(text("INSERT INTO advisory_aliases (advisory_id, alias) "
+                                    "SELECT DISTINCT advisory_id, :cve FROM vulnerability_matches"),
+                               {"cve": catalog.records[0].cve_id})
+            import_kev_catalog(connection, catalog=catalog,
+                               checksum=hashlib.sha256(canonical_kev_bytes(catalog)).hexdigest(),
+                               imported_at=now, catalog_sequence=1, source_digest="c" * 64,
+                               provenance={"source": catalog.source.model_dump(mode="json")})
+        evaluate_findings(trigger_type="manual", requested_by="fixture", site_id="site-a")
+        SqlAssetImportanceStore().assign("site-a", "host-critical", importance="critical", reason="fixture",
+                                         actor="fixture", expected_revision=None, at=datetime.now(timezone.utc))
+        self.assertEqual(main._reevaluate_asset_decisions(site_id="site-a", asset_id="host-critical",
+                                                          actor="fixture"), "completed")
+        rules = {row["asset_id"]: row["decision_rule_id"] for row in self.rows(
+            "SELECT f.asset_id, d.decision_rule_id FROM finding_decisions d "
+            "JOIN findings f ON f.finding_id = d.finding_id "
+            "WHERE f.site_id = 'site-a' AND f.rule_id = 'vulnerable-component'")}
+        self.assertEqual(rules, {"host-ordinary": "vulnerability-known-exploited",
+                                 "host-critical": "vulnerability-known-exploited-critical-asset"})
+
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        items = {item["asset_id"]: item for item in self.body(rita, "/critical-exposures?site_id=site-a")["items"]}
+        self.assertEqual(set(items), {"host-ordinary", "host-critical"})
+        for item in items.values():
+            self.assertEqual(item["exploitation"]["active"]["state"], "reported-in-kev")
+
+        captured: list[dict[str, Any]] = []
+        generate = ai_advisor.DeterministicDemoProvider.generate
+
+        def recording(provider: Any, *, question: str, context: dict[str, Any]) -> Any:
+            captured.append(json.loads(json.dumps(context, default=str)))
+            return generate(provider, question=question, context=context)
+
+        replies: dict[str, Any] = {}
+        with patch.object(ai_advisor.DeterministicDemoProvider, "generate", recording):
+            for asset_id, item in sorted(items.items()):
+                reply = self.ask(rita, {"question": "Why does this finding matter?", "site_id": "site-a",
+                                        "finding_id": item["finding_id"]})
+                self.assertEqual(reply.status, 200, reply.body)
+                replies[asset_id] = {"context": captured[-1], "reply": reply.body}
+        self.assertEqual(len(captured), 2)
+
+        def normalized(asset_id: str) -> str:
+            item = items[asset_id]
+            serialized = json.dumps(replies[asset_id], sort_keys=True)
+            # Legitimately visible facts that differ by asset: identifiers, host names, times and the band.
+            for value, placeholder in ((item["finding_id"], "<finding>"),
+                                       (item["applicability"]["match_id"], "<match>"),
+                                       (item["software"]["component_id"], "<component>"), (asset_id, "<asset>")):
+                serialized = serialized.replace(value, placeholder)
+            for value in item["software"]["observation_evidence_ids"]:
+                serialized = serialized.replace(value, "<observation>")
+            band, urgency = item["decision"]["action_band"], item["decision"]["urgency"]
+            serialized = serialized.replace(f"ACTION_BAND_{band.upper().replace('-', '_')}", "<band-code>")
+            serialized = re.sub(rf"\b{re.escape(band)}\b", "<band>", serialized)
+            serialized = re.sub(rf"\b{re.escape(urgency)}\b", "<urgency>", serialized)
+            serialized = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?(\+00:00|Z)?", "<time>", serialized)
+            # Other server-issued identifiers (evidence, runs) are per asset by construction.
+            serialized = re.sub(r"\b[a-z]{2,8}_[0-9a-f]{16,64}\b", "<id>", serialized)
+            serialized = re.sub(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", "<uuid>",
+                                serialized)
+            # Evidence entries are ordered by their per-asset identifiers; citation order is asserted below.
+            value = json.loads(serialized)
+            for part in ("context", "reply"):
+                if isinstance(value[part].get("evidence"), list):
+                    value[part]["evidence"].sort(key=lambda entry: json.dumps(entry, sort_keys=True))
+            return json.dumps(value, sort_keys=True)
+
+        critical = json.dumps(replies["host-critical"]).lower()
+        for protected in ("critical-asset", "critical_asset", "importance", "restricted", "decision_rule_id"):
+            self.assertNotIn(protected, critical)
+        self.assertNotEqual(items["host-critical"]["decision"]["action_band"],
+                            items["host-ordinary"]["decision"]["action_band"])
+        self.maxDiff = None
+        self.assertEqual(normalized("host-critical"), normalized("host-ordinary"))
+        for asset_id, item in items.items():
+            view = replies[asset_id]["context"]["critical_exposure"]
+            self.assertEqual(view["decision"]["action_band"], item["decision"]["action_band"])
+            self.assertEqual(replies[asset_id]["reply"]["evidence"][0]["evidence_id"], f"finding:{item['finding_id']}")
+
+    def test_asset_state_received_after_a_cutoff_is_not_presented_as_that_cutoff(self) -> None:
+        """A delayed metadata change, observed before the cutoff and received after it, refuses the cutoff."""
+
+        from app.canonical_ingestion import endpoint_envelope, ingest
+        from app.endpoint_agent_contracts import EndpointInventoryRequest
+        from app.endpoint_agent_identity import authenticate_agent_request
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        observed = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30)
+        self.reviewed_git_site(observed, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        before = self.body(rita, "/critical-exposures?site_id=site-a")["items"][0]
+        finding_id = before["finding_id"]
+        decision_before = self.body(rita, f"/decisions/findings/{finding_id}")
+        match_before = SqlVulnerabilityStore().list_matches(site_id="site-a", limit=10)["items"][0]
+        cutoff = datetime.now(timezone.utc)
+        query = "as_of=" + cutoff.isoformat().replace("+", "%2B")
+        paths = (f"/critical-exposures?site_id=site-a&{query}", f"/critical-exposures/{finding_id}?{query}",
+                 f"/critical-exposures/{finding_id}/evaluation-packet?blinded=true&{query}")
+        for path in paths:
+            self.assertEqual(rita.call("GET", path).status, 200, path)
+        genuine = self.body(rita, paths[1])
+        self.assertEqual(genuine["temporal"]["conflicts"], [])
+        time.sleep(0.05)
+
+        # The same authenticated agent delivers a metadata change late: observed before the cutoff,
+        # received after it. Only the receipt is persisted; the decision and match are not re-evaluated.
+        late = (observed + timedelta(minutes=1)).isoformat()
+        context = authenticate_agent_request(provided_token=self.issue_agent_credential("site-a", platform="windows"))
+        payload = EndpointInventoryRequest.model_validate({
+            "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": "win-site-a-delayed",
+            "observed_at": late, "inventory_mode": "complete", "agent_version": "0.1.0",
+            "platform": "windows", "architecture": "amd64",
+            "software_sources": [{"source_id": "windows-uninstall-64", "platform": "windows", "status": "complete",
+                                  "observed_at": late, "record_count": 1, "truncated": False,
+                                  "limitations": ["machine-scope-only"]}],
+            "assets": [{"asset_id": "host-win-a", "hostname": "host-win-a.example.test",
+                        "os": "Fictional Windows 2", "platform": "windows", "architecture": "amd64",
+                        "management_capabilities": ["delayed-capability-report"],
+                        "components": [{"component_type": "application", "ecosystem": "generic", "name": "Git",
+                                        "version": "2.49.0", "vendor": self.GIT_PUBLISHER,
+                                        "package_manager": "windows-registry", "install_scope": "system",
+                                        "collection_source_id": "windows-uninstall-64",
+                                        "source_record_id": "Git_is1",
+                                        "evidence_method": "windows-uninstall-registry",
+                                        "observed_at": late, "confidence": 0.9}]}]})
+        ingest(endpoint_envelope(payload=payload, context=context, received_at=datetime.now(timezone.utc)))
+        stored = self.rows("SELECT metadata_json, observed_at, updated_at FROM control_tower_assets "
+                           "WHERE site_id = 'site-a' AND asset_id = 'host-win-a'")[0]
+        self.assertEqual(stored["metadata_json"].get("management_capabilities"), ["delayed-capability-report"])
+        self.assertLessEqual(stored["observed_at"], cutoff)
+        self.assertGreater(stored["updated_at"], cutoff)
+        self.assertEqual(self.body(rita, f"/decisions/findings/{finding_id}")["evaluated_at"],
+                         decision_before["evaluated_at"])
+        match_after = SqlVulnerabilityStore().list_matches(site_id="site-a", limit=10)["items"][0]
+        self.assertEqual((match_after["match_id"], match_after["evaluated_at"], match_after["match_status"]),
+                         (match_before["match_id"], match_before["evaluated_at"], match_before["match_status"]))
+
+        # The earlier cutoff is refused, never mixed; the current view carries the new receipt.
+        for path in paths:
+            reply = rita.call("GET", path)
+            self.assertEqual(reply.status, 409, (path, reply.body))
+        current = self.body(rita, f"/critical-exposures/{finding_id}")
+        self.assertGreater(datetime.fromisoformat(current["temporal"]["inputs"]["controls"]["received_at"]), cutoff)
 
     def test_critical_exposure_flows_from_reviewed_identity_to_advisor_and_export(self) -> None:
         """Observed Windows Git -> reviewed product -> applicability -> decision -> Advisor -> sanitized packet."""
@@ -2678,10 +2913,11 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(item["temporal"]["unverifiable"], [])
         self.assertEqual(item["temporal"]["historical_reconstruction"], "exposure-evidence-only")
         self.assertTrue(item["exposure"]["services_complete"])
-        # The declared advisory criteria, read for the matched affected entry.
+        # The declared advisory criteria of the entry selected by identity and platform.
         declared = {"state": "declared", "exact_versions": [], "fixed_versions": ["2.49.1"],
                     "ranges": [{"introduced": "2.0.0", "introduced_unbounded": False, "introduced_inclusive": True,
-                                "fixed": "2.49.1", "fixed_inclusive": False, "last_affected_inclusive": True}]}
+                                "fixed": "2.49.1", "fixed_inclusive": False, "last_affected_inclusive": True}],
+                    "complete": True}
         self.assertEqual(item["applicability"]["declared_criteria"], declared)
         # The protected decision read and the critical exposure view agree.
         decision = self.body(alice, f"/decisions/findings/{finding_id}")
@@ -2737,7 +2973,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertNotIn("status", blinded["applicability"])
         self.assertEqual(blinded["software"]["installed_version"], "2.49.0")
         criteria = {"state": "declared", "exact_versions": [], "fixed_versions": ["2.49.1"],
-                    "ranges": [">=2.0.0, <2.49.1"]}
+                    "ranges": [">=2.0.0, <2.49.1"], "complete": True}
         for packet in (first, blinded):
             self.assertEqual(packet["applicability"]["version_criteria"], criteria)
             self.assertNotIn("affected_range", packet["applicability"])

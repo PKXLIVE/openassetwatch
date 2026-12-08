@@ -28,11 +28,13 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Iterable, Mapping, Sequence
 
-from .decisions import IMPORTANCE_DERIVED_DECISION_RULES, band_rank
+from .advisory_catalog import MAX_EXACT_VERSIONS, MAX_FIXED_VERSIONS, MAX_RANGES
+from .component_intelligence import normalized_token, purl_identity
+from .decisions import band_rank
 from .exposure_evidence import DERIVATION_VERSION as EXPOSURE_DERIVATION_VERSION
 from .kev_catalog import normalize_cve
 from .product_identity import REVIEWED_PRODUCT_PREFIX
-from .vulnerability_matching import _range_description
+from .vulnerability_matching import _constraint_applies, _range_description
 
 
 SCHEMA_VERSION = "oaw.critical-exposure.v1"
@@ -56,7 +58,10 @@ _CONTROL_FIELDS = ("security_coverage", "coverage_status", "security_tooling_sta
 # Every permitted alias is checked before a negative; an advisory with more
 # CVE aliases than this can never be reported as absent from the catalog.
 MAX_CVE_ALIASES = 32
-MAX_DECLARED_VALUES = 32
+# Declared criteria are carried up to the catalog's own maxima; anything
+# beyond them is marked incomplete rather than silently dropped.
+_DECLARED_LIMITS = {"exact_versions": MAX_EXACT_VERSIONS, "fixed_versions": MAX_FIXED_VERSIONS, "ranges": MAX_RANGES}
+_CANDIDATE_PRODUCT_PREFIX = "reviewed-product-candidate:"
 # Inputs without history: the projection is only coherent when none was
 # recorded after the cutoff. Exposure evidence is read as of the cutoff.
 HISTORICAL_RECONSTRUCTION = "exposure-evidence-only"
@@ -124,6 +129,21 @@ def _configured_control(asset: Mapping[str, Any]) -> str:
     return "unknown"
 
 
+def _controls_time(asset: Mapping[str, Any] | None) -> dict[str, Any]:
+    """When the server held the asset state the controls are read from.
+
+    The sender's observation time can precede the server's receipt, so the
+    state counts as recorded only once both have passed: the later of the
+    two. Without either time it cannot be placed at all.
+    """
+
+    asset = asset or {}
+    observed = _moment(asset.get("last_seen_at") or asset.get("observed_at"))
+    received = _moment(asset.get("updated_at"))
+    recorded = None if received is None or observed is None else max(received, observed)
+    return {"recorded_at": recorded, "observed_at": observed, "received_at": received, "version": None}
+
+
 def _moment(value: Any) -> datetime | None:
     if isinstance(value, str):
         try:
@@ -158,24 +178,105 @@ def permitted_cve_aliases(match: Mapping[str, Any]) -> list[str]:
     return cve_aliases(match)[:MAX_CVE_ALIASES]
 
 
-def _declared(row: Mapping[str, Any] | None) -> dict[str, Any]:
-    """The version criteria the advisory declares for one affected entry.
+def _row_identity(match: Mapping[str, Any], row: Mapping[str, Any]) -> bool:
+    """Whether an affected entry names the product the match's identity basis names.
 
-    They come from the advisory record, never from the match, so they do not
-    vary with the applicability outcome.
+    The basis is the matched identifier (a reviewed or candidate product, or a
+    package identifier) or else the observed name and vendor. None of it
+    depends on which entry won or on the version comparison.
     """
 
-    if not isinstance(row, Mapping) or row.get("state") == "unavailable":
-        return {"state": "unavailable", "exact_versions": [], "fixed_versions": [], "ranges": []}
+    if normalized_token(match.get("ecosystem"), limit=40) != normalized_token(row.get("ecosystem"), limit=40):
+        return False
+    identifier = str(match.get("matched_identifier") or "")
+    row_purl = purl_identity(row.get("canonical_identifier"))
+    for prefix in (REVIEWED_PRODUCT_PREFIX, _CANDIDATE_PRODUCT_PREFIX):
+        if identifier.startswith(prefix):
+            vendor, _, product = identifier[len(prefix):].partition("@")[0].partition("/")
+            return (
+                not row_purl
+                and normalized_token(vendor, limit=160) == normalized_token(row.get("vendor"), limit=160) != ""
+                and normalized_token(product) == normalized_token(row.get("normalized_name"))
+            )
+    if identifier.startswith("pkg:"):
+        return bool(row_purl) and purl_identity(identifier) == row_purl
+    name = normalized_token(match.get("normalized_name") or match.get("component_name"))
+    row_vendor = normalized_token(row.get("vendor"), limit=160)
+    return (
+        bool(name)
+        and name == normalized_token(row.get("normalized_name"))
+        and (not row_vendor or row_vendor == normalized_token(match.get("vendor"), limit=160))
+    )
 
-    def values(key: str) -> list[str]:
+
+def select_declared_criteria(
+    match: Mapping[str, Any] | None, rows: Sequence[Mapping[str, Any]], *, asset_platform: Any
+) -> dict[str, Any]:
+    """The one affected entry of the match's advisory that applies to this software, chosen without the verdict.
+
+    An entry applies when it names the same product (see ``_row_identity``)
+    and its platform and architecture constraints admit the asset. An entry
+    whose constraint cannot be checked, because the platform or architecture
+    is not known, is undetermined. Exactly one applicable entry and none
+    undetermined gives its declared criteria; several, or any undetermined,
+    give ``ambiguous`` and the criteria are withheld; none gives
+    ``unavailable``. The entry the match chose is never consulted, because
+    that choice follows the match outcome.
+    """
+
+    if not match:
+        return {"state": "unavailable"}
+    advisory_id = str(match.get("advisory_id") or "")
+    eligible: list[Mapping[str, Any]] = []
+    undetermined = False
+    for row in rows:
+        if str(row.get("advisory_id") or "") != advisory_id or not _row_identity(match, row):
+            continue
+        applies = True
+        for actual, allowed in ((asset_platform, row.get("platforms")), (match.get("architecture"), row.get("architectures"))):
+            allowed = [str(value) for value in allowed] if isinstance(allowed, list) else []
+            if not allowed:
+                continue
+            if not normalized_token(actual, limit=80):
+                undetermined = True
+                applies = False
+            elif not _constraint_applies(actual, allowed):
+                applies = False
+        if applies:
+            eligible.append(row)
+    if len(eligible) == 1 and not undetermined:
+        return {**eligible[0], "state": "declared"}
+    if eligible or undetermined:
+        return {"state": "ambiguous"}
+    return {"state": "unavailable"}
+
+
+def _declared(row: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The version criteria the advisory declares for the selected affected entry.
+
+    They come from the advisory record, never from the match, so they do not
+    vary with the applicability outcome. Values are kept up to the catalog
+    maxima; ``complete`` is False when an entry holds more than that.
+    """
+
+    state = row.get("state") if isinstance(row, Mapping) else None
+    if not isinstance(row, Mapping) or state in {"unavailable", "ambiguous"}:
+        return {"state": state if state == "ambiguous" else "unavailable", "exact_versions": [],
+                "fixed_versions": [], "ranges": [], "complete": True}
+    complete = row.get("complete") is not False
+
+    def bounded(key: str) -> list[Any]:
+        nonlocal complete
         items = row.get(key)
-        return [str(value) for value in (items if isinstance(items, list) else []) if isinstance(value, str)][
-            :MAX_DECLARED_VALUES
-        ]
+        items = items if isinstance(items, list) else []
+        if len(items) > _DECLARED_LIMITS[key]:
+            complete = False
+        return items[: _DECLARED_LIMITS[key]]
 
+    exact = [str(value) for value in bounded("exact_versions") if isinstance(value, str)]
+    fixed = [str(value) for value in bounded("fixed_versions") if isinstance(value, str)]
     ranges = []
-    for item in (row.get("ranges") if isinstance(row.get("ranges"), list) else [])[:MAX_DECLARED_VALUES]:
+    for item in bounded("ranges"):
         if isinstance(item, Mapping):
             ranges.append(
                 {
@@ -187,12 +288,8 @@ def _declared(row: Mapping[str, Any] | None) -> dict[str, Any]:
                     if item.get(key) is not None
                 }
             )
-    return {
-        "state": "declared",
-        "exact_versions": values("exact_versions"),
-        "fixed_versions": values("fixed_versions"),
-        "ranges": ranges,
-    }
+    return {"state": "declared", "exact_versions": exact, "fixed_versions": fixed, "ranges": ranges,
+            "complete": complete}
 
 
 def _exploitation(
@@ -288,8 +385,12 @@ def project_exposure(
     match = match or {}
     unknowns: list[str] = []
     criteria = _declared(declared_criteria)
-    if criteria["state"] != "declared":
+    if criteria["state"] == "ambiguous":
+        unknowns.append("ADVISORY_CRITERIA_SELECTION_AMBIGUOUS")
+    elif criteria["state"] != "declared":
         unknowns.append("ADVISORY_VERSION_CRITERIA_UNAVAILABLE")
+    if not criteria["complete"]:
+        unknowns.append("ADVISORY_CRITERIA_INCOMPLETE")
 
     identity = _product_identity(match)
     if identity["state"] != "reviewed":
@@ -378,8 +479,7 @@ def project_exposure(
             "released_at": _moment(catalog.get("catalog_date_released")),
         },
         "exposure": {"recorded_at": None, "cutoff": as_of, "version": EXPOSURE_DERIVATION_VERSION},
-        "controls": {"recorded_at": _moment((asset or {}).get("last_seen_at") or (asset or {}).get("observed_at")),
-                     "version": None},
+        "controls": _controls_time(asset),
     }
     conflicts = sorted(
         name for name, value in inputs.items() if value["recorded_at"] is not None and value["recorded_at"] > as_of
@@ -695,6 +795,7 @@ def evaluation_packet(item: Mapping[str, Any], *, blinded: bool) -> dict[str, An
                 "exact_versions": exact,
                 "fixed_versions": fixed,
                 "ranges": ranges,
+                "complete": declared["complete"],
             },
             "advisory_source": safe("applicability.advisory_source", advisory["source"], "source"),
             "advisory_record": safe("applicability.advisory_record", advisory["source_record_id"], "record"),

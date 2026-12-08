@@ -100,7 +100,9 @@ def asset(**updates):
         "hostname": "alice-laptop.corp.example",
         "ip_address": "10.20.30.40",
         "metadata": {"security_coverage": "covered", "owner": "alice@example.com"},
+        "platform": "windows",
         "last_seen_at": AS_OF - timedelta(hours=2),
+        "updated_at": AS_OF - timedelta(hours=2),
     }
     value.update(updates)
     return value
@@ -516,8 +518,10 @@ class AdvisorIsolationTests(unittest.TestCase):
              "response": response.model_dump(mode="json")},
             default=str,
         ).lower()
-        for protected in ("critical-asset", "critical_asset", "importance"):
+        for protected in ("critical-asset", "critical_asset", "importance", "restricted", "decision_rule_id"):
             self.assertNotIn(protected, serialized)
+        # No rule identifier, sentinel or decision reason code is present for any rule.
+        self.assertEqual(set(view["decision"]), {"action_band", "urgency", "ruleset_version", "finding_rule_id"})
         # The authoritative band stays, and the selected finding is cited first.
         self.assertEqual(view["decision"]["action_band"], "act-now")
         self.assertIn("act-now", response.answer)
@@ -663,3 +667,161 @@ class KevAliasCoverageTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def affected_row(affected_id, **updates):
+    value = {
+        "advisory_id": "adv_" + "3" * 32, "affected_id": affected_id, "ecosystem": "generic",
+        "vendor": "git-scm", "name": "git", "normalized_name": "git", "canonical_identifier": None,
+        "architectures": [], "platforms": ["windows"], "exact_versions": [], "fixed_versions": ["2.49.1"],
+        "ranges": [{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": "2.49.1", "fixed_inclusive": False}],
+    }
+    value.update(updates)
+    return value
+
+
+MULTI_ROW_ADVISORY = [
+    affected_row("aff_windows"),
+    affected_row("aff_linux", platforms=["linux"], fixed_versions=["2.48.9"],
+                 ranges=[{"introduced": "2.0.0", "introduced_inclusive": True, "fixed": "2.48.9"}]),
+    affected_row("aff_helper", vendor="other-vendor", normalized_name="git-helper", platforms=[],
+                 fixed_versions=["9.9.9"], ranges=[{"introduced": "1.0.0", "fixed": "9.9.9"}]),
+]
+
+
+class DeclaredCriteriaSelectionTests(unittest.TestCase):
+    """The affected entry is chosen by identity and platform, never by the match outcome."""
+
+    OUTCOMES = {
+        "affected": {"installed_version": "2.49.0"},
+        "fixed": {"installed_version": "2.49.1", "affected_range": None, "fixed_version": None,
+                  "reason_codes": ["reviewed-product-mapping-match", "installed-version-fixed"]},
+        "version-unknown": {"installed_version": None, "affected_range": None, "fixed_version": None,
+                            "reason_codes": ["reviewed-product-mapping-match", "installed-version-missing"]},
+    }
+
+    def select(self, rows=MULTI_ROW_ADVISORY, platform="windows", **updates):
+        from app.critical_exposure import select_declared_criteria
+
+        return select_declared_criteria(match(**updates), rows, asset_platform=platform)
+
+    def test_blinded_packets_agree_across_outcomes_and_winning_entries(self) -> None:
+        packets = {}
+        for status, values in self.OUTCOMES.items():
+            for winner in ("aff_windows", "aff_linux", "aff_helper"):
+                selected = self.select(match_status=status, affected_id=winner, **values)
+                self.assertEqual(selected["state"], "declared")
+                self.assertEqual(selected["affected_id"], "aff_windows")
+                item = rank_exposures([project(match=match(match_status=status, affected_id=winner, **values),
+                                               declared_criteria=selected)])[0]
+                packets[(status, winner)] = evaluation_packet(item, blinded=True)
+        criteria = {key: packet["applicability"]["version_criteria"] for key, packet in packets.items()}
+        self.assertEqual(len({json.dumps(value, sort_keys=True) for value in criteria.values()}), 1)
+        self.assertEqual(next(iter(criteria.values()))["fixed_versions"], ["2.49.1"])
+        # Field presence may differ only where the installed version itself is absent.
+        presence = {key: set(present_paths(packet)) - {"software.installed_version"} for key, packet in packets.items()}
+        self.assertEqual(len({frozenset(value) for value in presence.values()}), 1)
+
+    def test_identity_paths_select_the_same_entry(self) -> None:
+        cases = {
+            "reviewed product": {},
+            "observed name and vendor": {"matched_identifier": None, "normalized_name": "git", "vendor": "git-scm"},
+        }
+        for name, updates in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.select(**updates)["affected_id"], "aff_windows")
+        rows = [affected_row("aff_purl", canonical_identifier="pkg:generic/git-scm/git", platforms=[]),
+                affected_row("aff_other_purl", canonical_identifier="pkg:generic/other/git", platforms=[])]
+        selected = self.select(rows=rows, matched_identifier="pkg:generic/git-scm/git@2.49.0")
+        self.assertEqual(selected["affected_id"], "aff_purl")
+
+    def test_ambiguous_or_undeterminable_selection_is_withheld(self) -> None:
+        duplicate = [*MULTI_ROW_ADVISORY, affected_row("aff_windows_again", fixed_versions=["2.49.2"])]
+        self.assertEqual(self.select(rows=duplicate)["state"], "ambiguous")
+        # Without a known asset platform the platform-specific entries cannot be told apart.
+        self.assertEqual(self.select(platform=None)["state"], "ambiguous")
+        # An architecture constraint the match cannot establish is not guessed.
+        constrained = [affected_row("aff_windows", architectures=["arm64"])]
+        self.assertEqual(self.select(rows=constrained, architecture=None)["state"], "ambiguous")
+        self.assertEqual(self.select(rows=constrained, architecture="amd64")["state"], "unavailable")
+        self.assertEqual(self.select(rows=constrained, architecture="arm64")["state"], "declared")
+        self.assertEqual(self.select(ecosystem="npm")["state"], "unavailable")
+        for blinded in (False, True):
+            with self.subTest(blinded=blinded):
+                item = rank_exposures([project(declared_criteria=self.select(rows=duplicate))])[0]
+                packet = evaluation_packet(item, blinded=blinded)
+                criteria = packet["applicability"]["version_criteria"]
+                self.assertEqual(criteria["state"], "ambiguous")
+                self.assertEqual((criteria["exact_versions"], criteria["fixed_versions"], criteria["ranges"]),
+                                 ([], [], []))
+                self.assertNotIn("2.49.2", json.dumps(packet))
+                self.assertIn("ADVISORY_CRITERIA_SELECTION_AMBIGUOUS", packet["unknowns"])
+                self.assertIsNone(packet["software"]["installed_version"])
+
+
+class CatalogMaximumCriteriaTests(unittest.TestCase):
+    """Every value the catalog accepts reaches the packet; anything beyond it is marked incomplete."""
+
+    def maximal(self, **updates):
+        value = {
+            "state": "declared",
+            "exact_versions": [f"3.0.{index}" for index in range(256)],
+            "fixed_versions": [f"4.{index}.0" for index in range(32)],
+            "ranges": [{"introduced": f"5.{index}.0", "introduced_inclusive": True, "fixed": f"5.{index}.9"}
+                       for index in range(32)],
+        }
+        value.update(updates)
+        return value
+
+    def test_positive_only_at_exact_entry_33_is_exported(self) -> None:
+        for blinded in (False, True):
+            with self.subTest(blinded=blinded):
+                item = rank_exposures([project(match=match(installed_version="3.0.32"),
+                                               declared_criteria=self.maximal())])[0]
+                packet = evaluation_packet(item, blinded=blinded)
+                criteria = packet["applicability"]["version_criteria"]
+                self.assertEqual(len(criteria["exact_versions"]), 256)
+                self.assertEqual(criteria["exact_versions"].index("3.0.32"), 32)
+                self.assertEqual(len(criteria["fixed_versions"]), 32)
+                self.assertEqual(len(criteria["ranges"]), 32)
+                self.assertTrue(criteria["complete"])
+                self.assertEqual(packet["software"]["installed_version"], "3.0.32")
+                self.assertIsNone(packet["software"]["installed_version_qualifier"])
+                self.assertNotIn("ADVISORY_CRITERIA_INCOMPLETE", packet["unknowns"])
+                content = {key: value for key, value in packet.items() if key != "content_digest"}
+                self.assertEqual(
+                    packet["content_digest"],
+                    hashlib.sha256(
+                        json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+                    ).hexdigest(),
+                )
+
+    def test_private_annotation_is_withheld_at_maximum_coverage(self) -> None:
+        item = rank_exposures([project(match=match(installed_version="3.0.32.4711"),
+                                       declared_criteria=self.maximal())])[0]
+        packet = evaluation_packet(item, blinded=True)
+        self.assertNotIn("4711", json.dumps(packet))
+        self.assertEqual(packet["software"]["installed_version"], "3.0.32")
+        self.assertEqual(packet["software"]["installed_version_qualifier"], "withheld")
+
+    def test_values_beyond_the_catalog_maximum_are_marked_incomplete(self) -> None:
+        oversized = self.maximal(exact_versions=[f"3.0.{index}" for index in range(257)])
+        item = rank_exposures([project(declared_criteria=oversized)])[0]
+        self.assertFalse(item["applicability"]["declared_criteria"]["complete"])
+        self.assertIn("ADVISORY_CRITERIA_INCOMPLETE", item["unknowns"])
+        packet = evaluation_packet(item, blinded=True)
+        self.assertFalse(packet["applicability"]["version_criteria"]["complete"])
+        self.assertEqual(len(packet["applicability"]["version_criteria"]["exact_versions"]), 256)
+        self.assertIn("ADVISORY_CRITERIA_INCOMPLETE", packet["unknowns"])
+
+
+class ControlsReceiptTimeTests(unittest.TestCase):
+    def test_controls_are_recorded_when_the_server_received_them(self) -> None:
+        late = asset(last_seen_at=AS_OF - timedelta(hours=2), updated_at=AS_OF + timedelta(minutes=5))
+        temporal = project(asset=late)["temporal"]
+        self.assertIn("controls", temporal["conflicts"])
+        self.assertEqual(temporal["inputs"]["controls"]["received_at"], AS_OF + timedelta(minutes=5))
+        missing = project(asset=asset(updated_at=None))["temporal"]
+        self.assertIn("controls", missing["unverifiable"])
+        self.assertEqual(project()["temporal"]["conflicts"], [])
+        self.assertEqual(project()["temporal"]["unverifiable"], [])

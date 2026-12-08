@@ -16,7 +16,6 @@ from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from .critical_exposure import IMPORTANCE_DERIVED_DECISION_RULES
 from .local_ai import (
     QUALIFICATION_FIXTURE_VERSION,
     QUALIFICATION_SUITE_VERSION,
@@ -2540,8 +2539,6 @@ def _json_default(value: Any) -> Any:
 
 _ADVISOR_CODE = re.compile(r"^[A-Z0-9_]{1,64}$")
 _RESTRICTED_CODE_PARTS = ("IMPORTANCE", "CRITICAL_ASSET")
-# Stands in for a decision rule identifier that would reveal restricted importance.
-RESTRICTED_DECISION_RULE = "restricted-decision-rule"
 
 
 def _advisor_codes(values: Any, limit: int = 24) -> list[str]:
@@ -2556,24 +2553,15 @@ def _advisor_codes(values: Any, limit: int = 24) -> list[str]:
     ][:limit]
 
 
-def _advisor_rule_id(value: Any) -> str | None:
-    """A decision rule identifier, neutralized when it is derived from importance."""
-
-    if not isinstance(value, str) or not value:
-        return None
-    if value in IMPORTANCE_DERIVED_DECISION_RULES:
-        return RESTRICTED_DECISION_RULE
-    return _text(value, limit=64) or None
-
-
 def _advisor_exposure_view(item: Mapping[str, Any]) -> dict[str, Any]:
     """The explicit field and value allowlist of a critical exposure item for the Advisor.
 
     Importance never reaches the Advisor: not the impact block, not importance
-    reason, basis or unknown codes, not a decision rule identifier derived from
-    importance, and not the priority rank, which orders items partly by
-    importance. The authoritative decision band, the
-    applicability evidence and the citation identifiers are kept.
+    basis or unknown codes, and not the priority rank, which orders items
+    partly by importance. No decision rule identifier or decision reason code
+    is included for any rule, so no rule, placeholder or reason reveals which
+    rule decided. The authoritative decision band, the applicability evidence
+    and the citation identifiers are kept.
     """
 
     def get(*path: str) -> Any:
@@ -2594,9 +2582,7 @@ def _advisor_exposure_view(item: Mapping[str, Any]) -> dict[str, Any]:
             "action_band": short("decision", "action_band", limit=32),
             "urgency": short("decision", "urgency", limit=32),
             "ruleset_version": short("decision", "ruleset_version", limit=64),
-            "decision_rule_id": _advisor_rule_id(get("decision", "decision_rule_id")),
             "finding_rule_id": short("decision", "finding_rule_id", limit=64),
-            "reason_codes": _advisor_codes(get("decision", "reason_codes")),
         },
         "software": {
             "component_id": short("software", "component_id", limit=40),

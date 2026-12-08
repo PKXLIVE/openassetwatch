@@ -23,6 +23,7 @@ from .critical_exposure import (
     permitted_cve_aliases,
     project_exposure,
     rank_exposures,
+    select_declared_criteria,
 )
 from .database import list_control_tower_assets
 
@@ -139,25 +140,22 @@ class CriticalExposureReader:
                     assets[str(asset["asset_id"])] = asset
         return assets
 
-    def _declared_criteria(self, matches: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-        """The advisory's declared version criteria for each match's affected entry, by affected ID.
+    def _advisory_rows(self, matches: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
+        """Every affected entry of each linked match's advisory, by advisory ID.
 
-        Advisory records are global reference data, not site data. An entry
-        that cannot be read is absent, and the projection reports it unavailable.
+        Advisory records are global reference data, not site data. An advisory
+        that cannot be read has no entries, and the projection reports its
+        criteria unavailable.
         """
 
         advisory_ids = sorted({str(item["advisory_id"]) for item in matches.values() if item.get("advisory_id")})
-        wanted = {str(item["affected_id"]) for item in matches.values() if item.get("affected_id")}
-        criteria: dict[str, dict[str, Any]] = {}
+        rows: dict[str, list[dict[str, Any]]] = {}
         for start in range(0, len(advisory_ids), _ADVISORY_CHUNK):
-            rows = self._advisories.list_advisories_for_matching(
+            for row in self._advisories.list_advisories_for_matching(
                 advisory_ids=advisory_ids[start : start + _ADVISORY_CHUNK], limit=_ADVISORY_ROWS
-            )
-            for row in rows:
-                affected_id = str(row.get("affected_id") or "")
-                if affected_id in wanted:
-                    criteria[affected_id] = row
-        return criteria
+            ):
+                rows.setdefault(str(row.get("advisory_id") or ""), []).append(row)
+        return rows
 
     def _service_exposures(self, site_id: str, asset_id: str, as_of: datetime) -> tuple[list[dict[str, Any]], bool]:
         """Up to the per-asset cap of service results, and whether that is every service."""
@@ -193,7 +191,7 @@ class CriticalExposureReader:
             ]
 
         matches = self._linked_matches(site_id, {value for finding in findings.values() for value in linked(finding)})
-        criteria = self._declared_criteria(matches)
+        advisory_rows = self._advisory_rows(matches)
         asset_ids = sorted({str(item["asset_id"]) for item in decisions if item.get("asset_id")})
         assets = self._assets(site_id, asset_ids)
         services = {asset_id: self._service_exposures(site_id, asset_id, as_of) for asset_id in asset_ids}
@@ -226,7 +224,11 @@ class CriticalExposureReader:
                 kev_catalog=kev_catalog,
                 kev_records=records,
                 as_of=as_of,
-                declared_criteria=criteria.get(str((match or {}).get("affected_id") or "")),
+                declared_criteria=select_declared_criteria(
+                    match,
+                    advisory_rows.get(str((match or {}).get("advisory_id") or ""), []),
+                    asset_platform=(assets.get(asset_id) or {}).get("platform"),
+                ),
             )
             temporal = item["temporal"]
             if explicit and (temporal["conflicts"] or temporal["unverifiable"]):
