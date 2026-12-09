@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from typing import Any, Sequence
 
 from .decision_store import DecisionReconcileResult, SqlDecisionStore
 from .finding_store import InMemoryFindingStore, ReconcileResult, SqlFindingStore
-from .findings import RULESET_VERSION, EvaluationSnapshot, FindingsConfig, evaluate_rules
+from .findings import RULESET_VERSION, EvaluationSnapshot, FindingsConfig, _dedupe_key, evaluate_rules
 from .risk import RiskConfig, calculate_risk
 from .verification_store import SqlVerificationStore, VerificationReconcileResult
 
@@ -18,6 +18,43 @@ LOGGER = logging.getLogger(__name__)
 MAX_EVALUATION_ASSETS = 50_000
 MAX_EVALUATION_SITES = 10_000
 MAX_EVALUATION_SENSORS = 20_000
+VULNERABILITY_RULE_IDS = ("vulnerable-component", "component-version-unavailable", "advisory-identity-uncertain")
+COMPONENT_VULNERABILITY_RULE_IDS = ("component-version-unavailable", "advisory-identity-uncertain")
+
+
+def _restrict_to_matches(
+    snapshot: EvaluationSnapshot,
+    *,
+    site_id: str,
+    assets: Sequence[dict[str, Any]],
+    match_ids: Sequence[str],
+) -> EvaluationSnapshot:
+    """Keep only the findings of the given pairs and of their components.
+
+    A targeted vulnerability run decides some pairs; it opens, updates or
+    resolves only their findings (and the component findings that depend on
+    them). Every other finding stays exactly as it is.
+    """
+
+    scoped = {str(value) for value in match_ids}
+    component_ids = {
+        str(match.get("component_id"))
+        for asset in assets
+        if str(asset.get("site_id") or "") == site_id
+        for match in (asset.get("vulnerability_matches") or [])
+        if isinstance(match, dict) and str(match.get("match_id")) in scoped and match.get("component_id")
+    }
+    allowed = {_dedupe_key("vulnerable-component", "asset", site_id, match_id) for match_id in scoped} | {
+        _dedupe_key(rule_id, "asset", site_id, component_id)
+        for rule_id in COMPONENT_VULNERABILITY_RULE_IDS
+        for component_id in component_ids
+    }
+    return replace(
+        snapshot,
+        candidates=tuple(candidate for candidate in snapshot.candidates if candidate.dedupe_key in allowed),
+        resolution_eligible=frozenset(),
+        resolution_eligible_dedupe_keys=frozenset(snapshot.resolution_eligible_dedupe_keys & allowed),
+    )
 
 
 @dataclass(frozen=True)
@@ -112,7 +149,21 @@ def evaluate_findings(
     sites: Sequence[dict[str, Any]] | None = None,
     sensors: Sequence[dict[str, Any]] | None = None,
     assets: Sequence[dict[str, Any]] | None = None,
+    match_scope: Sequence[str] | None = None,
 ) -> EvaluationResult:
+    """Evaluate findings, risk and decisions for a scope.
+
+    ``match_scope`` names the vulnerability pairs a targeted run decided:
+    only the vulnerability findings of those pairs (and of their
+    components) are opened, updated or resolved.
+    """
+
+    if match_scope is not None:
+        if not site_id or asset_id or sensor_id:
+            raise ValueError("a match-scoped evaluation is scoped to one site")
+        rule_ids = tuple(rule for rule in (rule_ids or VULNERABILITY_RULE_IDS) if rule in VULNERABILITY_RULE_IDS)
+        if not rule_ids:
+            raise ValueError("a match-scoped evaluation evaluates vulnerability rules only")
     if asset_id and not site_id:
         raise ValueError("asset-scoped evaluation requires site_id")
     if sensor_id and not site_id:
@@ -167,6 +218,8 @@ def evaluate_findings(
             asset_id=asset_id,
             sensor_id=sensor_id,
         )
+        if match_scope is not None:
+            snapshot = _restrict_to_matches(snapshot, site_id=str(site_id), assets=assets, match_ids=match_scope)
         lifecycle: ReconcileResult = resolved_store.reconcile(
             run_id=run_id,
             snapshot=snapshot,

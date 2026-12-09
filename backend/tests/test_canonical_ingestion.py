@@ -267,8 +267,14 @@ class CanonicalEvaluationTests(unittest.TestCase):
             ),
             patch.object(main, "set_canonical_evaluation_state") as set_state,
             patch.object(main, "evaluate_classifications") as classifications,
-            patch.object(main, "evaluate_vulnerabilities") as vulnerabilities,
+            patch.object(
+                main,
+                "evaluate_vulnerabilities",
+                side_effect=lambda **kwargs: SimpleNamespace(run_id=f"vrun_{kwargs['asset_id']}"),
+            ) as vulnerabilities,
             patch.object(main, "evaluate_findings") as findings,
+            patch.object(main, "record_finding_obligations") as obligations,
+            patch.object(main, "recover_finding_obligations_best_effort") as recovery,
         ):
             main._run_canonical_inventory_evaluation(
                 canonical_collection_id="col_" + "9" * 32,
@@ -278,6 +284,12 @@ class CanonicalEvaluationTests(unittest.TestCase):
             [call.kwargs["state"] for call in set_state.call_args_list],
             ["completed"],
         )
+        # Each asset's run owed the finding evaluation this function ran for it.
+        self.assertEqual(
+            [(list(call.args[0]), call.kwargs) for call in obligations.call_args_list],
+            [(["vrun_asset-a"], {"status": "completed"}), (["vrun_asset-b"], {"status": "completed"})],
+        )
+        recovery.assert_called_once_with(requested_by="canonical-ingestion")
         classifications.assert_called_once_with(
             trigger_type="canonical-inventory",
             requested_by="canonical-ingestion",

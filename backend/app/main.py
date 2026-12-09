@@ -257,6 +257,8 @@ from .vulnerability_contracts import (
 from .vulnerability_service import (
     evaluate_site_vulnerabilities_best_effort,
     evaluate_vulnerabilities,
+    record_finding_obligations,
+    recover_finding_obligations_best_effort,
 )
 from .vulnerability_store import SqlVulnerabilityStore
 from .kev_store import SqlKevStore
@@ -619,6 +621,8 @@ def _run_canonical_inventory_evaluation(
 ) -> None:
     """Run bounded deterministic work after canonical acceptance commits."""
 
+    # Runs whose finding evaluation this function owns and has not settled.
+    owed_runs: list[str] = []
     try:
         work = claim_canonical_evaluation_work(
             canonical_collection_id=canonical_collection_id
@@ -648,19 +652,24 @@ def _run_canonical_inventory_evaluation(
                 reevaluate_findings=False,
             )
             for asset_id in asset_ids:
-                evaluate_vulnerabilities(
+                vulnerability_run = evaluate_vulnerabilities(
                     trigger_type="canonical-inventory",
                     requested_by="canonical-ingestion",
                     site_id=site_id,
                     asset_id=asset_id,
                     update_findings=False,
                 )
+                owed_runs.append(str(vulnerability_run.run_id))
                 evaluate_findings(
                     trigger_type="canonical-inventory",
                     requested_by="canonical-ingestion",
                     site_id=site_id,
                     asset_id=asset_id,
                 )
+                # The asset's finding evaluation covers the pairs its run decided.
+                record_finding_obligations(list(owed_runs), status="completed")
+                owed_runs.clear()
+            recover_finding_obligations_best_effort(requested_by="canonical-ingestion")
         set_canonical_evaluation_state(
             canonical_collection_id=canonical_collection_id,
             state="completed",
@@ -670,6 +679,14 @@ def _run_canonical_inventory_evaluation(
             "canonical inventory evaluation failed safely: %s",
             type(exc).__name__,
         )
+        if owed_runs:
+            try:
+                record_finding_obligations(list(owed_runs), status="failed", error_code=type(exc).__name__)
+            except Exception as record_exc:  # noqa: BLE001 - never expose raw errors.
+                LOGGER.warning(
+                    "finding obligation failure could not be recorded safely: %s",
+                    type(record_exc).__name__,
+                )
         try:
             set_canonical_evaluation_state(
                 canonical_collection_id=canonical_collection_id,
@@ -2127,7 +2144,11 @@ def api_vulnerability_catalog_status(
 ):
     operator_read_held(request)
     try:
-        return _advisory_store().catalog_status()
+        status = dict(_advisory_store().catalog_status())
+        # Completed runs per finding obligation state, including failed and
+        # exhausted. The read is held, so operators cannot see it yet.
+        status["finding_obligations"] = _vulnerability_store().finding_obligation_counts()
+        return status
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load advisory catalog status") from exc
 

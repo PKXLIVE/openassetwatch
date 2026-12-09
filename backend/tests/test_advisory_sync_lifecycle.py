@@ -374,11 +374,66 @@ class AdvisoryLifecycleTests(unittest.TestCase):
         self.assertFalse(first["raise_finding_errors"])
         self.assertTrue(second["update_findings"])
         self.assertTrue(second["raise_finding_errors"])
+        # The final chunk settles the finding obligations of every chunk.
+        self.assertNotIn("finding_obligation_run_ids", first)
+        self.assertEqual(second.get("finding_obligation_run_ids"), (result["run_ids"][0],))
         self.assertEqual(result["details"]["chunk_count"], 2)
         # Every activated advisory is read with its revision, even one left without entries.
         self.assertEqual([heads for _, heads in rows.reads], [ids for ids, _ in rows.reads])
         self.assertEqual([ids for ids, _ in rows.reads],
                          [first["reconcile_advisory_ids"], second["reconcile_advisory_ids"]])
+
+
+    def test_a_failed_activation_records_the_obligations_of_its_applied_chunks(self) -> None:
+        """Pairs an earlier chunk applied are not decided again by a retry: their findings are owed."""
+
+        source = SimpleNamespace(name="OpenAssetWatch Synthetic Security Advisories")
+        current = SimpleNamespace(
+            source=source,
+            advisories=[SimpleNamespace(id=f"NEW-{index:05d}") for index in range(MAX_TARGETED_ADVISORIES)],
+        )
+        previous = SimpleNamespace(
+            source=source,
+            advisories=[SimpleNamespace(id=f"OLD-{index:05d}") for index in range(MAX_TARGETED_ADVISORIES)],
+        )
+        record_ids = sorted(
+            [item.id for item in current.advisories] + [item.id for item in previous.advisories]
+        )
+        store = Mock()
+        store.get_catalog.side_effect = [
+            {"catalog_bytes": b"current", "catalog_checksum": "current"},
+            {"catalog_bytes": b"previous", "catalog_checksum": "previous"},
+        ]
+
+        def evaluator(**kwargs):
+            if kwargs["update_findings"]:
+                raise RuntimeError("synthetic final chunk failure")
+            return SimpleNamespace(run_id="vrun_first", as_dict=lambda: {})
+
+        service = AdvisorySyncService.__new__(AdvisorySyncService)
+        service.store = store
+        service.advisory_store = _AdvisoryRows()
+        service.evaluator = evaluator
+        service.finding_obligations = Mock()
+        with (
+            patch("app.advisory_sync_service._parse_retained_catalog",
+                  side_effect=[(current, "current"), (previous, "previous")]),
+            patch("app.advisory_sync_service.changed_record_ids", return_value=record_ids),
+        ):
+            result = service._reevaluate_activation(
+                {
+                    "activation_id": "afact_" + "a" * 32,
+                    "action": "activate",
+                    "catalog_id": "afcat_" + "a" * 32,
+                    "previous_catalog_id": "afcat_" + "b" * 32,
+                },
+                actor="unit-test",
+            )
+
+        self.assertEqual((result["status"], result["run_ids"]), ("failed", ["vrun_first"]))
+        service.finding_obligations.assert_called_once_with(
+            ["vrun_first"], status="failed", error_code=result["error_code"]
+        )
 
 
 class AdvisorySyncApiTests(unittest.TestCase):

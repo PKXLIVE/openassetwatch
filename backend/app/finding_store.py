@@ -21,6 +21,8 @@ from .risk import AssetRiskScore, SiteRiskScore
 MAX_RECONCILE_RECORDS = 20_000
 MAX_FINDING_PAGE = 200
 FINDING_STATUSES = frozenset({"active", "acknowledged", "resolved", "suppressed"})
+# Citations of a KEV prioritization (see findings._vulnerability_evidence).
+_KEV_EVIDENCE_TYPES = frozenset({"kev-prioritization", "kev-prioritization-ransomware"})
 FINDING_SEVERITIES = frozenset({"critical", "high", "medium", "low", "informational"})
 
 FINDINGS_SCHEMA_SQL = (
@@ -380,6 +382,12 @@ class SqlFindingStore:
             existing_by_key = {str(row["dedupe_key"]): row for row in scoped}
             for candidate in snapshot.candidates:
                 previous = existing_by_key.get(candidate.dedupe_key)
+                # A condition not verified for the current revision never
+                # opens or reopens a finding: it only keeps an open one.
+                if not candidate.applicability_verified and (
+                    previous is None or previous["status"] == "resolved"
+                ):
+                    continue
                 write_result = connection.execute(
                     text(
                         """
@@ -390,7 +398,7 @@ class SqlFindingStore:
                             title, description, recommendation, severity, confidence,
                             status, evidence_observed_at, evidence_freshness,
                             first_seen_at, last_seen_at, evaluated_at,
-                            last_evaluation_run_id
+                            last_evaluation_run_id, evidence_state
                         )
                         VALUES (
                             :finding_id, :dedupe_key, :rule_id, :rule_version,
@@ -398,7 +406,8 @@ class SqlFindingStore:
                             :subject_type, :site_id, :asset_id, :sensor_id,
                             :title, :description, :recommendation, :severity, :confidence,
                             'active', :evidence_observed_at, :evidence_freshness,
-                            :evaluated_at, :evaluated_at, :evaluated_at, :run_id
+                            :evaluated_at, :evaluated_at, :evaluated_at, :run_id,
+                            :evidence_state
                         )
                         ON CONFLICT (dedupe_key) DO UPDATE SET
                             previous_rule_version = CASE
@@ -416,16 +425,29 @@ class SqlFindingStore:
                             category = EXCLUDED.category,
                             -- Content derived from unverified advisory
                             -- evidence never replaces committed content.
+                            -- Unknown exploitation keeps only what committed KEV
+                            -- citations derived: their title and recommendation.
                             title = CASE WHEN :preserve_committed
+                                THEN findings.title
+                                WHEN :keep_committed_exploitation AND findings.status <> 'resolved' AND EXISTS (
+                                    SELECT 1 FROM finding_evidence kept
+                                    WHERE kept.finding_id = findings.finding_id
+                                      AND kept.evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware'))
                                 THEN findings.title ELSE EXCLUDED.title END,
                             description = CASE WHEN :preserve_committed
                                 THEN findings.description ELSE EXCLUDED.description END,
                             recommendation = CASE WHEN :preserve_committed
+                                THEN findings.recommendation
+                                WHEN :keep_committed_exploitation AND findings.status <> 'resolved' AND EXISTS (
+                                    SELECT 1 FROM finding_evidence kept
+                                    WHERE kept.finding_id = findings.finding_id
+                                      AND kept.evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware'))
                                 THEN findings.recommendation ELSE EXCLUDED.recommendation END,
                             severity = CASE WHEN :preserve_committed
                                 THEN findings.severity ELSE EXCLUDED.severity END,
                             confidence = EXCLUDED.confidence,
                             status = CASE
+                                WHEN NOT :applicability_verified THEN findings.status
                                 WHEN findings.status = 'resolved' THEN 'active'
                                 WHEN findings.status = 'suppressed'
                                      AND findings.suppressed_until IS NOT NULL
@@ -433,6 +455,7 @@ class SqlFindingStore:
                                     THEN 'active'
                                 ELSE findings.status
                             END,
+                            evidence_state = EXCLUDED.evidence_state,
                             evidence_observed_at = EXCLUDED.evidence_observed_at,
                             evidence_freshness = EXCLUDED.evidence_freshness,
                             last_seen_at = :evaluated_at,
@@ -466,6 +489,9 @@ class SqlFindingStore:
                         "evaluated_at": evaluated_at,
                         "run_id": run_id,
                         "preserve_committed": bool(candidate.preserve_committed),
+                        "keep_committed_exploitation": bool(candidate.keep_committed_exploitation),
+                        "applicability_verified": bool(candidate.applicability_verified),
+                        "evidence_state": candidate.current_evidence_state,
                     },
                 )
                 if write_result.rowcount == 0:
@@ -478,13 +504,56 @@ class SqlFindingStore:
                     updated += 1
                 finding_id = finding_id_for_dedupe(candidate.dedupe_key)
                 if candidate.preserve_committed and previous is not None:
-                    # The committed citations stay with the committed content.
+                    # The committed citations stay with the committed content,
+                    # but exploitation evidence that is not current is never
+                    # presented as current: its freshness becomes unknown.
+                    if candidate.current_evidence_state != "verified":
+                        connection.execute(
+                            text(
+                                """
+                                UPDATE finding_evidence SET freshness = 'unknown'
+                                WHERE finding_id = :finding_id
+                                  AND evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware')
+                                  AND freshness <> 'unknown'
+                                """
+                            ),
+                            {"finding_id": finding_id},
+                        )
                     continue
+                # Never across a reopen: a new episode carries nothing of the previous one's KEV.
+                keep_kev = (
+                    candidate.keep_committed_exploitation
+                    and previous is not None
+                    and previous["status"] != "resolved"
+                )
+                if keep_kev:
+                    # Committed KEV citations stay, never presented as current;
+                    # every other citation follows the verified revision.
+                    connection.execute(
+                        text(
+                            """
+                            UPDATE finding_evidence SET freshness = 'unknown'
+                            WHERE finding_id = :finding_id
+                              AND evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware')
+                              AND freshness <> 'unknown'
+                            """
+                        ),
+                        {"finding_id": finding_id},
+                    )
                 connection.execute(
-                    text("DELETE FROM finding_evidence WHERE finding_id = :finding_id"),
+                    text(
+                        "DELETE FROM finding_evidence WHERE finding_id = :finding_id"
+                        + (
+                            " AND evidence_type NOT IN ('kev-prioritization', 'kev-prioritization-ransomware')"
+                            if keep_kev
+                            else ""
+                        )
+                    ),
                     {"finding_id": finding_id},
                 )
                 for evidence in candidate.evidence:
+                    if keep_kev and evidence.evidence_type in _KEV_EVIDENCE_TYPES:
+                        continue
                     connection.execute(
                         text(
                             """
@@ -535,6 +604,9 @@ class SqlFindingStore:
                         SET status = 'resolved',
                             resolved_at = :evaluated_at,
                             resolution_basis = 'fresh deterministic evidence no longer matches the rule',
+                            -- Only verified evidence resolves; a finding that records an
+                            -- evidence state records the one its resolution rests on.
+                            evidence_state = CASE WHEN evidence_state IS NULL THEN NULL ELSE 'verified' END,
                             evaluated_at = :evaluated_at,
                             last_evaluation_run_id = :run_id,
                             updated_at = :evaluated_at
@@ -1253,6 +1325,10 @@ class InMemoryFindingStore:
                 and previous["evaluated_at"] > evaluated_at
             ):
                 continue
+            # The same rule as the SQL store: an unverified condition never
+            # opens or reopens a finding.
+            if not candidate.applicability_verified and (previous is None or previous["status"] == "resolved"):
+                continue
             status = "active"
             reopen_count = 0
             first_seen_at = evaluated_at
@@ -1266,7 +1342,8 @@ class InMemoryFindingStore:
                     updated += 1
                     status = previous["status"]
                     if (
-                        status == "suppressed"
+                        candidate.applicability_verified
+                        and status == "suppressed"
                         and previous.get("suppressed_until") is not None
                         and previous["suppressed_until"] <= evaluated_at
                     ):
@@ -1298,13 +1375,44 @@ class InMemoryFindingStore:
             if previous is not None and previous["rule_version"] != candidate.rule_version:
                 previous_rule_version = previous["rule_version"]
                 rule_version_changed_at = evaluated_at
-            content = {key: value for key, value in candidate.__dict__.items() if key != "preserve_committed"}
+            content = {
+                key: value
+                for key, value in candidate.__dict__.items()
+                if key not in {"preserve_committed", "applicability_verified", "current_evidence_state",
+                               "keep_committed_exploitation"}
+            }
+            content["evidence_state"] = candidate.current_evidence_state
             evidence = [item.__dict__ for item in candidate.evidence]
             if candidate.preserve_committed and previous is not None:
                 # Content derived from unverified advisory evidence never
                 # replaces committed content or its citations.
                 content.update({key: previous[key] for key in ("title", "description", "recommendation", "severity")})
-                evidence = previous.get("evidence", [])
+                # The same rule as the SQL store: committed KEV citations are
+                # never presented as current while the evidence is not.
+                evidence = [
+                    {**item, "freshness": "unknown"}
+                    if candidate.current_evidence_state != "verified"
+                    and item.get("evidence_type") in _KEV_EVIDENCE_TYPES
+                    else item
+                    for item in previous.get("evidence", [])
+                ]
+            elif (
+                candidate.keep_committed_exploitation
+                and previous is not None
+                and previous["status"] != "resolved"
+            ):
+                # The same rule as the SQL store: committed KEV citations stay
+                # with unknown freshness, with their title and recommendation.
+                committed_kev = [
+                    {**item, "freshness": "unknown"}
+                    for item in previous.get("evidence", [])
+                    if item.get("evidence_type") in _KEV_EVIDENCE_TYPES
+                ]
+                if committed_kev:
+                    content.update({key: previous[key] for key in ("title", "recommendation")})
+                evidence = [
+                    item for item in evidence if item.get("evidence_type") not in _KEV_EVIDENCE_TYPES
+                ] + committed_kev
             self.findings[finding_id] = {
                 **content,
                 **administrative,
@@ -1358,6 +1466,8 @@ class InMemoryFindingStore:
                 resolution_basis="fresh deterministic evidence no longer matches the rule",
                 last_evaluation_run_id=run_id,
             )
+            if finding.get("evidence_state") is not None:
+                finding["evidence_state"] = "verified"
             resolved += 1
         return ReconcileResult(opened=opened, updated=updated, reopened=reopened, resolved=resolved)
 

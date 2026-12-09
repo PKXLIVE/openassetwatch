@@ -307,21 +307,26 @@ def advisory_evidence_state(match: Mapping[str, Any]) -> str:
     The shared rule for every consumer of a match row; the store applies its
     SQL form in the statement that reads the row, so filters, order and
     counts follow it too. ``verified`` needs a coherent evaluation record
-    naming the joined (current) revision and, unless the match already says
-    withdrawn, a current advisory; a record of another revision, or of an
+    naming the joined (current) revision and activation and, unless the
+    match already says withdrawn, a current advisory; a record of another
+    revision or activation (identical content activated again), or of an
     advisory withdrawn since, is ``pending-reevaluation``; no usable record
     is ``unavailable``. The joined revision is ``catalog_advisory_checksum``
-    when the row carries it, else ``advisory_checksum``.
+    and ``advisory_activation``: a row without them has no independent
+    current revision (the published checksum is the evaluated one) and is
+    ``unavailable``. A record from before activations were recorded (None)
+    counts as the first activation (0).
     """
 
     if not evaluation_record_coherent(match):
         return "unavailable"
-    catalog = (
-        match.get("catalog_advisory_checksum")
-        if "catalog_advisory_checksum" in match
-        else match.get("advisory_checksum")
-    )
-    if match.get("evaluated_advisory_checksum") != catalog:
+    if "catalog_advisory_checksum" not in match or "advisory_activation" not in match:
+        return "unavailable"
+    if match.get("evaluated_advisory_checksum") != match.get("catalog_advisory_checksum"):
+        return "pending-reevaluation"
+    evaluated_activation = match.get("evaluated_advisory_activation")
+    current_activation = match.get("advisory_activation")
+    if current_activation is None or (0 if evaluated_activation is None else evaluated_activation) != current_activation:
         return "pending-reevaluation"
     if match.get("advisory_current") is False and match.get("match_status") != "advisory-withdrawn":
         return "pending-reevaluation"
@@ -471,6 +476,20 @@ def _exploitation(
     consistent = None
     if state in {"reported-in-kev", "not-in-current-kev"}:
         consistent = (decision.get("exploitation_status") == "known-exploited") == (state == "reported-in-kev")
+        # The decision must also carry the listed records' ransomware state:
+        # a listed alias replaced by another with a different ransomware
+        # state is a pending reevaluation, not current agreement.
+        listed_records = [
+            record
+            for alias in aliases
+            if isinstance((record := records.get(alias)), Mapping) and record.get("kev_record_id")
+        ]
+        if consistent and state == "reported-in-kev" and all(
+            "ransomware_campaign_status" in record for record in listed_records
+        ):
+            listed_ransomware = any(record.get("ransomware_campaign_status") == "Known" for record in listed_records)
+            decided_ransomware = "EXPLOITATION_RANSOMWARE_KNOWN" in (decision.get("reason_codes") or ())
+            consistent = listed_ransomware == decided_ransomware
         if not consistent:
             codes.append("DECISION_REEVALUATION_PENDING")
     active = {

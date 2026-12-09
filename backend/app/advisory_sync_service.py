@@ -36,7 +36,7 @@ from .advisory_transport import (
     StagingSecurityError,
     read_single_link_file,
 )
-from .vulnerability_service import evaluate_vulnerabilities
+from .vulnerability_service import evaluate_vulnerabilities, record_finding_obligations
 from .finding_service import evaluate_findings
 from .kev_catalog import (
     KevCatalog,
@@ -176,6 +176,7 @@ class AdvisorySyncService:
         downloader: AdvisoryDownloader | None = None,
         staging: PrivateStagingArea | None = None,
         evaluator: Callable[..., Any] = evaluate_vulnerabilities,
+        finding_obligations: Callable[..., Any] = record_finding_obligations,
         advisory_store: SqlAdvisoryStore | None = None,
         clock: Callable[[], float] = time.monotonic,
         now: Callable[[], datetime] | None = None,
@@ -186,6 +187,7 @@ class AdvisorySyncService:
         self.downloader = downloader or AdvisoryDownloader()
         self.staging = staging or PrivateStagingArea()
         self.evaluator = evaluator
+        self.finding_obligations = finding_obligations
         self.advisory_store = advisory_store or SqlAdvisoryStore()
         self.clock = clock
         self.now = now or (lambda: datetime.now(timezone.utc))
@@ -701,6 +703,13 @@ class AdvisorySyncService:
                         reconcile_advisory_ids=chunk,
                         update_findings=final_chunk,
                         raise_finding_errors=final_chunk,
+                        # The final chunk evaluates the findings of the pairs
+                        # every chunk of this activation decided.
+                        **(
+                            {"finding_obligation_run_ids": tuple(run_ids)}
+                            if final_chunk and run_ids
+                            else {}
+                        ),
                     )
                     run_ids.append(str(evaluation.run_id))
                     chunk_details = evaluation.as_dict()
@@ -733,6 +742,14 @@ class AdvisorySyncService:
             return {"status": "completed", "run_ids": run_ids, "details": details}
         except Exception as exc:  # Catalog stays active; record a retryable degraded state.
             code, _ = _known_error(exc)
+            # Pairs the completed chunks applied are not decided again by a
+            # retry: the finding evaluation they owe is recorded as failed,
+            # for recovery.
+            if run_ids:
+                try:
+                    self.finding_obligations(list(run_ids), status="failed", error_code=code)
+                except Exception as record_exc:  # noqa: BLE001
+                    LOGGER.error("finding obligations could not be recorded safely: %s", type(record_exc).__name__)
             try:
                 self.store.mark_reevaluation(
                     activation_id,

@@ -99,6 +99,11 @@ def kev_match(*, ransomware_status: str = "Unknown", **updates) -> dict:
         },
     }
     value.update(updates)
+    # The joined (current) revision and activation the store reads with the
+    # row; by default the revision named by ``advisory_checksum``.
+    value.setdefault("catalog_advisory_checksum", value["advisory_checksum"])
+    value.setdefault("advisory_activation", 0)
+    value.setdefault("evaluated_advisory_activation", 0)
     return value
 
 

@@ -285,6 +285,13 @@ def import_catalog(
                     published_at = EXCLUDED.published_at,
                     modified_at = EXCLUDED.modified_at,
                     withdrawn_at = EXCLUDED.withdrawn_at,
+                    -- A new activation whenever the advisory was not current
+                    -- or its content changed: identical content activated
+                    -- again is never the activation an earlier run evaluated.
+                    activation = advisories.activation + CASE
+                        WHEN advisories.current = FALSE
+                             OR advisories.checksum <> EXCLUDED.checksum
+                            THEN 1 ELSE 0 END,
                     current = TRUE,
                     catalog_import_id = EXCLUDED.catalog_import_id,
                     checksum = EXCLUDED.checksum,
@@ -437,7 +444,7 @@ def import_catalog(
     stale_statement = text(
         """
         UPDATE advisories
-        SET current = FALSE, updated_at = NOW()
+        SET current = FALSE, activation = activation + 1, updated_at = NOW()
         WHERE LOWER(source) = LOWER(:source)
           AND current = TRUE
         """

@@ -2471,7 +2471,11 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                             for read in reads))
         self.assertTrue(any(read["row_count"] and read["site_values"] == ["site-a"] for read in reads))
         flat = [" ".join(statement.split()) for statement, _ in statements]
-        self.assertEqual([s for s in flat if "FROM kev_catalog_imports" in s and "COUNT(" in s], [])
+        # No catalog-wide count is read. A site-restricted vulnerability read (verified above) joins the
+        # active catalog for its own matches' KEV evidence in one snapshot; its window count is of its rows.
+        site_reads = {" ".join(read["statement"].split()) for read in reads}
+        self.assertEqual([s for s in flat if "FROM kev_catalog_imports" in s and "COUNT(" in s
+                          and s not in site_reads], [])
         self.assertNotIn("site-b", json.dumps(reply.body))
         self.assertNotIn("host-b", json.dumps(reply.body))
         # Permitted catalog freshness is kept; catalog-wide counts and import identity are not.
@@ -2520,8 +2524,12 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         flat = [" ".join(statement.split()) for statement, _ in statements]
         # Membership is one catalog-only statement per projection; it never touches site data.
         membership = [s for s in flat if "FROM kev_catalog_imports kci" in s and "kev_records kr" in s]
-        self.assertEqual(len(membership), 2, membership)
-        for statement in membership:
+        # Site reads that derive their own matches' KEV evidence in the same snapshot are restricted to the
+        # site (verified above); every other membership statement is catalog-only, one per projection.
+        site_reads = {" ".join(read["statement"].split()) for read in reads}
+        catalog_only = [s for s in membership if s not in site_reads]
+        self.assertEqual(len(catalog_only), 2, catalog_only)
+        for statement in catalog_only:
             self.assertNotRegex(statement, r"vulnerability_(priority_factors|matches)|control_tower_assets")
         self.assertEqual([s for s in flat if "FROM kev_records kr WHERE kr.active = TRUE" in s], [])
         self.assertNotIn("site-b", json.dumps([listing, detail]))
@@ -2582,6 +2590,8 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         from app.endpoint_agent_identity import authenticate_agent_request
 
         context = authenticate_agent_request(provided_token=self.issue_agent_credential(site, platform="windows"))
+        # Kept so a later inventory can come from the same authenticated source.
+        self.windows_agent_context = context
         for index, (asset_name, (publisher, version)) in enumerate(sorted(assets.items())):
             payload = EndpointInventoryRequest.model_validate({
                 "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": f"win-{site}-{index}",
@@ -3854,11 +3864,14 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual((state["match"]["match_status"], state["match"]["affected_range"],
                           state["match"]["fixed_version"]), ("not-affected", None, None))
         self.assertIsNotNone(state["match"]["resolved_at"])
+        # The removal names the revision current when it is applied (a removal holds for every revision); the
+        # entry details of the revision nobody evaluated are still not kept.
+        (current_checksum,) = self.rows("SELECT checksum FROM advisories WHERE source_record_id = :r", r=a)
         self.assertEqual([(row["current_status"], row["current_advisory_checksum"]) for row in state["history"]],
-                         [("not-affected", None)])
+                         [("not-affected", current_checksum["checksum"])])
         self.assertIsNone(state["history"][-1]["snapshot_json"]["fixed_version"])
 
-    def test_a_removal_decided_after_the_read_revision_was_replaced_records_no_revision(self) -> None:
+    def test_a_removal_decided_after_the_read_revision_was_replaced_records_the_current_revision(self) -> None:
         """Removal does not depend on the revision the run read; a superseded one is not recorded as deciding."""
 
         from app.vulnerability_service import evaluate_vulnerabilities
@@ -3897,8 +3910,11 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual((state["match"]["match_status"], state["match"]["affected_range"],
                           state["match"]["fixed_version"]), ("not-affected", None, None))
         self.assertEqual(state["history"][:-1], before["history"])
+        # A removal holds for every revision, so it is recorded against the revision current when it is applied
+        # (under the catalog lock): the replacement, never the superseded revision the run read.
         self.assertEqual((state["history"][-1]["current_status"], state["history"][-1]["current_advisory_checksum"]),
-                         ("not-affected", None))
+                         ("not-affected", replaced[0][a]))
+        self.assertNotEqual(replaced[0][a], before["history"][-1]["current_advisory_checksum"])
 
     def test_a_pair_is_decided_only_for_a_component_the_run_evaluated_or_that_was_removed(self) -> None:
         """A component the run did not read, and an active one without presence, are not removals."""
@@ -3995,6 +4011,19 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         kept = self.pair_state("site-a", a)
         self.assertEqual(kept["finding"], committed["finding"])
         self.assertEqual(kept["evidence"], committed["evidence"])
+        # It records why its evidence is not current, and its KEV citations are not presented as current.
+        self.assertEqual(self.rows("SELECT evidence_state FROM findings WHERE finding_id = :f", f=finding_id),
+                         [{"evidence_state": "advisory-pending-reevaluation"}])
+        freshness = self.rows("SELECT evidence_type, freshness FROM finding_evidence WHERE finding_id = :f "
+                              "ORDER BY evidence_ref", f=finding_id)
+        self.assertTrue(any(row["evidence_type"].startswith("kev-prioritization") for row in freshness))
+        for row in freshness:
+            if row["evidence_type"].startswith("kev-prioritization"):
+                self.assertEqual(row["freshness"], "unknown")
+        # The next evaluation of the current revision verifies it again.
+        self.reevaluate(a)
+        self.assertEqual(self.rows("SELECT evidence_state FROM findings WHERE finding_id = :f", f=finding_id),
+                         [{"evidence_state": "verified"}])
 
     def test_a_failed_run_changes_nothing_and_its_retry_applies_once(self) -> None:
         from app.vulnerability_service import evaluate_vulnerabilities
@@ -4335,7 +4364,8 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         routes = (pending, self.body(rita, "/vulnerabilities/assets/host-linux-a?site_id=site-a"),
                   self.body(rita, f"/vulnerabilities/advisories/{self.advisory_id(a)}"))
         serialized = json.dumps(routes)
-        for current in (new[a], "Replacement lifecycle record", "2.9.9", "13:31:17", "9.9"):
+        # Anchored on the serialized fields, so a generated timestamp (for example 03:42:39.95) never matches.
+        for current in (new[a], "Replacement lifecycle record", '"2.9.9"', '"2026-12-07T13:31:17', '"cvss": 9.9'):
             self.assertNotIn(current, serialized, current)
         for query in ("&severity=critical", "&severity=medium", "&known_exploited=true"):
             self.assertEqual(records(self.vulnerability_page(rita, query)), [], query)
@@ -4348,12 +4378,9 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         kept = self.pair_state("site-a", a)
         self.assertEqual(kept["finding"], committed["finding"])
         self.assertEqual(kept["evidence"], committed["evidence"])
-        # A finding first opened from unverified evidence carries no advisory-derived severity.
+        # Unverified evidence never opens a finding (no stale first insert); verified evidence does.
         evaluate_findings(trigger_type="manual", requested_by="unit-test", site_id="site-b")
-        opened = self.pair_state("site-b", a)["finding"][0]
-        self.assertEqual((opened["status"], opened["severity"]), ("active", "informational"))
-        self.assertIn("pending-reevaluation", opened["description"])
-        self.assertNotIn("KEV", opened["title"])
+        self.assertEqual(self.pair_state("site-b", a)["finding"], [])
         self.assertEqual(self.pair_state("site-b", b)["finding"][0]["severity"], "high")
 
         # A match without an evaluation record (recorded before revisions were) is unavailable.
@@ -4474,6 +4501,992 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                 finally:
                     transaction.rollback()
                     connection.close()
+
+
+    # ------------------------------------------------- revision coherence
+
+    KEV_RANSOMWARE = "CVE-2099-10001"
+    KEV_LISTED = "CVE-2099-10002"
+    KEV_V2_ONLY = "CVE-2099-10004"
+
+    def kev_import(self, name: str, *, sequence: int) -> dict[str, Any]:
+        """Activate one controlled KEV fixture catalog (not real data)."""
+
+        from pathlib import Path
+
+        from app.kev_catalog import canonical_kev_bytes, normalize_cisa_kev_catalog, parse_cisa_kev_bytes
+        from app.kev_store import import_kev_catalog
+
+        fixture = Path(__file__).resolve().parent / "fixtures" / "cisa-kev" / name
+        catalog = normalize_cisa_kev_catalog(parse_cisa_kev_bytes(fixture.read_bytes()))
+        with self.database_engine.begin() as connection:
+            return import_kev_catalog(connection, catalog=catalog,
+                                      checksum=hashlib.sha256(canonical_kev_bytes(catalog)).hexdigest(),
+                                      imported_at=datetime.now(timezone.utc), catalog_sequence=sequence,
+                                      source_digest=f"{sequence:064x}",
+                                      provenance={"source": catalog.source.model_dump(mode="json")})
+
+    def match_view(self, site: str, record_id: str) -> dict[str, Any]:
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        (item,) = SqlVulnerabilityStore().list_matches(site_id=site, advisory_id=self.advisory_id(record_id),
+                                                       limit=10)["items"]
+        return item
+
+    def kev_view(self, site: str, record_id: str) -> tuple[str, list[str]]:
+        item = self.match_view(site, record_id)
+        return item["kev"]["status"], sorted(record["cve_id"] for record in item["kev"]["records"])
+
+    def current_factors(self, site: str, record_id: str) -> list[tuple[str, str]]:
+        return [(row["cve_id"], row["priority_status"]) for row in self.rows(
+            "SELECT vpf.cve_id, vpf.priority_status FROM vulnerability_priority_factors vpf "
+            "JOIN vulnerability_matches vm ON vm.match_id = vpf.match_id "
+            "JOIN advisories a ON a.advisory_id = vm.advisory_id "
+            "WHERE vm.site_id = :s AND a.source_record_id = :r AND vpf.current ORDER BY vpf.cve_id",
+            s=site, r=record_id)]
+
+    def kev_evidence_types(self, site: str, record_id: str) -> set[str]:
+        return {row["evidence_type"] for row in self.pair_state(site, record_id)["evidence"]
+                if row["evidence_type"].startswith("kev-")}
+
+    def reevaluate(self, record_id: str, **options: Any) -> Any:
+        from app.vulnerability_service import evaluate_vulnerabilities
+
+        return evaluate_vulnerabilities(trigger_type="manual", advisory_id=self.advisory_id(record_id),
+                                        raise_finding_errors=True, **options)
+
+    def findings_snapshot(self, where: str = "TRUE", **params: Any) -> list[dict[str, Any]]:
+        """Every column of the selected findings, with their citations, decisions and evidence history."""
+
+        findings = self.rows(f"SELECT * FROM findings WHERE {where} ORDER BY finding_id", **params)
+        ids = [row["finding_id"] for row in findings] or ["<none>"]
+        return [findings,
+                self.rows("SELECT * FROM finding_evidence WHERE finding_id = ANY(:ids) "
+                          "ORDER BY finding_id, evidence_ref", ids=ids),
+                self.rows("SELECT * FROM finding_decisions WHERE finding_id = ANY(:ids) ORDER BY finding_id",
+                          ids=ids),
+                self.rows("SELECT * FROM finding_resolution_evidence WHERE finding_id = ANY(:ids) "
+                          "ORDER BY finding_id, evidence_ref", ids=ids)]
+
+    def test_kev_evidence_follows_every_reevaluated_advisory_revision(self) -> None:
+        """Alias switch, removal and addition, then KEV rotation: positives, weights and citations follow."""
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a", "site-b",
+                             advisories=(self.lifecycle_advisory(a, aliases=[self.KEV_RANSOMWARE]), default_b))
+        self.kev_import("catalog-v1.json", sequence=1)
+        self.reevaluate(a)
+        sites = ("site-a", "site-b")
+        for site in sites:
+            self.assertEqual(self.kev_view(site, a), ("known_exploited_ransomware", [self.KEV_RANSOMWARE]))
+            self.assertEqual(self.current_factors(site, a), [(self.KEV_RANSOMWARE, "known_exploited_ransomware")])
+            self.assertEqual(self.kev_evidence_types(site, a), {"kev-prioritization-ransomware"})
+
+        def revise(aliases: list[str], status: str, cves: list[str], factors: list[tuple[str, str]],
+                   types: set[str]) -> None:
+            self.import_lifecycle_catalog(self.lifecycle_advisory(a, aliases=aliases), default_b)
+            # Until reevaluation nothing of either revision's exploitation is presented as current.
+            pending = self.match_view("site-a", a)
+            self.assertEqual((pending["advisory_evidence_state"], pending["kev"]["status"], pending["kev"]["records"]),
+                             ("pending-reevaluation", "advisory-evidence-unverified", []))
+            # The KEV reads (summary, records, factors) count no current KEV match from an unverified pair.
+            from app.kev_store import SqlKevStore
+
+            self.assertEqual(SqlKevStore().summary(site_id="site-a")["current"]["matches"], 0, aliases)
+            self.reevaluate(a)
+            for site in sites:
+                self.assertEqual(self.kev_view(site, a), (status, cves), (aliases, site))
+                self.assertEqual(self.current_factors(site, a), factors, (aliases, site))
+                self.assertEqual(self.kev_evidence_types(site, a), types, (aliases, site))
+
+        # Another listed CVE without ransomware evidence replaces the ransomware-linked one.
+        revise([self.KEV_LISTED], "known_exploited", [self.KEV_LISTED], [(self.KEV_LISTED, "known_exploited")],
+               {"kev-prioritization"})
+        revise([], "alias missing", [], [], set())
+        revise([self.KEV_V2_ONLY], "not_in_active_kev", [], [], set())
+        # The KEV catalog rotates; the advisory does not change.
+        rotation = self.kev_import("catalog-v2.json", sequence=2)
+        self.assertTrue({"site-a", "site-b"} <= set(rotation["affected_site_ids"]), rotation)
+        from app.finding_service import evaluate_findings
+
+        for site in rotation["affected_site_ids"]:
+            evaluate_findings(trigger_type="kev-catalog-activate", requested_by="unit-test", site_id=site,
+                              rule_ids=("vulnerable-component",))
+        for site in sites:
+            self.assertEqual(self.kev_view(site, a), ("known_exploited", [self.KEV_V2_ONLY]))
+            self.assertEqual(self.current_factors(site, a), [(self.KEV_V2_ONLY, "known_exploited")])
+            self.assertEqual(self.kev_evidence_types(site, a), {"kev-prioritization"})
+        # Every factor transition is audited, in order, for each site.
+        history = [(row["cve_id"], row["previous_current"], row["current_current"]) for row in self.rows(
+            "SELECT h.cve_id, h.previous_current, h.current_current FROM vulnerability_priority_factor_history h "
+            "JOIN vulnerability_matches vm ON vm.match_id = h.match_id WHERE vm.site_id = 'site-a' "
+            "AND vm.advisory_id = :a ORDER BY h.history_id", a=self.advisory_id(a))]
+        self.assertEqual(history, [(self.KEV_RANSOMWARE, None, True), (self.KEV_RANSOMWARE, True, False),
+                                   (self.KEV_LISTED, None, True), (self.KEV_LISTED, True, False),
+                                   (self.KEV_V2_ONLY, None, True)])
+
+    def test_without_a_kev_catalog_a_verified_revision_updates_its_finding_and_keeps_committed_kev(self) -> None:
+        """Exploitation unknown (no active KEV catalog) withholds KEV only; advisory content still updates."""
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a")
+        self.reevaluate(a)
+        self.assertEqual([f["severity"] for f in self.pair_state("site-a", a)["finding"]], ["medium"])
+        # No KEV catalog was ever activated: a verified revision raises severity and changes the fix.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="critical", cvss=9.8, fixed="9.1.0"),
+                                      default_b)
+        self.reevaluate(a)
+        (finding,) = self.pair_state("site-a", a)["finding"]
+        self.assertEqual((finding["status"], finding["severity"]), ("active", "critical"))
+        self.assertIn("9.1.0", finding["recommendation"])
+        from app.finding_store import finding_id_for_dedupe
+        from app.findings import _dedupe_key
+
+        finding_id = finding_id_for_dedupe(_dedupe_key("vulnerable-component", "asset", "site-a",
+                                                       self.match_view("site-a", a)["match_id"]))
+        self.assertEqual(self.rows("SELECT evidence_state FROM findings WHERE finding_id = :f", f=finding_id),
+                         [{"evidence_state": "exploitation-unavailable"}])
+        # A committed KEV prioritization is kept, but never presented as current, when the catalog goes away.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="critical", cvss=9.8, fixed="9.1.0",
+                                                              aliases=[self.KEV_LISTED]), default_b)
+        self.kev_import("catalog-v1.json", sequence=1)
+        self.reevaluate(a)
+        committed = self.pair_state("site-a", a)
+        self.assertEqual(self.kev_evidence_types("site-a", a), {"kev-prioritization"})
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE kev_catalog_imports SET active = FALSE"))
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="high", cvss=8.0, fixed="9.2.0",
+                                                              aliases=[self.KEV_LISTED]), default_b)
+        self.reevaluate(a)
+        kept = self.pair_state("site-a", a)
+        self.assertEqual(kept["finding"][0]["severity"], "high")
+        self.assertEqual((kept["finding"][0]["title"], kept["finding"][0]["recommendation"]),
+                         (committed["finding"][0]["title"], committed["finding"][0]["recommendation"]))
+        self.assertEqual(self.kev_evidence_types("site-a", a), {"kev-prioritization"})
+        freshness = {row["evidence_type"]: row["freshness"] for row in self.rows(
+            "SELECT evidence_type, freshness FROM finding_evidence WHERE finding_id = :f", f=finding_id)}
+        self.assertEqual(freshness["kev-prioritization"], "unknown")
+        # Resolved, then affected again while exploitation is still unknown: the new episode carries no KEV
+        # citation, title or recommendation from the previous one.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="high", cvss=8.0, fixed="1.2.0",
+                                                              aliases=[self.KEV_LISTED]), default_b)
+        self.reevaluate(a)
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["resolved"])
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="high", cvss=8.0, fixed="9.3.0",
+                                                              aliases=[self.KEV_LISTED]), default_b)
+        self.reevaluate(a)
+        (reopened,) = self.pair_state("site-a", a)["finding"]
+        self.assertEqual((reopened["status"], reopened["reopen_count"]), ("active", 1))
+        self.assertNotIn("KEV", reopened["title"])
+        self.assertIn("9.3.0", reopened["recommendation"])
+        self.assertEqual(self.kev_evidence_types("site-a", a), set())
+
+    def test_a_kev_rotation_during_an_advisory_reevaluation_leaves_coherent_exploitation_evidence(self) -> None:
+        """Two connections: the KEV catalog rotates after the advisory run read its inputs and before it writes."""
+
+        from app import vulnerability_store
+        from app.finding_service import evaluate_findings
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a", "site-b",
+                             advisories=(self.lifecycle_advisory(a, aliases=[self.KEV_LISTED]), default_b))
+        self.kev_import("catalog-v1.json", sequence=1)
+        self.reevaluate(a)
+        self.assertEqual(self.kev_view("site-a", a), ("known_exploited", [self.KEV_LISTED]))
+        # The replacement declares a CVE only the next KEV catalog lists.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, aliases=[self.KEV_V2_ONLY]), default_b)
+        read_done, rotation_done = threading.Event(), threading.Event()
+        original = vulnerability_store.SqlVulnerabilityStore.components_for_matching
+        errors: list[BaseException] = []
+
+        def paused(store: Any, **kwargs: Any) -> Any:
+            rows = original(store, **kwargs)
+            read_done.set()
+            rotation_done.wait(60)
+            return rows
+
+        def run() -> None:
+            try:
+                self.reevaluate(a)
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        with patch.object(vulnerability_store.SqlVulnerabilityStore, "components_for_matching", paused):
+            worker = threading.Thread(target=run)
+            worker.start()
+            self.assertTrue(read_done.wait(60))
+        rotation = self.kev_import("catalog-v2.json", sequence=2)
+        for site in rotation["affected_site_ids"]:
+            evaluate_findings(trigger_type="kev-catalog-activate", requested_by="unit-test", site_id=site,
+                              rule_ids=("vulnerable-component",))
+        rotation_done.set()
+        worker.join(60)
+        self.assertEqual(errors, [])
+        # Whatever the interleaving, every surface follows the current advisory revision and KEV catalog.
+        for site in ("site-a", "site-b"):
+            self.assertEqual(self.kev_view(site, a), ("known_exploited", [self.KEV_V2_ONLY]), site)
+            self.assertEqual(self.current_factors(site, a), [(self.KEV_V2_ONLY, "known_exploited")], site)
+            self.assertEqual(self.kev_evidence_types(site, a), {"kev-prioritization"}, site)
+            citations = json.dumps(self.findings_snapshot("site_id = :s", s=site), default=str)
+            self.assertNotIn(self.KEV_LISTED, citations, site)
+
+    def test_a_rolled_back_kev_catalog_and_its_unavailability_are_never_current_positives(self) -> None:
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a", advisories=(self.lifecycle_advisory(a, aliases=[self.KEV_LISTED]), default_b))
+        self.kev_import("catalog-v1.json", sequence=1)
+        self.reevaluate(a)
+        self.assertEqual(self.kev_view("site-a", a), ("known_exploited", [self.KEV_LISTED]))
+        # v2 no longer lists the CVE; rolling back to v1 lists it again.
+        self.kev_import("catalog-v2.json", sequence=2)
+        self.assertEqual(self.kev_view("site-a", a), ("not_in_active_kev", []))
+        self.assertEqual(self.current_factors("site-a", a), [])
+        self.kev_import("catalog-v1.json", sequence=3)
+        self.assertEqual(self.kev_view("site-a", a), ("known_exploited", [self.KEV_LISTED]))
+        # No active catalog: exploitation is unknown, never a clean negative.
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE kev_catalog_imports SET active = FALSE"))
+        self.assertEqual(self.kev_view("site-a", a), ("KEV data unavailable", []))
+        from app.kev_store import SqlKevStore
+
+        summary = SqlKevStore().summary(site_id="site-a")
+        self.assertEqual((summary["freshness"], summary["current"]), ("unavailable", None))
+
+    def test_every_activation_is_a_distinct_revision_identity(self) -> None:
+        """A run that read the advisory before its omission decides nothing, and a later activation verifies."""
+
+        from app.advisory_store import SqlAdvisoryStore
+        from app.vulnerability_service import evaluate_vulnerabilities
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        original = self.lifecycle_advisory(a)
+        self.lifecycle_sites("site-a", advisories=(original, default_b))
+        self.reevaluate(a)
+        advisory_id = self.advisory_id(a)
+        self.assertEqual(self.match_view("site-a", a)["advisory_evidence_state"], "verified")
+        # A run reads A while it is current; the catalog then omits A before the run's result is applied.
+        current_rows = SqlAdvisoryStore().list_advisories_for_matching(
+            advisory_ids=[advisory_id], revision_heads_for=[advisory_id], limit=1_000)
+        self.import_lifecycle_catalog(default_b)
+        before = self.pair_state("site-a", a)
+        evaluate_vulnerabilities(trigger_type="manual", advisory_rows=current_rows,
+                                 reconcile_advisory_ids=[advisory_id], raise_finding_errors=True)
+        self.assertEqual((self.pair_state("site-a", a)["match"], self.pair_state("site-a", a)["history"]),
+                         (before["match"], before["history"]))
+        self.assertEqual(self.match_view("site-a", a)["advisory_evidence_state"], "pending-reevaluation")
+        # The omission is decided (withdrawn); the delayed run's affected result still never replaces it.
+        self.reevaluate(a)
+        self.assertEqual(self.match_view("site-a", a)["match_status"], "advisory-withdrawn")
+        before = self.pair_state("site-a", a)
+        evaluate_vulnerabilities(trigger_type="manual", advisory_rows=current_rows,
+                                 reconcile_advisory_ids=[advisory_id], raise_finding_errors=True)
+        self.assertEqual((self.pair_state("site-a", a)["match"], self.pair_state("site-a", a)["history"]),
+                         (before["match"], before["history"]))
+        withdrawn = self.match_view("site-a", a)
+        self.assertEqual((withdrawn["match_status"], withdrawn["advisory_evidence_state"]),
+                         ("advisory-withdrawn", "verified"))
+
+    def test_identical_content_activated_again_without_an_evaluation_verifies_only_once_reevaluated(self) -> None:
+        """The same outcome, decided against a new activation, is recorded so the pair verifies again."""
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        original = self.lifecycle_advisory(a)
+        self.lifecycle_sites("site-a", advisories=(original, default_b))
+        self.reevaluate(a)
+        self.assertEqual(self.match_view("site-a", a)["advisory_evidence_state"], "verified")
+        # Omitted and activated again with no evaluation in between: the stored outcome is unchanged.
+        self.import_lifecycle_catalog(default_b)
+        self.import_lifecycle_catalog(original, default_b)
+        self.assertEqual(self.match_view("site-a", a)["advisory_evidence_state"], "pending-reevaluation")
+        history = self.pair_state("site-a", a)["history"]
+        self.reevaluate(a)
+        verified = self.match_view("site-a", a)
+        self.assertEqual((verified["match_status"], verified["advisory_evidence_state"]), ("affected", "verified"))
+        latest = self.pair_state("site-a", a)["history"]
+        self.assertEqual(len(latest), len(history) + 1)
+        self.assertEqual((latest[-1]["previous_status"], latest[-1]["current_status"]), ("affected", "affected"))
+
+    def test_omitting_a_withdrawn_advisory_is_a_new_activation_its_pair_must_be_decided_against(self) -> None:
+        """A withdrawal decided on the published revision does not verify the later omission of that advisory."""
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        withdrawn = {**self.lifecycle_advisory(a), "withdrawn_at": "2026-11-20T00:00:00Z"}
+        self.lifecycle_sites("site-a", advisories=(withdrawn, default_b))
+        self.reevaluate(a)
+        decided = self.match_view("site-a", a)
+        self.assertEqual((decided["match_status"], decided["advisory_evidence_state"]),
+                         ("advisory-withdrawn", "verified"))
+        (published,) = self.rows("SELECT activation FROM advisories WHERE source_record_id = :r", r=a)
+        self.assertEqual(self.pair_state("site-a", a)["history"][-1]["current_advisory_activation"],
+                         published["activation"])
+        # The catalog then omits it: a different activation from the one the withdrawal was decided against.
+        self.import_lifecycle_catalog(default_b)
+        self.assertEqual(self.match_view("site-a", a)["advisory_evidence_state"], "pending-reevaluation")
+        (omitted,) = self.rows("SELECT current, activation FROM advisories WHERE source_record_id = :r", r=a)
+        self.assertEqual((omitted["current"], omitted["activation"]), (False, published["activation"] + 1))
+        history = self.pair_state("site-a", a)["history"]
+        self.reevaluate(a)
+        reverified = self.match_view("site-a", a)
+        self.assertEqual((reverified["match_status"], reverified["advisory_evidence_state"]),
+                         ("advisory-withdrawn", "verified"))
+        latest = self.pair_state("site-a", a)["history"]
+        self.assertEqual(len(latest), len(history) + 1)
+        self.assertEqual((latest[-1]["previous_status"], latest[-1]["current_status"],
+                          latest[-1]["current_advisory_activation"]),
+                         ("advisory-withdrawn", "advisory-withdrawn", omitted["activation"]))
+
+    def test_a_withdrawal_takes_precedence_over_a_confirmed_removal(self) -> None:
+        """A withdrawn advisory's pair stays withdrawn when its component was also removed: never not-affected."""
+
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        a = self.LIFECYCLE_A
+        default_a, default_b = self.lifecycle_defaults()
+        self.import_lifecycle_catalog(default_a, default_b)
+        # Another, unaffected package stays installed, so the run reads the advisories.
+        self.ingest_linux_packages("site-a", datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30),
+                                   {self.FIXTURE_PACKAGE: "1.4.2", "oaw-unrelated-tool": "1.0.0"}, "lin-site-a-lc-wr")
+        before = self.pair_state("site-a", a)
+        self.assertEqual(before["match"]["match_status"], "affected")
+        # A complete inventory removed the component: removal is established on its own.
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE asset_components SET active = FALSE WHERE component_id = :c"),
+                               {"c": before["match"]["component_id"]})
+            connection.execute(text("UPDATE component_source_presence SET active = FALSE, not_observed_at = NOW() "
+                                    "WHERE component_id = :c"), {"c": before["match"]["component_id"]})
+        original_reconcile = SqlVulnerabilityStore.reconcile
+        omitted: list[dict[str, str]] = []
+
+        def omitting(store: Any, **kwargs: Any) -> int:
+            # The run read A while it was current; the catalog withdraws A before the run reconciles.
+            omitted.append(self.import_lifecycle_catalog(default_b))
+            return original_reconcile(store, **kwargs)
+
+        with patch.object(SqlVulnerabilityStore, "reconcile", omitting):
+            evaluate_vulnerabilities(trigger_type="manual", site_id="site-a", update_findings=False)
+        self.assertEqual(len(omitted), 1)
+        self.assertNotIn(a, omitted[0])
+
+        def assert_withdrawn() -> list[dict[str, Any]]:
+            state = self.pair_state("site-a", a)
+            view = self.match_view("site-a", a)
+            self.assertEqual((view["match_status"], view["reason_codes"], view["advisory_evidence_state"]),
+                             ("advisory-withdrawn", ["advisory-withdrawn-or-superseded"], "verified"))
+            # Every decision since the removal names the withdrawal; none relabels the pair as not affected.
+            later = state["history"][len(before["history"]):]
+            self.assertTrue(later)
+            self.assertEqual({row["current_status"] for row in later}, {"advisory-withdrawn"})
+            return state["history"]
+
+        decided = assert_withdrawn()
+        # A later run of the site, with the advisory still withdrawn and the component still removed, keeps it.
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a", update_findings=False)
+        self.assertEqual(assert_withdrawn(), decided)
+
+    def test_unverified_evidence_never_lifts_an_expired_suppression(self) -> None:
+        from app.finding_service import evaluate_findings
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a")
+        from app.finding_store import finding_id_for_dedupe
+        from app.findings import _dedupe_key
+
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        finding_id = finding_id_for_dedupe(_dedupe_key("vulnerable-component", "asset", "site-a",
+                                                       self.pair_state("site-a", a)["match"]["match_id"]))
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE findings SET status = 'suppressed', suppressed_until = NOW() - "
+                                    "INTERVAL '1 hour', suppression_reason = 'test' WHERE finding_id = :f"),
+                               {"f": finding_id})
+        # A replacement revision leaves the pair pending: the expired suppression is not lifted on that evidence.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="critical", cvss=9.4), default_b)
+        evaluate_findings(trigger_type="manual", requested_by="unit-test", site_id="site-a")
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["suppressed"])
+        # Once the revision is verified, the expired suppression ends as usual.
+        self.reevaluate(a)
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+
+    def test_reactivated_identical_advisory_content_is_pending_until_reevaluated(self) -> None:
+        """Omission, a withdrawal, then identical content again: no obsolete outcome reads or writes as verified."""
+
+        from app.advisory_store import SqlAdvisoryStore
+        from app.vulnerability_service import evaluate_vulnerabilities
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        original = self.lifecycle_advisory(a, aliases=[self.KEV_RANSOMWARE])
+        self.lifecycle_sites("site-a", advisories=(original, default_b))
+        self.kev_import("catalog-v1.json", sequence=1)
+        self.reevaluate(a)
+        advisory_id = self.advisory_id(a)
+        # The catalog omits A. A run reads A while it is omitted, and its result is delayed.
+        self.import_lifecycle_catalog(default_b)
+        omitted_rows = SqlAdvisoryStore().list_advisories_for_matching(
+            advisory_ids=[advisory_id], revision_heads_for=[advisory_id], limit=1_000)
+        self.reevaluate(a)
+        withdrawn = self.match_view("site-a", a)
+        self.assertEqual((withdrawn["match_status"], withdrawn["advisory_evidence_state"]),
+                         ("advisory-withdrawn", "verified"))
+        # Identical content is activated again: the withdrawal is no longer current evidence.
+        self.import_lifecycle_catalog(original, default_b)
+        restored = self.match_view("site-a", a)
+        self.assertEqual((restored["match_status"], restored["advisory_evidence_state"], restored["kev"]["records"]),
+                         ("advisory-withdrawn", "pending-reevaluation", []))
+        before = self.pair_state("site-a", a)
+        evaluate_vulnerabilities(trigger_type="manual", advisory_rows=omitted_rows,
+                                 reconcile_advisory_ids=[advisory_id], raise_finding_errors=True)
+        after = self.pair_state("site-a", a)
+        self.assertEqual((after["match"], after["history"]), (before["match"], before["history"]))
+        self.assertEqual(self.match_view("site-a", a)["advisory_evidence_state"], "pending-reevaluation")
+        # Reevaluating the reactivated revision restores the verified outcome and its exploitation evidence.
+        self.reevaluate(a)
+        current = self.match_view("site-a", a)
+        self.assertEqual((current["match_status"], current["advisory_evidence_state"]), ("affected", "verified"))
+        self.assertEqual(self.kev_view("site-a", a), ("known_exploited_ransomware", [self.KEV_RANSOMWARE]))
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+
+    def test_unverified_evidence_never_resolves_opens_or_reopens_a_finding(self) -> None:
+        from app.finding_service import evaluate_findings
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a")
+        # The fixed outcome is applied, but the finding evaluation after it did not run.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"), default_b)
+        self.reevaluate(a, update_findings=False)
+        self.assertEqual(self.match_view("site-a", a)["match_status"], "fixed")
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        # The advisory is replaced again before the finding is evaluated: the fixed outcome is pending.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0",
+                                                              title="Replacement record (not a real vulnerability)"),
+                                      default_b)
+        self.assertEqual(self.match_view("site-a", a)["advisory_evidence_state"], "pending-reevaluation")
+        evaluate_findings(trigger_type="manual", requested_by="unit-test", site_id="site-a")
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        # Verified evidence of the current revision resolves it.
+        self.reevaluate(a)
+        resolved = self.pair_state("site-a", a)["finding"]
+        self.assertEqual([f["status"] for f in resolved], ["resolved"])
+        # An affected outcome that is pending reopens nothing and keeps the first resolution.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5), default_b)
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE vulnerability_matches SET match_status = 'affected' "
+                                    "WHERE advisory_id = :a"), {"a": self.advisory_id(a)})
+        evaluate_findings(trigger_type="manual", requested_by="unit-test", site_id="site-a")
+        self.assertEqual(self.pair_state("site-a", a)["finding"], resolved)
+        # An unverified affected outcome without a committed finding opens none.
+        from app.database import list_control_tower_assets, list_sites
+        from app.finding_store import finding_id_for_dedupe
+        from app.findings import _dedupe_key
+
+        pending = dict(self.match_view("site-a", a), match_id="vmt_" + "9" * 32)
+        self.assertNotEqual(pending["advisory_evidence_state"], "verified")
+        assets = list_control_tower_assets(limit=100, site_id="site-a")
+        for asset in assets:
+            asset["vulnerability_matches"] = [pending] if asset["asset_id"] == pending["asset_id"] else []
+        evaluate_findings(trigger_type="manual", requested_by="unit-test", site_id="site-a",
+                          rule_ids=("vulnerable-component",), sites=list_sites(limit=10, site_id="site-a"),
+                          sensors=[], assets=assets)
+        fabricated = finding_id_for_dedupe(_dedupe_key("vulnerable-component", "asset", "site-a",
+                                                       pending["match_id"]))
+        self.assertEqual(self.rows("SELECT finding_id FROM findings WHERE finding_id = :f", f=fabricated), [])
+        self.assertEqual(self.pair_state("site-a", a)["finding"], resolved)
+
+    def test_a_full_rebuild_reconciles_pairs_its_advisories_no_longer_enumerate(self) -> None:
+        from app.vulnerability_service import evaluate_vulnerabilities
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a", "site-b")
+        checksums = self.import_lifecycle_catalog(
+            self.lifecycle_advisory(a, severity="medium", cvss=5.5, name="oaw-other-lib"), default_b)
+        evaluate_vulnerabilities(trigger_type="manual", raise_finding_errors=True)
+        for site in ("site-a", "site-b"):
+            state = self.pair_state(site, a)
+            self.assertEqual((state["match"]["match_status"], state["history"][-1]["current_advisory_checksum"]),
+                             ("not-affected", checksums[a]), site)
+            self.assertEqual(self.match_view(site, a)["advisory_evidence_state"], "verified")
+            self.assertEqual([f["status"] for f in state["finding"]], ["resolved"])
+
+    def test_targeted_runs_change_only_the_findings_of_the_pairs_they_decide(self) -> None:
+        a, b = self.LIFECYCLE_A, self.LIFECYCLE_B
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a", "site-b")
+        advisory_a, advisory_b = self.advisory_id(a), self.advisory_id(b)
+
+        def outside(advisory_ids: list[str], sites: list[str]) -> list[Any]:
+            """Every finding except those of the pairs the run decides."""
+
+            from app.finding_store import finding_id_for_dedupe
+            from app.findings import _dedupe_key
+
+            decided = [finding_id_for_dedupe(_dedupe_key("vulnerable-component", "asset", row["site_id"],
+                                                         row["match_id"]))
+                       for row in self.rows("SELECT site_id, match_id FROM vulnerability_matches "
+                                            "WHERE advisory_id = ANY(:a) AND site_id = ANY(:s)",
+                                            a=advisory_ids, s=sites)]
+            return self.findings_snapshot("NOT (finding_id = ANY(:x))", x=decided or ["<none>"])
+
+        # Advisory-only: A becomes fixed on both sites; nothing else moves.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"), default_b)
+        before = outside([advisory_a], ["site-a", "site-b"])
+        self.reevaluate(a)
+        self.assertEqual(outside([advisory_a], ["site-a", "site-b"]), before)
+        for site in ("site-a", "site-b"):
+            self.assertEqual([f["status"] for f in self.pair_state(site, a)["finding"]], ["resolved"])
+        # Component-only on site-a: A is affected again there; site-b and B stay byte for byte.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5), default_b)
+        (component,) = self.rows("SELECT component_id FROM asset_components WHERE site_id = 'site-a'")
+        before = outside([advisory_a, advisory_b], ["site-a"])
+        from app.vulnerability_service import evaluate_vulnerabilities
+
+        evaluate_vulnerabilities(trigger_type="manual", component_id=component["component_id"],
+                                 raise_finding_errors=True)
+        self.assertEqual(outside([advisory_a, advisory_b], ["site-a"]), before)
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        self.assertEqual([f["status"] for f in self.pair_state("site-b", a)["finding"]], ["resolved"])
+        # A is fixed on site-a but its finding evaluation was deferred, so A's verified fixed pair is eligible to
+        # resolve while its finding is still active. A run targeted at B decides only B's pairs: it never resolves
+        # A's finding, which belongs to a pair it did not decide.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"), default_b)
+        evaluate_vulnerabilities(trigger_type="manual", advisory_id=advisory_a, update_findings=False)
+        self.assertEqual(self.match_view("site-a", a)["match_status"], "fixed")
+        before = outside([advisory_b], ["site-a", "site-b"])
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"),
+                                      self.lifecycle_advisory(b, severity="low", cvss=3.1))
+        evaluate_vulnerabilities(trigger_type="manual", advisory_id=advisory_b, raise_finding_errors=True)
+        self.assertEqual(outside([advisory_b], ["site-a", "site-b"]), before)
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+
+    def test_finding_obligation_retries_are_bounded_and_abandoned_owned_work_is_recovered(self) -> None:
+        from app import vulnerability_service
+        from app.vulnerability_store import MAX_FINDING_OBLIGATION_ATTEMPTS, SqlVulnerabilityStore
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a")
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"), default_b)
+        store = SqlVulnerabilityStore()
+
+        def run(run_id: str) -> dict[str, Any]:
+            (row,) = self.rows("SELECT findings_status, findings_attempts FROM vulnerability_evaluation_runs "
+                               "WHERE run_id = :r", r=run_id)
+            return row
+
+        with patch("app.finding_service.evaluate_findings", side_effect=RuntimeError("permanent failure")):
+            failing = vulnerability_service.evaluate_vulnerabilities(trigger_type="manual",
+                                                                    advisory_id=self.advisory_id(a))
+            self.assertEqual(run(failing.run_id), {"findings_status": "failed", "findings_attempts": 1})
+            # A retry waits for the minimum interval: an obligation just tried is not claimed again.
+            self.assertEqual(store.outstanding_finding_obligations(), [])
+            # An owner records only the work it still owns (deferred); this failure counts no second attempt.
+            vulnerability_service.record_finding_obligations([failing.run_id], status="failed",
+                                                             error_code="RuntimeError")
+            self.assertEqual(run(failing.run_id)["findings_attempts"], 1)
+            # Once the interval has passed it is claimed, and the claim hides it from every other claimer
+            # until the interval passes again (the claim does not count an attempt).
+            with self.database_engine.begin() as connection:
+                connection.execute(text("UPDATE vulnerability_evaluation_runs SET findings_attempted_at = "
+                                        "findings_attempted_at - INTERVAL '2 minutes' WHERE run_id = :r"),
+                                   {"r": failing.run_id})
+            self.assertEqual(store.outstanding_finding_obligations(), [failing.run_id])
+            self.assertEqual(store.outstanding_finding_obligations(), [])
+            self.assertEqual(run(failing.run_id)["findings_attempts"], 1)
+            with patch("app.vulnerability_store.FINDING_OBLIGATION_RETRY_SECONDS", 0):
+                for attempt in range(2, MAX_FINDING_OBLIGATION_ATTEMPTS):
+                    self.assertEqual(vulnerability_service.recover_finding_obligations(requested_by="unit-test"),
+                                     {"recovered_run_ids": [], "failed_run_ids": [failing.run_id]})
+                    self.assertEqual(run(failing.run_id)["findings_attempts"], attempt)
+                # The last attempt exhausts it, loudly; it is never retried again.
+                with self.assertLogs("app.vulnerability_store", level="ERROR") as logged:
+                    vulnerability_service.recover_finding_obligations(requested_by="unit-test")
+                self.assertIn(failing.run_id, " ".join(logged.output))
+                self.assertEqual(store.outstanding_finding_obligations(), [])
+        self.assertEqual(run(failing.run_id), {"findings_status": "exhausted",
+                                               "findings_attempts": MAX_FINDING_OBLIGATION_ATTEMPTS})
+        self.assertEqual(store.finding_obligation_counts()["exhausted"], 1)
+        # Work a caller owned (deferred) and never recorded is recovered once its lease has passed.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="high", cvss=7.5), default_b)
+        owned = vulnerability_service.evaluate_vulnerabilities(trigger_type="manual", advisory_id=self.advisory_id(a),
+                                                               update_findings=False)
+        self.assertEqual(run(owned.run_id)["findings_status"], "deferred")
+        self.assertEqual(store.outstanding_finding_obligations(), [])
+        self.assertEqual(store.finding_obligation_counts()["deferred"], 1)
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE vulnerability_evaluation_runs SET findings_attempted_at = "
+                                    "findings_attempted_at - INTERVAL '1 hour' WHERE run_id = :r"),
+                               {"r": owned.run_id})
+        self.assertEqual(vulnerability_service.recover_finding_obligations(requested_by="unit-test"),
+                         {"recovered_run_ids": [owned.run_id], "failed_run_ids": []})
+        self.assertEqual(run(owned.run_id)["findings_status"], "completed")
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        # The owner's late record changes nothing it no longer owns.
+        vulnerability_service.record_finding_obligations([owned.run_id], status="failed", error_code="Late")
+        self.assertEqual(run(owned.run_id), {"findings_status": "completed", "findings_attempts": 0})
+
+    def test_a_finding_failure_after_applied_matches_is_a_durable_recoverable_obligation(self) -> None:
+        from app import vulnerability_service
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a")
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"), default_b)
+        with patch("app.finding_service.evaluate_findings", side_effect=RuntimeError("injected failure")):
+            result = vulnerability_service.evaluate_vulnerabilities(trigger_type="manual",
+                                                                   advisory_id=self.advisory_id(a))
+        self.assertEqual(self.rows("SELECT status, findings_status, findings_error_code "
+                                   "FROM vulnerability_evaluation_runs WHERE run_id = :r", r=result.run_id),
+                         [{"status": "completed", "findings_status": "failed", "findings_error_code": "RuntimeError"}])
+        self.assertEqual(self.match_view("site-a", a)["match_status"], "fixed")
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        # Once the minimum retry interval has passed (no wait in this test).
+        with patch("app.vulnerability_store.FINDING_OBLIGATION_RETRY_SECONDS", 0):
+            recovered = vulnerability_service.recover_finding_obligations(requested_by="unit-test")
+        self.assertEqual(recovered["recovered_run_ids"], [result.run_id])
+        self.assertEqual(self.rows("SELECT findings_status FROM vulnerability_evaluation_runs WHERE run_id = :r",
+                                   r=result.run_id), [{"findings_status": "completed"}])
+        resolved = self.pair_state("site-a", a)["finding"]
+        self.assertEqual([f["status"] for f in resolved], ["resolved"])
+        # Recovery is exactly once.
+        self.assertEqual(vulnerability_service.recover_finding_obligations(requested_by="unit-test")
+                         ["recovered_run_ids"], [])
+        self.assertEqual(self.pair_state("site-a", a)["finding"], resolved)
+
+    def test_ingestion_records_its_finding_obligations_and_a_failed_one_is_recovered(self) -> None:
+        """The ingestion owns its runs' finding evaluation, records it, and a failure is recovered."""
+
+        a = self.LIFECYCLE_A
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a))
+        earlier = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=40)
+
+        def inventory_runs() -> list[dict[str, Any]]:
+            return self.rows("SELECT run_id, findings_status, findings_error_code FROM vulnerability_evaluation_runs "
+                             "WHERE trigger_type = 'canonical-inventory' ORDER BY started_at, run_id")
+
+        with patch("app.main.evaluate_findings", side_effect=RuntimeError("injected finding failure")):
+            self.ingest_linux_packages("site-a", earlier, {self.FIXTURE_PACKAGE: "1.4.2"}, "lin-site-a-ob-0")
+        (failed,) = inventory_runs()
+        # The run applied its pair; the finding evaluation it owed is recorded as failed.
+        self.assertEqual((failed["findings_status"], failed["findings_error_code"]), ("failed", "RuntimeError"))
+        self.assertEqual(self.match_view("site-a", a)["match_status"], "affected")
+        # The next ingestion after the minimum retry interval (no wait in this test) settles its own
+        # obligation and recovers the failed one.
+        with patch("app.vulnerability_store.FINDING_OBLIGATION_RETRY_SECONDS", 0):
+            self.ingest_linux_packages("site-a", earlier + timedelta(minutes=10), {self.FIXTURE_PACKAGE: "1.4.2"},
+                                       "lin-site-a-ob-1")
+        runs = inventory_runs()
+        self.assertEqual(len(runs), 2)
+        # The new observation refreshes the pair, so the second run owes (and settles) its own evaluation;
+        # the failed run is settled by recovery, after one counted attempt.
+        self.assertEqual([run["findings_status"] for run in runs], ["completed", "completed"])
+        self.assertEqual(self.rows("SELECT findings_attempts FROM vulnerability_evaluation_runs WHERE run_id = :r",
+                                   r=failed["run_id"]), [{"findings_attempts": 1}])
+        self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
+        # No ingestion leaves an obligation deferred.
+        self.assertEqual(self.rows("SELECT run_id FROM vulnerability_evaluation_runs "
+                                   "WHERE findings_status = 'deferred'"), [])
+
+    def test_a_removed_component_is_not_affected_even_when_its_pair_came_from_a_reviewed_mapping(self) -> None:
+        """Removal by a complete inventory is affirmative evidence; a reviewed identity only loses identity."""
+
+        from app import main
+        from app.canonical_ingestion import endpoint_envelope, ingest
+        from app.endpoint_agent_contracts import EndpointInventoryRequest
+        from app.endpoint_agent_identity import authenticate_agent_request
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=5)
+        self.reviewed_git_site(now, {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+
+        def git_match() -> dict[str, Any]:
+            return {item["asset_id"]: item
+                    for item in SqlVulnerabilityStore().list_matches(site_id="site-a", limit=200)["items"]}["host-win-a"]
+
+        self.assertEqual(git_match()["match_status"], "affected")
+        self.assertTrue(git_match()["matched_identifier"].startswith("reviewed-product:"))
+        from app.finding_service import evaluate_findings
+        from app.finding_store import finding_id_for_dedupe
+        from app.findings import _dedupe_key
+
+        evaluate_findings(trigger_type="test", requested_by="unit-test", site_id="site-a",
+                          rule_ids=("vulnerable-component",))
+        finding_id = finding_id_for_dedupe(_dedupe_key("vulnerable-component", "asset", "site-a",
+                                                       git_match()["match_id"]))
+
+        def finding() -> list[dict[str, Any]]:
+            return self.rows("SELECT status, evidence_state FROM findings WHERE finding_id = :f", f=finding_id)
+
+        self.assertEqual([row["status"] for row in finding()], ["active"])
+        # A later complete inventory of the same source no longer reports Git.
+        later = now + timedelta(minutes=1)
+        # From the same source that reported it: only that source's complete inventory removes it.
+        context = self.windows_agent_context
+        payload = EndpointInventoryRequest.model_validate({
+            "schema_version": "oaw.endpoint-inventory.v1", "inventory_batch_id": "win-site-a-removed",
+            "observed_at": later.isoformat(), "inventory_mode": "complete", "agent_version": "0.1.0",
+            "platform": "windows", "architecture": "amd64",
+            "software_sources": [{"source_id": "windows-uninstall-64", "platform": "windows",
+                                  "status": "complete", "observed_at": later.isoformat(), "record_count": 0,
+                                  "truncated": False, "limitations": ["machine-scope-only"]}],
+            "assets": [{"asset_id": "host-win-a", "hostname": "host-win-a.example.test",
+                        "os": "Fictional Windows 1", "platform": "windows", "architecture": "amd64",
+                        "components": []}]})
+        acknowledgement = ingest(endpoint_envelope(payload=payload, context=context, received_at=later))
+        main._run_canonical_inventory_evaluation(canonical_collection_id=acknowledgement.canonical_collection_id)
+        removed = git_match()
+        self.assertEqual(removed["match_status"], "not-affected")
+        self.assertEqual(removed["reason_codes"], ["component-removed-by-complete-inventory"])
+        self.assertIsNotNone(removed["resolved_at"])
+        # The removal is verified evidence for the current revision, and it resolves the finding, even
+        # though the asset has no component left and the run read no advisory content.
+        self.assertEqual(removed["advisory_evidence_state"], "verified")
+        self.assertEqual(finding(), [{"status": "resolved", "evidence_state": "verified"}])
+        # As in the baseline, a removal the stale pass decides is an applicability change, never verified
+        # remediation (CTEM_REMEDIATION_VERIFICATION.md, Evidence consistency).
+        self.assertEqual(self.rows("SELECT resolution_basis FROM finding_resolution_evidence WHERE finding_id = :f",
+                                   f=finding_id), [{"resolution_basis": "applicability-not-affected"}])
+
+    def test_a_completion_failure_applies_no_match_and_the_retry_applies_once(self) -> None:
+        from app.vulnerability_service import evaluate_vulnerabilities
+
+        a, b = self.LIFECYCLE_A, self.LIFECYCLE_B
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a")
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"), default_b)
+        before = {record: self.pair_state("site-a", record) for record in (a, b)}
+        with self.database_engine.begin() as connection:
+            connection.execute(text(
+                "CREATE FUNCTION oaw_test_refuse_completion() RETURNS trigger LANGUAGE plpgsql AS "
+                "$$ BEGIN RAISE EXCEPTION 'injected completion failure'; END $$"))
+            connection.execute(text(
+                "CREATE TRIGGER oaw_test_refuse_completion BEFORE UPDATE ON vulnerability_evaluation_runs "
+                "FOR EACH ROW WHEN (NEW.status = 'completed') EXECUTE FUNCTION oaw_test_refuse_completion()"))
+        try:
+            with self.assertRaises(DBAPIError):
+                evaluate_vulnerabilities(trigger_type="manual", advisory_id=self.advisory_id(a))
+        finally:
+            with self.database_engine.begin() as connection:
+                connection.execute(text("DROP TRIGGER oaw_test_refuse_completion ON vulnerability_evaluation_runs"))
+                connection.execute(text("DROP FUNCTION oaw_test_refuse_completion()"))
+        self.assertEqual(self.rows("SELECT status FROM vulnerability_evaluation_runs ORDER BY started_at DESC LIMIT 1"),
+                         [{"status": "failed"}])
+        for record in (a, b):
+            self.assert_pair_intact(before[record], self.pair_state("site-a", record), record)
+        retry = self.reevaluate(a)
+        moved = self.pair_state("site-a", a)
+        self.assertEqual((len(moved["history"]), moved["history"][-1]["evaluation_run_id"],
+                          moved["history"][-1]["current_status"]),
+                         (len(before[a]["history"]) + 1, retry.run_id, "fixed"))
+
+    def test_a_first_match_is_never_written_from_a_superseded_component_observation(self) -> None:
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        a = self.LIFECYCLE_A
+        unrelated = self.lifecycle_advisory("OAW-SYNTHETIC-2099-0199", name="oaw-unrelated-lib")
+        def written(site: str) -> list[dict[str, Any]]:
+            return self.rows("SELECT vm.match_status, vm.installed_version, vm.last_run_id "
+                             "FROM vulnerability_matches vm JOIN advisories ad ON ad.advisory_id = vm.advisory_id "
+                             "WHERE vm.site_id = :s AND ad.source_record_id = :r", s=site, r=a)
+
+        earlier = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=40)
+        cases = (("site-a", "1.4.2", "3.1.0", "fixed"), ("site-b", "3.1.0", "1.4.2", "affected"))
+        for site, stale_version, current_version, expected in cases:
+            with self.subTest(site=site, stale=stale_version, current=current_version):
+                self.import_lifecycle_catalog(unrelated)
+                self.ingest_linux_packages(site, earlier, {self.FIXTURE_PACKAGE: stale_version}, f"lin-{site}-rc-0")
+                stale = SqlVulnerabilityStore().components_for_matching(site_id=site)
+                # A newer complete inventory supersedes the observation the run read.
+                self.ingest_linux_packages(site, earlier + timedelta(minutes=10),
+                                           {self.FIXTURE_PACKAGE: current_version}, f"lin-{site}-rc-1")
+                self.import_lifecycle_catalog(self.lifecycle_advisory(a), unrelated)
+                before = written(site)
+                fenced = evaluate_vulnerabilities(trigger_type="manual", site_id=site, components=stale,
+                                                  raise_finding_errors=True)
+                # The superseded observation decides nothing: the pair is exactly
+                # as the current observation left it (site A: no first match at all).
+                self.assertEqual(written(site), before)
+                self.assertNotIn(fenced.run_id, [row["last_run_id"] for row in written(site)])
+                if site == "site-a":
+                    self.assertEqual(before, [])
+                evaluate_vulnerabilities(trigger_type="manual", site_id=site, raise_finding_errors=True)
+                self.assertEqual(self.match_view(site, a)["match_status"], expected)
+        # A presence-only reobservation of the same version does not fence the run that read it.
+        stale = SqlVulnerabilityStore().components_for_matching(site_id="site-a")
+        self.ingest_linux_packages("site-a", earlier + timedelta(minutes=20), {self.FIXTURE_PACKAGE: "3.1.0"},
+                                   "lin-site-a-rc-2")
+        run = evaluate_vulnerabilities(trigger_type="manual", site_id="site-a", components=stale,
+                                       raise_finding_errors=True)
+        self.assertEqual(written("site-a"), [{"match_status": "fixed", "installed_version": "3.1.0",
+                                              "last_run_id": run.run_id}])
+
+    def test_a_concurrent_newer_observation_fences_a_run_that_read_the_older_one(self) -> None:
+        """Two connections: the inventory commits after the run read the component and before it writes."""
+
+        from app import vulnerability_store
+        from app.vulnerability_service import evaluate_vulnerabilities
+
+        a = self.LIFECYCLE_A
+        unrelated = self.lifecycle_advisory("OAW-SYNTHETIC-2099-0199", name="oaw-unrelated-lib")
+        self.import_lifecycle_catalog(unrelated)
+        earlier = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=40)
+        self.ingest_linux_packages("site-a", earlier, {self.FIXTURE_PACKAGE: "1.4.2"}, "lin-site-a-rc-c0")
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a), unrelated)
+        read_done, inventory_done = threading.Event(), threading.Event()
+        original = vulnerability_store.SqlVulnerabilityStore.components_for_matching
+        errors: list[BaseException] = []
+
+        def paused(store: Any, **kwargs: Any) -> Any:
+            rows = original(store, **kwargs)
+            read_done.set()
+            inventory_done.wait(60)
+            return rows
+
+        results: list[Any] = []
+
+        def run() -> None:
+            try:
+                results.append(evaluate_vulnerabilities(trigger_type="manual", site_id="site-a",
+                                                        raise_finding_errors=True, update_findings=False))
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        def pair() -> list[dict[str, Any]]:
+            return self.rows("SELECT vm.match_status, vm.installed_version, vm.last_run_id, vm.evaluated_at "
+                             "FROM vulnerability_matches vm JOIN advisories ad ON ad.advisory_id = vm.advisory_id "
+                             "WHERE vm.site_id = 'site-a' AND ad.source_record_id = :r", r=a)
+
+        before = pair()
+
+        with patch.object(vulnerability_store.SqlVulnerabilityStore, "components_for_matching", paused):
+            worker = threading.Thread(target=run)
+            worker.start()
+            self.assertTrue(read_done.wait(60))
+        # The run holds the 1.4.2 observation; the newer inventory is projected
+        # and commits, without its own post-ingestion vulnerability pass.
+        with patch("app.main.evaluate_vulnerabilities"):
+            self.ingest_linux_packages("site-a", earlier + timedelta(minutes=10), {self.FIXTURE_PACKAGE: "3.1.0"},
+                                       "lin-site-a-rc-c1")
+        inventory_done.set()
+        worker.join(60)
+        self.assertEqual(errors, [])
+        # The newer observation is committed.
+        self.assertEqual(
+            [row["normalized_version"] for row in self.rows(
+                "SELECT normalized_version FROM asset_components WHERE site_id = 'site-a' AND active "
+                "AND normalized_name = :n", n=self.FIXTURE_PACKAGE)],
+            ["3.1.0"])
+        # The run that read 1.4.2 wrote nothing: the pair is as it was before it.
+        self.assertEqual(pair(), before)
+        self.assertNotIn(results[0].run_id, [row["last_run_id"] for row in pair()])
+        # A run that reads the current observation decides it.
+        evaluate_vulnerabilities(trigger_type="manual", site_id="site-a", update_findings=False)
+        self.assertEqual([(row["match_status"], row["installed_version"]) for row in pair()], [("fixed", "3.1.0")])
+
+    def test_a_match_page_its_total_and_its_exploitation_evidence_come_from_one_snapshot(self) -> None:
+        from sqlalchemy import event
+
+        from app.database import get_engine
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        a, b = self.LIFECYCLE_A, self.LIFECYCLE_B
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a", advisories=(self.lifecycle_advisory(a, aliases=[self.KEV_RANSOMWARE]),
+                                                   default_b))
+        self.kev_import("catalog-v1.json", sequence=1)
+        self.reevaluate(a)
+        b_match = self.pair_state("site-a", b)["match"]["match_id"]
+        engine = get_engine()
+        fired: list[bool] = []
+
+        def interleave(connection: Any, cursor: Any, statement: str, *args: Any) -> None:
+            if fired or "FROM vulnerability_matches vm" not in statement:
+                return
+            fired.append(True)
+            # Another transaction commits a KEV deactivation and a removed match after the first read.
+            with self.database_engine.begin() as other:
+                other.execute(text("UPDATE kev_catalog_imports SET active = FALSE"))
+                other.execute(text("DELETE FROM vulnerability_priority_factors WHERE match_id = :m"), {"m": b_match})
+                other.execute(text("DELETE FROM vulnerability_matches WHERE match_id = :m"), {"m": b_match})
+
+        event.listen(engine, "after_cursor_execute", interleave)
+        try:
+            page = SqlVulnerabilityStore().list_matches(site_id="site-a", limit=10)
+        finally:
+            event.remove(engine, "after_cursor_execute", interleave)
+        self.assertEqual(fired, [True])
+        self.assertEqual((page["total"], len(page["items"])), (2, 2))
+        (item_a,) = [item for item in page["items"] if item["advisory_id"] == self.advisory_id(a)]
+        self.assertEqual(item_a["kev"]["status"], "known_exploited_ransomware")
+
+    def test_protected_reads_and_the_advisor_present_only_current_exploitation_evidence(self) -> None:
+        from app import ai_advisor
+
+        a = self.LIFECYCLE_A
+        _, default_b = self.lifecycle_defaults()
+        self.lifecycle_sites("site-a", "site-b",
+                             advisories=(self.lifecycle_advisory(a, aliases=[self.KEV_RANSOMWARE]), default_b))
+        self.kev_import("catalog-v1.json", sequence=1)
+        self.reevaluate(a)
+        admin = self.admin()
+        _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
+        finding_id = self.rows("SELECT finding_id FROM findings f WHERE f.site_id = 'site-a' AND "
+                               "f.rule_id = 'vulnerable-component' AND f.title LIKE 'KEV%'")[0]["finding_id"]
+
+        def exposure() -> dict[str, Any]:
+            items = self.body(rita, "/critical-exposures?site_id=site-a")["items"]
+            return next(item for item in items if item["finding_id"] == finding_id)
+
+        self.assertEqual(exposure()["exploitation"]["active"]["state"], "reported-in-kev")
+        site_b_before = self.findings_snapshot("site_id = 'site-b'")
+        # The alias is withdrawn from site A's advisory and reevaluated.
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a), default_b)
+        self.reevaluate(a)
+        item = exposure()
+        self.assertEqual(item["exploitation"]["active"]["state"], "unknown")
+        self.assertIn("ADVISORY_KEV_LINKAGE_MISSING", item["unknowns"])
+        self.assertNotIn("EXPLOITATION_REPORTED_IN_KEV", item["priority_basis"])
+        # The evidence export carries the same current exploitation evidence.
+        as_of = item["as_of"].replace("+", "%2B")
+        for blinded in ("false", "true"):
+            packet = self.body(rita, f"/critical-exposures/{finding_id}/evaluation-packet?as_of={as_of}"
+                                     f"&blinded={blinded}")
+            self.assertEqual((packet["exploitation"]["active"]["state"], packet["exploitation"]["active"]["evidence"]),
+                             ("unknown", []))
+            self.assertNotIn(self.KEV_RANSOMWARE, json.dumps(packet))
+        finding = self.body(rita, f"/findings/{finding_id}")
+        self.assertNotIn("kev", json.dumps(finding).lower())
+        captured: list[dict[str, Any]] = []
+        generate = ai_advisor.DeterministicDemoProvider.generate
+
+        def recording(provider: Any, *, question: str, context: dict[str, Any]) -> Any:
+            captured.append(json.loads(json.dumps(context, default=str)))
+            return generate(provider, question=question, context=context)
+
+        with patch.object(ai_advisor.DeterministicDemoProvider, "generate", recording):
+            reply = self.ask(rita, {"question": "Why does this finding matter?", "site_id": "site-a",
+                                    "finding_id": finding_id})
+        self.assertEqual(reply.status, 200, reply.body)
+        serialized = json.dumps({"context": captured[-1], "reply": reply.body})
+        # No stale exploitation evidence: not the CVE, its KEV evidence, the
+        # ransomware reason or the ransomware statement (fixed disclaimers
+        # that mention ransomware are not evidence).
+        for stale in (self.KEV_RANSOMWARE, "kev-prioritization", "EXPLOITATION_RANSOMWARE_KNOWN",
+                      "confirmed ransomware campaign use"):
+            self.assertNotIn(stale, serialized)
+        # Site B was reevaluated for the same advisory; nothing else of it changed.
+        self.assertEqual([f["status"] for f in self.pair_state("site-b", a)["finding"]], ["active"])
+        after_b = self.findings_snapshot("site_id = 'site-b' AND rule_id <> 'vulnerable-component'")
+        self.assertEqual(after_b[0], [row for row in site_b_before[0] if row["rule_id"] != "vulnerable-component"])
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ class VerificationPostgresTests(unittest.TestCase):
         with self.admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
         self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 11)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 12)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
             patch("app.database.ensure_database_schema"),
@@ -373,7 +373,8 @@ class VerificationPostgresTests(unittest.TestCase):
         page = SqlVulnerabilityStore().list_matches(site_id="site-a")
         listed = page["items"][0]
         internal = {"kev", "evaluated_advisory_checksum", "evaluated_status", "evaluated_version",
-                    "evaluation_recorded_at", "component_identity", "catalog_advisory_checksum"}
+                    "evaluation_recorded_at", "component_identity", "catalog_advisory_checksum",
+                    "advisory_activation", "evaluated_advisory_activation"}
         self.assertEqual(set(listed) - set(VulnerabilityMatchResponse.model_fields), internal)
         VulnerabilityMatchResponse.model_validate({key: value for key, value in listed.items() if key not in internal})
         from app.main import _published_vulnerability_page
@@ -692,6 +693,9 @@ class VerificationPostgresTests(unittest.TestCase):
         # The catalog holds the revision the matcher reads, as an activation leaves it.
         self._exec("UPDATE advisories SET checksum = :c WHERE advisory_id = :a",
                    c=affected["checksum"], a=ADVISORY_ID)
+        # And its activation, as every matching read returns it.
+        affected["activation"] = self._rows("SELECT activation FROM advisories WHERE advisory_id = :a",
+                                            a=ADVISORY_ID)[0]["activation"]
         evaluate_vulnerabilities(
             trigger_type="test", requested_by="unit-test", site_id="site-a", asset_id="asset-a",
             now=when, store=SqlVulnerabilityStore(), advisory_rows=[affected], update_findings=False,
@@ -797,6 +801,8 @@ class VerificationPostgresTests(unittest.TestCase):
             "UPDATE vulnerability_matches SET match_status = 'version-unknown', installed_version = NULL,"
             " reason_codes_json = '[\"installed-version-missing\"]'"
         )
+        # The evaluation record the store writes with that result.
+        self._record_evaluation(at(0))
         rules = ["component-version-unavailable"]
         evaluate_findings(trigger_type="test", requested_by="unit-test", now=at(0.5), store=self.findings,
                           decision_store=self.decisions, verification_store=self.verification, site_id="site-a",
@@ -883,6 +889,18 @@ class VerificationPostgresTests(unittest.TestCase):
                       :t, '["installed-version-in-affected-range"]', 'test', 'vrun_1')
             """,
             m=SECOND_MATCH_ID, c=COMPONENT_ID, a=SECOND_ADVISORY_ID, t=at(0),
+        )
+        (component,) = self._rows("SELECT * FROM asset_components WHERE component_id = :c", c=COMPONENT_ID)
+        self._exec(
+            """
+            INSERT INTO vulnerability_match_history (
+                match_id, site_id, asset_id, component_id, advisory_id, current_status, current_version,
+                current_advisory_checksum, snapshot_json, evaluated_at, evaluation_run_id
+            ) VALUES (:m, 'site-a', 'asset-a', :c, :a, 'affected', '1.2.0', :checksum,
+                      CAST(:snapshot AS JSONB), :t, 'vrun_1')
+            """,
+            m=SECOND_MATCH_ID, c=COMPONENT_ID, a=SECOND_ADVISORY_ID, checksum="e" * 64,
+            snapshot=json.dumps({"component_identity": identity_basis(component)}), t=at(0),
         )
         self._evaluate(at(0.5))
         items = self.findings.list_findings(site_id="site-a", rule_id="vulnerable-component")["items"]
