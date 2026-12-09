@@ -94,7 +94,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
     # ----------------------------------------------------------------- helpers
 
     def _migrate(self) -> None:
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 10)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 11)
         self._exec("INSERT INTO sites (site_id, name) VALUES ('site-a', 'Site A'), ('site-b', 'Site B')")
         self._asset("site-a", "asset-1")
         self._asset("site-b", "asset-1")
@@ -169,7 +169,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
         self._asset("site-a", "asset-1")
         before = self._rows("SELECT * FROM control_tower_assets ORDER BY asset_key")
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
-        self.assertEqual(upgraded.current_version, 10)
+        self.assertEqual(upgraded.current_version, 11)
         self.assertEqual(self._rows("SELECT * FROM control_tower_assets ORDER BY asset_key"), before)
         for table in ("exposure_evidence_subjects", "exposure_evidence", "exposure_evidence_events"):
             self.assertEqual(self._rows(f"SELECT COUNT(*) AS n FROM {table}")[0]["n"], 0)

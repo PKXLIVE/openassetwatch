@@ -55,7 +55,7 @@ class ExternalScopePostgresTests(unittest.TestCase):
         self.store = SqlExternalScopeStore()
 
     def _migrate(self) -> None:
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 10)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 11)
         self._exec("INSERT INTO sites (site_id, name) VALUES ('site-a', 'Site A'), ('site-b', 'Site B')")
 
     def tearDown(self) -> None:
@@ -118,7 +118,7 @@ class ExternalScopePostgresTests(unittest.TestCase):
         self._exec("INSERT INTO sites (site_id, name) VALUES ('site-a', 'Site A')")
         before = self._rows("SELECT * FROM sites ORDER BY site_id")
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
-        self.assertEqual(upgraded.current_version, 10)
+        self.assertEqual(upgraded.current_version, 11)
         self.assertEqual(self._rows("SELECT * FROM sites ORDER BY site_id"), before)
         for table in ("external_scopes", "external_scope_events"):
             self.assertEqual(self._rows(f"SELECT COUNT(*) AS n FROM {table}")[0]["n"], 0)

@@ -253,6 +253,8 @@ from .vulnerability_service import (
 )
 from .vulnerability_store import SqlVulnerabilityStore
 from .kev_store import SqlKevStore
+from .operator_access import OperatorAccessError
+from .operator_access_api import operator_access_error_response, router as operator_access_router
 from .schema_migrations import (
     SchemaMigrationError,
     ensure_schema_ready,
@@ -307,6 +309,11 @@ app = FastAPI(
     version="0.1.0",
     lifespan=application_lifespan,
 )
+app.add_exception_handler(OperatorAccessError, operator_access_error_response)
+# Registered as plain routes so app.routes stays a flat list of routes.
+for _route in operator_access_router.routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      response_model=_route.response_model, status_code=_route.status_code)
 
 
 class BoundedRequestBodyMiddleware:
@@ -329,6 +336,8 @@ class BoundedRequestBodyMiddleware:
     PREFIX_LIMITS = {
         "/api/v1/admin/advisory-feed": 16 << 10,
         "/api/v1/admin/advisory-catalog": 16 << 10,
+        "/api/v1/auth/": 16 << 10,
+        "/api/v1/admin/operators": 16 << 10,
     }
 
     def __init__(self, app: Any) -> None:
