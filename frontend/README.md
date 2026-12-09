@@ -30,10 +30,19 @@ selected scope. The header includes a labeled demonstration inbox and a local
 Account menu. The site selector provides display context for the full inventory
 response. Server-side tenant and site authorization is required before a shared
 deployment. The shell forwards neither browser credentials nor cookies.
+Protected reads link to Account when sign-in is required and to Access when
+permission is denied. The [operator integration guide](OPERATOR_INTEGRATION.md)
+summarizes the accepted contracts and checkpoint boundaries. The [deployment readiness guide](DEPLOYMENT_READINESS.md)
+describes the frontend readiness probe and the protected lab refresh sequence.
 
 The header theme toggle saves your choice in this browser. The dashboard follows
 your system color scheme until you choose a theme. The sidebar and favicon share
 the official PNG in `public/brand/`.
+
+Expand a section in the desktop sidebar to reach its operational workspaces.
+Use **Sections** in the compact rail or on a phone. The
+[workspace coverage matrix](WORKSPACE_COVERAGE.md) records connected reads,
+table interactions and the remaining backend contracts.
 
 ## Reusable panel families
 
@@ -115,6 +124,11 @@ responses and a fixed clock to check cutoff boundaries, empty enrollment versus
 no matching status, keyboard activation, modal focus and Back restoration.
 It captures console errors, browser log errors and uncaught page exceptions.
 This does not validate a real backend or authorized session.
+
+With the validation API running, use `node tests/workspaces.browser.mjs` to
+check nested navigation, live site-scoped collector records, search, selection
+and drawer focus at both widths. The test defaults to `demo-lab`. Set
+`OAW_TEST_SITE` to select another lab site with collector records.
 
 For manual review, run `node tests/panel-fixture.mjs` from `frontend` and open
 `http://127.0.0.1:3410`. Press Tab and Enter to open the **Open findings**
