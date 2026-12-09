@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Sequence
 
 from .decision_store import DecisionReconcileResult, SqlDecisionStore
+from .evaluation_limits import EvaluationLimitExceeded
 from .finding_store import InMemoryFindingStore, ReconcileResult, SqlFindingStore
 from .findings import RULESET_VERSION, EvaluationSnapshot, FindingsConfig, _dedupe_key, evaluate_rules
 from .risk import RiskConfig, calculate_risk
@@ -93,6 +94,7 @@ def _load_inputs(
     *,
     site_id: str | None,
     include_vulnerability_matches: bool,
+    visible_units: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     from .database import list_agent_enrollments, list_control_tower_assets, list_sites
 
@@ -106,17 +108,18 @@ def _load_inputs(
         site_id=site_id,
     )
     if len(sites) > MAX_EVALUATION_SITES:
-        raise ValueError("deterministic evaluation site limit exceeded")
+        raise EvaluationLimitExceeded("deterministic evaluation site limit exceeded")
     if len(sensors) > MAX_EVALUATION_SENSORS:
-        raise ValueError("deterministic evaluation sensor limit exceeded")
+        raise EvaluationLimitExceeded("deterministic evaluation sensor limit exceeded")
     if len(assets) > MAX_EVALUATION_ASSETS:
-        raise ValueError("deterministic evaluation asset limit exceeded")
+        raise EvaluationLimitExceeded("deterministic evaluation asset limit exceeded")
     vulnerability_matches: list[dict[str, Any]] = []
     if include_vulnerability_matches:
         from .vulnerability_store import SqlVulnerabilityStore
 
         vulnerability_matches = SqlVulnerabilityStore().active_match_snapshot(
             site_id=site_id,
+            **({"visible_units": visible_units} if visible_units is not None else {}),
         )
     matches_by_asset: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for match in vulnerability_matches:
@@ -150,12 +153,20 @@ def evaluate_findings(
     sensors: Sequence[dict[str, Any]] | None = None,
     assets: Sequence[dict[str, Any]] | None = None,
     match_scope: Sequence[str] | None = None,
+    obligation_attempt: Any | None = None,
 ) -> EvaluationResult:
     """Evaluate findings, risk and decisions for a scope.
 
     ``match_scope`` names the vulnerability pairs a targeted run decided:
     only the vulnerability findings of those pairs (and of their
     components) are opened, updated or resolved.
+
+    Every production evaluation of all vulnerability rules records, in its
+    last write transaction, the finding obligations it covered: those its
+    match snapshot saw, restricted to its pairs, asset or site. With
+    ``obligation_attempt`` each write transaction also proves the attempt
+    still owns its unit and the unit's residual pairs are as the snapshot
+    read them; otherwise nothing is written.
     """
 
     if match_scope is not None:
@@ -180,6 +191,20 @@ def evaluate_findings(
     # its own finding store (tests, in-memory demos) opts in explicitly.
     resolved_decision_store = decision_store or (SqlDecisionStore() if store is None else None)
     resolved_verification_store = verification_store or (SqlVerificationStore() if store is None else None)
+    # Coverage is credited only when every input comes from this evaluation's own snapshot.
+    covers = (
+        store is None
+        and sites is None
+        and sensors is None
+        and assets is None
+        and not sensor_id
+        and set(VULNERABILITY_RULE_IDS) <= set(rule_ids or VULNERABILITY_RULE_IDS)
+    )
+    if obligation_attempt is not None and not covers:
+        from .finding_obligations import PermanentObligationError
+
+        raise PermanentObligationError("a finding obligation attempt evaluates every vulnerability rule of its scope")
+    visible_units: list[str] | None = [] if covers else None
     resolved_store = store or SqlFindingStore()
     run_id = resolved_store.begin_run(
         trigger_type=trigger_type,
@@ -203,6 +228,7 @@ def evaluate_findings(
                     rule_ids is None
                     or bool(set(rule_ids) & vulnerability_rule_ids)
                 ),
+                visible_units=visible_units,
             )
             sites = loaded_sites if sites is None else sites
             sensors = loaded_sensors if sensors is None else sensors
@@ -220,6 +246,14 @@ def evaluate_findings(
         )
         if match_scope is not None:
             snapshot = _restrict_to_matches(snapshot, site_id=str(site_id), assets=assets, match_ids=match_scope)
+        hooks = _obligation_hooks(
+            attempt=obligation_attempt,
+            visible_units=visible_units,
+            finding_run_id=run_id,
+            assets=assets,
+            match_scope=match_scope,
+            asset_id=asset_id,
+        )
         lifecycle: ReconcileResult = resolved_store.reconcile(
             run_id=run_id,
             snapshot=snapshot,
@@ -227,6 +261,7 @@ def evaluate_findings(
             site_id=site_id,
             asset_id=asset_id,
             sensor_id=sensor_id,
+            **({"stage_hook": hooks["findings"]} if hooks else {}),
         )
         risk_sites = [dict(item) for item in sites if not site_id or item.get("site_id") == site_id]
         risk_assets = [dict(item) for item in assets if not site_id or item.get("site_id") == site_id]
@@ -245,6 +280,7 @@ def evaluate_findings(
             calculated_at=completed_at,
             snapshot_at=started_at,
             site_id=site_id,
+            **({"stage_hook": hooks["risk"]} if hooks else {}),
         )
         # The decision layer runs after findings and the Operational Attention
         # Score are settled, inside the same evaluation run. It reads only
@@ -254,6 +290,7 @@ def evaluate_findings(
                 run_id=run_id,
                 evaluated_at=started_at,
                 site_id=site_id,
+                **({"stage_hook": hooks["decisions"]} if hooks else {}),
             )
             if resolved_decision_store is not None
             else DecisionReconcileResult(evaluated=0, changed=0, transitions=0)
@@ -315,6 +352,58 @@ def evaluate_findings(
                 type(record_exc).__name__,
             )
         raise
+
+
+def _obligation_hooks(
+    *,
+    attempt: Any | None,
+    visible_units: list[str] | None,
+    finding_run_id: str,
+    assets: Sequence[dict[str, Any]],
+    match_scope: Sequence[str] | None,
+    asset_id: str | None,
+) -> dict[str, Any] | None:
+    """Per-stage callbacks run inside each write transaction of the evaluation.
+
+    The decisions transaction is the last: covering there means a unit is
+    settled only when findings, risk and decisions all committed.
+    """
+
+    if attempt is None and not visible_units:
+        return None
+    from .finding_obligations import CoverageScope, cover, guard
+
+    expected: dict[str, Any] = {}
+    if attempt is not None and match_scope is not None:
+        decided = {
+            str(match.get("match_id")): match.get("evaluated_at")
+            for asset in assets
+            for match in (asset.get("vulnerability_matches") or [])
+            if isinstance(match, dict)
+        }
+        # Only pairs the snapshot read: a pair it could not see (its asset or
+        # component no longer listed) is not evaluated, so it is not compared.
+        expected = {
+            str(match_id): decided[str(match_id)] for match_id in match_scope if str(match_id) in decided
+        }
+    scope = CoverageScope(
+        visible_unit_ids=tuple(visible_units or ()),
+        finding_run_id=finding_run_id,
+        match_ids=frozenset(str(value) for value in match_scope) if match_scope is not None else None,
+        asset_id=asset_id if match_scope is None else None,
+    )
+
+    def stage(name: str):
+        def run(connection: Any) -> None:
+            if attempt is not None:
+                guard(connection, attempt, name, receipt=finding_run_id if name == "findings" else None,
+                      expected=expected)
+            if name == "decisions":
+                cover(connection, scope, attempt=attempt)
+
+        return run
+
+    return {name: stage(name) for name in ("findings", "risk", "decisions")}
 
 
 def _reconcile_verifications(

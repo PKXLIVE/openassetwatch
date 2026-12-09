@@ -5008,7 +5008,12 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.lifecycle_sites("site-a", "site-b")
         checksums = self.import_lifecycle_catalog(
             self.lifecycle_advisory(a, severity="medium", cvss=5.5, name="oaw-other-lib"), default_b)
-        evaluate_vulnerabilities(trigger_type="manual", raise_finding_errors=True)
+        try:
+            rebuild = evaluate_vulnerabilities(trigger_type="manual", raise_finding_errors=True)
+        except Exception as exc:  # noqa: BLE001 - a full rebuild must reconcile, not refuse.
+            self.fail(f"the full rebuild did not reconcile: {exc!r}")
+        self.assertEqual(self.rows("SELECT status FROM vulnerability_evaluation_runs WHERE run_id = :r",
+                                   r=rebuild.run_id), [{"status": "completed"}])
         for site in ("site-a", "site-b"):
             state = self.pair_state(site, a)
             self.assertEqual((state["match"]["match_status"], state["history"][-1]["current_advisory_checksum"]),
@@ -5067,71 +5072,80 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(outside([advisory_b], ["site-a", "site-b"]), before)
         self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
 
+    def obligation_units(self, run_id: str) -> list[dict[str, Any]]:
+        """The finding obligation units a vulnerability run owes, one per site."""
+
+        return self.rows("SELECT site_id, state, attempts, manual_attempts, failure_class, settled_by "
+                         "FROM finding_obligations WHERE run_id = :r ORDER BY site_id", r=run_id)
+
+    def make_due(self, run_id: str) -> None:
+        """Let the retry interval (or an owner's lease) pass for a run's units, without waiting."""
+
+        with self.database_engine.begin() as connection:
+            connection.execute(text("UPDATE finding_obligations SET next_due_at = NOW() - INTERVAL '1 second' "
+                                    "WHERE run_id = :r"), {"r": run_id})
+
     def test_finding_obligation_retries_are_bounded_and_abandoned_owned_work_is_recovered(self) -> None:
         from app import vulnerability_service
-        from app.vulnerability_store import MAX_FINDING_OBLIGATION_ATTEMPTS, SqlVulnerabilityStore
+        from app.finding_obligations import MAX_AUTOMATIC_ATTEMPTS, SqlFindingObligationStore
+        from app.vulnerability_store import SqlVulnerabilityStore
 
         a = self.LIFECYCLE_A
         _, default_b = self.lifecycle_defaults()
         self.lifecycle_sites("site-a")
         self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="medium", cvss=5.5, fixed="1.2.0"), default_b)
         store = SqlVulnerabilityStore()
+        obligations = SqlFindingObligationStore()
 
-        def run(run_id: str) -> dict[str, Any]:
-            (row,) = self.rows("SELECT findings_status, findings_attempts FROM vulnerability_evaluation_runs "
-                               "WHERE run_id = :r", r=run_id)
-            return row
+        def unit(run_id: str) -> tuple[str, int]:
+            (row,) = self.obligation_units(run_id)
+            return row["state"], row["attempts"]
 
         with patch("app.finding_service.evaluate_findings", side_effect=RuntimeError("permanent failure")):
             failing = vulnerability_service.evaluate_vulnerabilities(trigger_type="manual",
                                                                     advisory_id=self.advisory_id(a))
-            self.assertEqual(run(failing.run_id), {"findings_status": "failed", "findings_attempts": 1})
-            # A retry waits for the minimum interval: an obligation just tried is not claimed again.
-            self.assertEqual(store.outstanding_finding_obligations(), [])
-            # An owner records only the work it still owns (deferred); this failure counts no second attempt.
+            self.assertEqual(unit(failing.run_id), ("failed", 1))
+            # A retry waits for its backoff: a unit just tried is not claimed again.
+            self.assertEqual(obligations.claim_due(), [])
+            # An owner's failure record releases only work never started; this one charges nothing more.
             vulnerability_service.record_finding_obligations([failing.run_id], status="failed",
                                                              error_code="RuntimeError")
-            self.assertEqual(run(failing.run_id)["findings_attempts"], 1)
-            # Once the interval has passed it is claimed, and the claim hides it from every other claimer
-            # until the interval passes again (the claim does not count an attempt).
-            with self.database_engine.begin() as connection:
-                connection.execute(text("UPDATE vulnerability_evaluation_runs SET findings_attempted_at = "
-                                        "findings_attempted_at - INTERVAL '2 minutes' WHERE run_id = :r"),
-                                   {"r": failing.run_id})
-            self.assertEqual(store.outstanding_finding_obligations(), [failing.run_id])
-            self.assertEqual(store.outstanding_finding_obligations(), [])
-            self.assertEqual(run(failing.run_id)["findings_attempts"], 1)
-            with patch("app.vulnerability_store.FINDING_OBLIGATION_RETRY_SECONDS", 0):
-                for attempt in range(2, MAX_FINDING_OBLIGATION_ATTEMPTS):
-                    self.assertEqual(vulnerability_service.recover_finding_obligations(requested_by="unit-test"),
-                                     {"recovered_run_ids": [], "failed_run_ids": [failing.run_id]})
-                    self.assertEqual(run(failing.run_id)["findings_attempts"], attempt)
-                # The last attempt exhausts it, loudly; it is never retried again.
-                with self.assertLogs("app.vulnerability_store", level="ERROR") as logged:
-                    vulnerability_service.recover_finding_obligations(requested_by="unit-test")
-                self.assertIn(failing.run_id, " ".join(logged.output))
-                self.assertEqual(store.outstanding_finding_obligations(), [])
-        self.assertEqual(run(failing.run_id), {"findings_status": "exhausted",
-                                               "findings_attempts": MAX_FINDING_OBLIGATION_ATTEMPTS})
+            self.assertEqual(unit(failing.run_id), ("failed", 1))
+            for attempt in range(2, MAX_AUTOMATIC_ATTEMPTS):
+                self.make_due(failing.run_id)
+                self.assertEqual(len(vulnerability_service.recover_finding_obligations(
+                    requested_by="unit-test")["failed"]), 1)
+                self.assertEqual(unit(failing.run_id), ("failed", attempt))
+            # The last attempt exhausts it, loudly; it is never retried automatically again.
+            self.make_due(failing.run_id)
+            with self.assertLogs("app.finding_obligations", level="ERROR") as logged:
+                vulnerability_service.recover_finding_obligations(requested_by="unit-test")
+            self.assertIn("site-a", " ".join(logged.output))
+            self.make_due(failing.run_id)
+            self.assertEqual(obligations.claim_due(), [])
+        self.assertEqual(unit(failing.run_id), ("exhausted", MAX_AUTOMATIC_ATTEMPTS))
         self.assertEqual(store.finding_obligation_counts()["exhausted"], 1)
-        # Work a caller owned (deferred) and never recorded is recovered once its lease has passed.
+        # Work a caller owned (deferred) and never finished is recovered once its lease has passed.
         self.import_lifecycle_catalog(self.lifecycle_advisory(a, severity="high", cvss=7.5), default_b)
         owned = vulnerability_service.evaluate_vulnerabilities(trigger_type="manual", advisory_id=self.advisory_id(a),
                                                                update_findings=False)
-        self.assertEqual(run(owned.run_id)["findings_status"], "deferred")
-        self.assertEqual(store.outstanding_finding_obligations(), [])
-        self.assertEqual(store.finding_obligation_counts()["deferred"], 1)
-        with self.database_engine.begin() as connection:
-            connection.execute(text("UPDATE vulnerability_evaluation_runs SET findings_attempted_at = "
-                                    "findings_attempted_at - INTERVAL '1 hour' WHERE run_id = :r"),
-                               {"r": owned.run_id})
-        self.assertEqual(vulnerability_service.recover_finding_obligations(requested_by="unit-test"),
-                         {"recovered_run_ids": [owned.run_id], "failed_run_ids": []})
-        self.assertEqual(run(owned.run_id)["findings_status"], "completed")
+        self.assertEqual(unit(owned.run_id), ("pending", 0))
+        self.assertEqual(obligations.claim_due(), [])
+        self.make_due(owned.run_id)
+        recovered = vulnerability_service.recover_finding_obligations(requested_by="unit-test")
+        self.assertEqual(len(recovered["settled"]), 1)
+        self.assertEqual(unit(owned.run_id), ("completed", 1))
         self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
-        # The owner's late record changes nothing it no longer owns.
+        # The owner's late failure record changes nothing it no longer owns.
         vulnerability_service.record_finding_obligations([owned.run_id], status="failed", error_code="Late")
-        self.assertEqual(run(owned.run_id), {"findings_status": "completed", "findings_attempts": 0})
+        self.assertEqual(unit(owned.run_id), ("completed", 1))
+        # The exhausted unit's pair was evaluated by that recovery (it saw the unit), so it is settled too:
+        # superseded, keeping its exhaustion history.
+        (exhausted,) = self.rows("SELECT state, settled_by, attempts, exhausted_at IS NOT NULL AS was_exhausted, "
+                                 "recovered_at IS NOT NULL AS recovered FROM finding_obligations WHERE run_id = :r",
+                                 r=failing.run_id)
+        self.assertEqual(exhausted, {"state": "superseded", "settled_by": "superseding",
+                                     "attempts": MAX_AUTOMATIC_ATTEMPTS, "was_exhausted": True, "recovered": True})
 
     def test_a_finding_failure_after_applied_matches_is_a_durable_recoverable_obligation(self) -> None:
         from app import vulnerability_service
@@ -5143,57 +5157,53 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         with patch("app.finding_service.evaluate_findings", side_effect=RuntimeError("injected failure")):
             result = vulnerability_service.evaluate_vulnerabilities(trigger_type="manual",
                                                                    advisory_id=self.advisory_id(a))
-        self.assertEqual(self.rows("SELECT status, findings_status, findings_error_code "
-                                   "FROM vulnerability_evaluation_runs WHERE run_id = :r", r=result.run_id),
-                         [{"status": "completed", "findings_status": "failed", "findings_error_code": "RuntimeError"}])
+        self.assertEqual(self.rows("SELECT status FROM vulnerability_evaluation_runs WHERE run_id = :r",
+                                   r=result.run_id), [{"status": "completed"}])
+        (owed,) = self.obligation_units(result.run_id)
+        self.assertEqual((owed["state"], owed["failure_class"], owed["attempts"]), ("failed", "RuntimeError", 1))
         self.assertEqual(self.match_view("site-a", a)["match_status"], "fixed")
         self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
-        # Once the minimum retry interval has passed (no wait in this test).
-        with patch("app.vulnerability_store.FINDING_OBLIGATION_RETRY_SECONDS", 0):
-            recovered = vulnerability_service.recover_finding_obligations(requested_by="unit-test")
-        self.assertEqual(recovered["recovered_run_ids"], [result.run_id])
-        self.assertEqual(self.rows("SELECT findings_status FROM vulnerability_evaluation_runs WHERE run_id = :r",
-                                   r=result.run_id), [{"findings_status": "completed"}])
+        self.make_due(result.run_id)
+        recovered = vulnerability_service.recover_finding_obligations(requested_by="unit-test")
+        self.assertEqual(len(recovered["settled"]), 1)
+        (settled,) = self.obligation_units(result.run_id)
+        self.assertEqual((settled["state"], settled["settled_by"], settled["attempts"]),
+                         ("completed", "own-attempt", 2))
         resolved = self.pair_state("site-a", a)["finding"]
         self.assertEqual([f["status"] for f in resolved], ["resolved"])
         # Recovery is exactly once.
-        self.assertEqual(vulnerability_service.recover_finding_obligations(requested_by="unit-test")
-                         ["recovered_run_ids"], [])
+        self.make_due(result.run_id)
+        self.assertEqual(vulnerability_service.recover_finding_obligations(requested_by="unit-test")["settled"], [])
         self.assertEqual(self.pair_state("site-a", a)["finding"], resolved)
 
     def test_ingestion_records_its_finding_obligations_and_a_failed_one_is_recovered(self) -> None:
-        """The ingestion owns its runs' finding evaluation, records it, and a failure is recovered."""
+        """The ingestion owns its runs' finding evaluation; a failure is released to recovery, uncharged,
+        and the next ingestion's evaluation of the asset covers it."""
 
         a = self.LIFECYCLE_A
         self.import_lifecycle_catalog(self.lifecycle_advisory(a))
         earlier = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=40)
 
-        def inventory_runs() -> list[dict[str, Any]]:
-            return self.rows("SELECT run_id, findings_status, findings_error_code FROM vulnerability_evaluation_runs "
-                             "WHERE trigger_type = 'canonical-inventory' ORDER BY started_at, run_id")
+        def inventory_units() -> list[dict[str, Any]]:
+            return self.rows("SELECT o.state, o.attempts, o.failure_class, o.settled_by "
+                             "FROM finding_obligations o JOIN vulnerability_evaluation_runs r ON r.run_id = o.run_id "
+                             "WHERE r.trigger_type = 'canonical-inventory' ORDER BY r.started_at, r.run_id")
 
         with patch("app.main.evaluate_findings", side_effect=RuntimeError("injected finding failure")):
             self.ingest_linux_packages("site-a", earlier, {self.FIXTURE_PACKAGE: "1.4.2"}, "lin-site-a-ob-0")
-        (failed,) = inventory_runs()
-        # The run applied its pair; the finding evaluation it owed is recorded as failed.
-        self.assertEqual((failed["findings_status"], failed["findings_error_code"]), ("failed", "RuntimeError"))
+        (failed,) = inventory_units()
+        # The run applied its pair; the evaluation it owed is released to recovery, due now and uncharged.
+        self.assertEqual(failed, {"state": "pending", "attempts": 0, "failure_class": "RuntimeError",
+                                  "settled_by": None})
         self.assertEqual(self.match_view("site-a", a)["match_status"], "affected")
-        # The next ingestion after the minimum retry interval (no wait in this test) settles its own
-        # obligation and recovers the failed one.
-        with patch("app.vulnerability_store.FINDING_OBLIGATION_RETRY_SECONDS", 0):
-            self.ingest_linux_packages("site-a", earlier + timedelta(minutes=10), {self.FIXTURE_PACKAGE: "1.4.2"},
-                                       "lin-site-a-ob-1")
-        runs = inventory_runs()
-        self.assertEqual(len(runs), 2)
-        # The new observation refreshes the pair, so the second run owes (and settles) its own evaluation;
-        # the failed run is settled by recovery, after one counted attempt.
-        self.assertEqual([run["findings_status"] for run in runs], ["completed", "completed"])
-        self.assertEqual(self.rows("SELECT findings_attempts FROM vulnerability_evaluation_runs WHERE run_id = :r",
-                                   r=failed["run_id"]), [{"findings_attempts": 1}])
+        self.ingest_linux_packages("site-a", earlier + timedelta(minutes=10), {self.FIXTURE_PACKAGE: "1.4.2"},
+                                   "lin-site-a-ob-1")
+        # The second ingestion's evaluation of the asset saw both units and covered both pairs.
+        self.assertEqual(inventory_units(), [
+            {"state": "superseded", "attempts": 0, "failure_class": "RuntimeError", "settled_by": "superseding"},
+            {"state": "superseded", "attempts": 0, "failure_class": None, "settled_by": "superseding"},
+        ])
         self.assertEqual([f["status"] for f in self.pair_state("site-a", a)["finding"]], ["active"])
-        # No ingestion leaves an obligation deferred.
-        self.assertEqual(self.rows("SELECT run_id FROM vulnerability_evaluation_runs "
-                                   "WHERE findings_status = 'deferred'"), [])
 
     def test_a_removed_component_is_not_affected_even_when_its_pair_came_from_a_reviewed_mapping(self) -> None:
         """Removal by a complete inventory is affirmative evidence; a reviewed identity only loses identity."""

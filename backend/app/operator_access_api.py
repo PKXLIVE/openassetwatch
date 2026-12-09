@@ -307,6 +307,27 @@ def operator_site_post(request: Request, permission: str, site_id: str | None) -
     return {**context, "site_id": site_id}
 
 
+def operator_site_admin_post(request: Request, permission: str, site_id: str | None) -> dict[str, Any]:
+    """``operator_site_post`` for an administrator-only global permission, with recent authentication.
+
+    The permission is checked before anything about the target is read, so
+    a refused caller learns nothing about it.
+    """
+
+    context = operator_site_post(request, permission, site_id)
+    if not context["administrator"]:
+        raise OperatorAccessError(403, "permission_denied", "this action is not allowed")
+    if context["now"] - context["authenticated_at"] > RECENT_AUTHENTICATION:
+        raise OperatorAccessError(403, "recent_authentication_required", "confirm your password to continue")
+    return context
+
+
+def operator_client_address(request: Request) -> str | None:
+    """The client address recorded on audit events."""
+
+    return _client(request)
+
+
 def operator_site_reconfirm(request: Request, context: dict[str, Any], permission: str) -> None:
     """Check again, just before disclosure, that the same session still holds ``permission`` on the site
     with the same authority it was prepared under: an answer built with administrator reads is never

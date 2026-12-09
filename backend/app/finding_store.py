@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from sqlalchemy import bindparam, text
 
+from .evaluation_limits import EvaluationLimitExceeded
 from .findings import (
     RULESET_VERSION,
     EvaluationSnapshot,
@@ -347,7 +348,7 @@ class SqlFindingStore:
             },
         ).mappings().all()
         if len(rows) > MAX_RECONCILE_RECORDS:
-            raise ValueError("finding reconciliation record limit exceeded")
+            raise EvaluationLimitExceeded("finding reconciliation record limit exceeded")
         return [dict(row) for row in rows]
 
     def reconcile(
@@ -359,6 +360,7 @@ class SqlFindingStore:
         site_id: str | None,
         asset_id: str | None,
         sensor_id: str | None,
+        stage_hook: Callable[[Any], None] | None = None,
     ) -> ReconcileResult:
         opened = updated = reopened = resolved = 0
         candidate_by_key = {candidate.dedupe_key: candidate for candidate in snapshot.candidates}
@@ -373,6 +375,9 @@ class SqlFindingStore:
                     "hashtext('openassetwatch-findings')::bigint)"
                 )
             )
+            if stage_hook is not None:
+                # A finding obligation attempt: still the owner, inputs unchanged.
+                stage_hook(connection)
             scoped = self._scope_rows(
                 connection,
                 site_id=site_id,
@@ -684,7 +689,7 @@ class SqlFindingStore:
             items = [dict(row) for row in rows]
             self._attach_evidence(connection, items)
         if len(rows) > MAX_RECONCILE_RECORDS:
-            raise ValueError("active finding limit exceeded")
+            raise EvaluationLimitExceeded("active finding limit exceeded")
         return items
 
     def replace_risk(
@@ -696,7 +701,18 @@ class SqlFindingStore:
         calculated_at: datetime,
         snapshot_at: datetime,
         site_id: str | None,
+        stage_hook: Callable[[Any], None] | None = None,
     ) -> None:
+        """Record the scope's risk: site rows always, asset rows only where they changed.
+
+        An asset whose score, band, counts, evidence time and factors are
+        exactly as recorded keeps its row and factors untouched (with the run
+        that last changed them), so evaluating some pairs never rewrites the
+        risk of unrelated assets. Site rows are rewritten every time: they
+        carry the evaluation watermark that keeps an older evaluation from
+        overwriting a newer one.
+        """
+
         with self._engine().begin() as connection:
             connection.execute(
                 text(
@@ -704,6 +720,8 @@ class SqlFindingStore:
                     "hashtext('openassetwatch-risk')::bigint)"
                 )
             )
+            if stage_hook is not None:
+                stage_hook(connection)
             newest = connection.execute(
                 text(
                     """
@@ -718,19 +736,33 @@ class SqlFindingStore:
             ).scalar_one_or_none()
             if newest is not None and newest > snapshot_at:
                 return
+            recorded = self._recorded_asset_risk(connection, site_id=site_id)
+            wanted = {(score.site_id, score.asset_id): score for score in asset_scores}
+            stale = [key for key in recorded if key not in wanted]
+            changed = [
+                score for key, score in sorted(wanted.items())
+                if recorded.get(key) != self._asset_risk_fingerprint(score)
+            ]
+            for key in stale + [(score.site_id, score.asset_id) for score in changed]:
+                connection.execute(
+                    text("DELETE FROM risk_factors WHERE subject_type = 'asset' "
+                         "AND site_id = :site_id AND asset_id = :asset_id"),
+                    {"site_id": key[0], "asset_id": key[1]},
+                )
+                connection.execute(
+                    text("DELETE FROM asset_risk_scores WHERE site_id = :site_id AND asset_id = :asset_id"),
+                    {"site_id": key[0], "asset_id": key[1]},
+                )
             connection.execute(
-                text("DELETE FROM risk_factors WHERE :site_id IS NULL OR site_id = :site_id"),
-                {"site_id": site_id},
-            )
-            connection.execute(
-                text("DELETE FROM asset_risk_scores WHERE :site_id IS NULL OR site_id = :site_id"),
+                text("DELETE FROM risk_factors WHERE subject_type <> 'asset' "
+                     "AND (:site_id IS NULL OR site_id = :site_id)"),
                 {"site_id": site_id},
             )
             connection.execute(
                 text("DELETE FROM site_risk_scores WHERE :site_id IS NULL OR site_id = :site_id"),
                 {"site_id": site_id},
             )
-            for score in asset_scores:
+            for score in changed:
                 connection.execute(
                     text(
                         """
@@ -798,6 +830,55 @@ class SqlFindingStore:
                     factors=score.factors,
                     run_id=run_id,
                 )
+
+    @staticmethod
+    def _factor_fingerprint(factor: Any) -> tuple[Any, ...]:
+        return (
+            factor.finding_id, factor.factor_type, factor.category, factor.label, factor.severity,
+            float(factor.confidence), factor.freshness, float(factor.base_weight),
+            float(factor.adjusted_weight), int(factor.ordinal), factor.evidence_ref, factor.match_id,
+        )
+
+    @classmethod
+    def _asset_risk_fingerprint(cls, score: Any) -> tuple[Any, ...]:
+        return (
+            int(score.score), score.band, score.formula_version, int(score.finding_count), score.data_as_of,
+            tuple(sorted(cls._factor_fingerprint(factor) for factor in score.factors)),
+        )
+
+    @classmethod
+    def _recorded_asset_risk(cls, connection: Any, *, site_id: str | None) -> dict[tuple[str, str], Any]:
+        from types import SimpleNamespace
+
+        factors: dict[tuple[str, str], list[Any]] = {}
+        for row in connection.execute(
+            text(
+                """
+                SELECT site_id, asset_id, finding_id, factor_type, category, label, severity,
+                       confidence, freshness, base_weight, adjusted_weight, ordinal, evidence_ref, match_id
+                FROM risk_factors
+                WHERE subject_type = 'asset' AND (:site_id IS NULL OR site_id = :site_id)
+                """
+            ),
+            {"site_id": site_id},
+        ).mappings():
+            factors.setdefault((str(row["site_id"]), str(row["asset_id"])), []).append(SimpleNamespace(**row))
+        recorded: dict[tuple[str, str], Any] = {}
+        for row in connection.execute(
+            text(
+                """
+                SELECT site_id, asset_id, score, band, formula_version, finding_count, data_as_of
+                FROM asset_risk_scores
+                WHERE :site_id IS NULL OR site_id = :site_id
+                """
+            ),
+            {"site_id": site_id},
+        ).mappings():
+            key = (str(row["site_id"]), str(row["asset_id"]))
+            recorded[key] = cls._asset_risk_fingerprint(
+                SimpleNamespace(**row, factors=factors.get(key, []))
+            )
+        return recorded
 
     @staticmethod
     def _insert_factors(

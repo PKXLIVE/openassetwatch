@@ -76,6 +76,7 @@ SITE_SCOPED = {
     "/api/v1/risk/sites/{site_id}": "findings.read",
     "/api/v1/vulnerabilities": "findings.read",
     "/api/v1/vulnerabilities/advisories/{advisory_id}": "findings.read",
+    "/api/v1/vulnerabilities/evaluation-obligations": "findings.read",
     "/api/v1/decisions/findings": "decisions.read",
     "/api/v1/critical-exposures": "decisions.read",
     "/api/v1/critical-exposures/{finding_id}": "decisions.read",
@@ -213,10 +214,18 @@ def sample(path: str, name: str) -> str:
     return SAMPLE_PATH[name]
 
 
+# Reads that require a query value only after authorization (so an unauthorized
+# caller is refused before validation): their sample names it explicitly.
+AUTHORIZED_REQUIRED_QUERY = {
+    "/api/v1/vulnerabilities/evaluation-obligations": ("site_id",),
+}
+
+
 def url(route: APIRoute) -> str:
     path = re.sub(r"\{(\w+)(?::path)?\}", lambda match: sample(route.path, match.group(1)), route.path)
+    required = AUTHORIZED_REQUIRED_QUERY.get(route.path, ())
     query = [f"{param.alias}={SAMPLE_QUERY[param.alias]}" for param in route.dependant.query_params
-             if param.field_info.is_required()]
+             if param.field_info.is_required() or param.alias in required]
     return path + ("?" + "&".join(query) if query else "")
 
 

@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 import threading
 import time
@@ -15,8 +16,8 @@ from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, FastA
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, ValidationError
-from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from . import database as database_module
 from .ai_advisor import (
@@ -268,6 +269,8 @@ from .operator_access_api import (
     mark_protected_request,
     operator_access_error_response,
     operator_admin_read,
+    operator_client_address,
+    operator_site_admin_post,
     operator_read_held,
     operator_read_sites,
     operator_site_done,
@@ -322,7 +325,72 @@ async def application_lifespan(_application: FastAPI):
         raise RuntimeError(
             f"database schema startup failed ({code})"
         ) from None
-    yield
+    drainer = FindingObligationDrainer.from_environment()
+    if drainer is not None:
+        drainer.start()
+    try:
+        yield
+    finally:
+        if drainer is not None:
+            drainer.stop()
+
+
+FINDING_RECOVERY_INTERVAL_ENV = "OPENASSETWATCH_FINDING_RECOVERY_INTERVAL_SECONDS"
+FINDING_RECOVERY_DEFAULT_INTERVAL = 30.0
+FINDING_RECOVERY_JOIN_SECONDS = 30.0
+
+
+class FindingObligationDrainer:
+    """Recovers due finding obligations at startup and periodically, off the event loop.
+
+    One daemon thread runs the same bounded pass every trigger uses
+    (``recover_finding_obligations``): immediately at startup, so work left
+    by a stopped process is resumed with no new event, then every interval,
+    so an idle system still recovers. The database bounds every pass
+    (claims per pass, per site and per deployment), so several processes
+    may each run a drainer. Stopped and joined at shutdown; an attempt in
+    flight then is reclaimed after its lease.
+    """
+
+    def __init__(self, interval_seconds: float) -> None:
+        self.interval_seconds = float(interval_seconds)
+        self._stopping = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    @classmethod
+    def from_environment(cls) -> "FindingObligationDrainer | None":
+        raw = os.getenv(FINDING_RECOVERY_INTERVAL_ENV, "").strip()
+        try:
+            interval = float(raw) if raw else FINDING_RECOVERY_DEFAULT_INTERVAL
+        except ValueError:
+            LOGGER.error("%s is not a number; finding obligation recovery uses %ss",
+                         FINDING_RECOVERY_INTERVAL_ENV, FINDING_RECOVERY_DEFAULT_INTERVAL)
+            interval = FINDING_RECOVERY_DEFAULT_INTERVAL
+        if interval <= 0:
+            LOGGER.warning("periodic finding obligation recovery is disabled (%s=%s)",
+                           FINDING_RECOVERY_INTERVAL_ENV, raw)
+            return None
+        return cls(max(1.0, min(interval, 3600.0)))
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="finding-obligation-drainer", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stopping.set()
+        if self._thread is not None:
+            self._thread.join(FINDING_RECOVERY_JOIN_SECONDS)
+            if self._thread.is_alive():
+                LOGGER.warning("finding obligation recovery did not stop within %ss",
+                               FINDING_RECOVERY_JOIN_SECONDS)
+
+    def run_once(self) -> None:
+        recover_finding_obligations_best_effort(requested_by="finding-obligation-recovery")
+
+    def _run(self) -> None:
+        while not self._stopping.is_set():
+            self.run_once()
+            self._stopping.wait(self.interval_seconds)
 
 
 app = FastAPI(
@@ -2145,12 +2213,155 @@ def api_vulnerability_catalog_status(
     operator_read_held(request)
     try:
         status = dict(_advisory_store().catalog_status())
-        # Completed runs per finding obligation state, including failed and
-        # exhausted. The read is held, so operators cannot see it yet.
+        # Finding obligation units per state, deployment-wide. The read is held;
+        # operators see their sites' units through evaluation-obligations.
         status["finding_obligations"] = _vulnerability_store().finding_obligation_counts()
         return status
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load advisory catalog status") from exc
+
+
+class FindingObligationRetryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    site_id: str = Field(min_length=1, max_length=128)
+    reason: str = Field(min_length=1, max_length=500)
+    expected_version: int = Field(ge=1, le=2**62)
+
+
+_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{16,128}$")
+_RETRY_REFUSALS = {
+    "idempotency_conflict": (409, "idempotency_key_reused", "this idempotency key was used for a different request"),
+    "version_conflict": (409, "version_conflict", "the obligation changed; reload it and try again"),
+    "retry_already_queued": (409, "retry_already_queued", "a manual retry is already queued or running"),
+    "obligation_busy": (409, "obligation_busy", "the obligation is being worked on; try again shortly"),
+    "automatic_retry_pending": (409, "automatic_retry_pending", "automatic retries have not been exhausted"),
+    "already_settled": (409, "already_settled", "this obligation is already settled"),
+    "not_found": (404, None, "obligation not found"),
+    "rate_limited": (429, "rate_limited", "too many retry requests; try again later"),
+}
+
+
+@app.get(
+    "/api/v1/vulnerabilities/evaluation-obligations",
+    dependencies=[Depends(mark_protected_request)],
+)
+def api_finding_obligations(
+    request: Request,
+    site_id: str | None = Query(default=None, max_length=128),
+    state: str | None = Query(default=None, max_length=16),
+    cursor: str | None = Query(default=None, max_length=512),
+    limit: int = Query(default=50, ge=1, le=100),
+):
+    """One site's finding evaluation coverage and outstanding work units.
+
+    Needs ``findings.read`` on exactly one named site, an administrator
+    included. Counts and the page come from one snapshot; rows carry an
+    opaque unit ID, state, attempts and timing, never run metadata or error
+    text. ``coverage.state`` is ``complete`` only with positive proof.
+    """
+
+    from .finding_obligations import STATES
+
+    try:
+        with operator_read_sites(request, "findings.read") as site_ids:
+            if not site_id:
+                raise OperatorAccessError(400, "site_required", "select exactly one site")
+            # An administrator names one site too; an unknown site is refused like a foreign one.
+            if not site_visible(site_ids, site_id) or not list_sites(limit=1, site_id=site_id):
+                raise OperatorAccessError(404, None, "site not found")
+            if state is not None and state not in STATES:
+                raise OperatorAccessError(400, "invalid_state", "unknown obligation state")
+            try:
+                return _vulnerability_store().finding_obligations().site_view(
+                    site_id=site_id, state=state, cursor=cursor, limit=limit)
+            except ValueError as exc:
+                raise OperatorAccessError(400, "invalid_cursor", "the cursor is not valid for this site") from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail="failed to load finding obligations") from exc
+
+
+@app.post(
+    "/api/v1/vulnerabilities/evaluation-obligations/{obligation_id}/retry",
+    status_code=202,
+    dependencies=[Depends(mark_protected_request)],
+)
+def api_finding_obligation_retry(
+    payload: FindingObligationRetryRequest,
+    request: Request,
+    obligation_id: str = ApiPath(max_length=64),
+    idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+):
+    """Queue one approved manual attempt of an exhausted finding obligation.
+
+    An administrator with ``catalog.manage``, recently authenticated, names
+    the site; origin, session and CSRF are checked before the unit is read,
+    and an unknown unit or one on another site is refused alike. The
+    request, its audit event and the queued attempt commit together or not
+    at all. An identical replay of the same ``Idempotency-Key`` returns the
+    same receipt; the key with a different request is refused. The drain
+    confirms the requester is still an active administrator before the
+    attempt starts. Automatic attempt history is never reset.
+    """
+
+    from .finding_obligations import SqlFindingObligationStore, valid_obligation_id
+    from .operator_access_store import SqlOperatorAccessStore, database_clock
+
+    context = operator_site_admin_post(request, "catalog.manage", payload.site_id)
+    if not idempotency_key or not _IDEMPOTENCY_KEY.fullmatch(idempotency_key):
+        raise OperatorAccessError(400, "idempotency_key_required",
+                                  "send an Idempotency-Key of 16 to 128 letters, digits, - or _")
+    if not valid_obligation_id(obligation_id):
+        raise OperatorAccessError(404, None, "obligation not found")
+    reason = " ".join(payload.reason.split())
+    if not reason or any(ord(character) < 32 for character in reason):
+        raise OperatorAccessError(400, "invalid_reason", "give a reason of 1 to 500 printable characters")
+    key_digest = hashlib.sha256(idempotency_key.encode("ascii")).hexdigest()
+    payload_digest = hashlib.sha256(json.dumps(
+        [obligation_id, context["site_id"], reason, payload.expected_version], separators=(",", ":")
+    ).encode("utf-8")).hexdigest()
+    client = operator_client_address(request)
+
+    def audit(connection: Any, outcome: str, detail: str) -> None:
+        SqlOperatorAccessStore._event(
+            connection, at=database_clock(connection), event_type="finding-obligation-retry", outcome=outcome,
+            operator_id=context["operator_id"], site_id=context["site_id"], client_address=client,
+            attempt=key_digest, reason=f"{obligation_id} {detail}"[:500],
+        )
+
+    obligations = SqlFindingObligationStore()
+    try:
+        outcome = obligations.request_manual_retry(
+            obligation_id=obligation_id, site_id=context["site_id"], operator_id=context["operator_id"],
+            key_digest=key_digest, payload_digest=payload_digest, expected_version=payload.expected_version,
+            reason=reason, audit=audit,
+        )
+    except OperationalError as exc:
+        if getattr(getattr(exc, "orig", None), "pgcode", None) != "55P03":
+            raise HTTPException(status_code=500, detail="failed to queue the retry") from exc
+        # The unit is locked by a stage write in progress (lock_not_available): a conflict, not a
+        # server error. The request rolled back; its refusal is audited on its own.
+        try:
+            obligations.record_refusal(audit, "obligation-busy")
+        except SQLAlchemyError as audit_exc:
+            # Fail closed: an unaudited refusal is a server error.
+            raise HTTPException(status_code=500, detail="failed to queue the retry") from audit_exc
+        outcome = {"status": "obligation_busy"}
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=500, detail="failed to queue the retry") from exc
+    if outcome["status"] in {"accepted", "replayed"}:
+        operator_site_done(context)
+        return {
+            "receipt_id": outcome["receipt_id"],
+            "obligation_id": outcome["obligation_id"],
+            "status": "queued",
+            "requested_at": outcome["requested_at"],
+        }
+    status_code, code, message = _RETRY_REFUSALS[outcome["status"]]
+    if status_code == 429:
+        return JSONResponse(status_code=429, content={"detail": message, "code": code},
+                            headers={"Retry-After": str(int(outcome.get("retry_after", 3600)))})
+    raise OperatorAccessError(status_code, code, message)
 
 
 @app.get("/api/v1/kev/status")

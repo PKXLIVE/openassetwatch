@@ -104,7 +104,7 @@ class DecisionPostgresTests(unittest.TestCase):
         with self.admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
         self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 12)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 13)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
             patch("app.database.ensure_database_schema"),
@@ -480,7 +480,7 @@ class DecisionPostgresTests(unittest.TestCase):
         self.assertIn("record limit exceeded", str(raised.exception))
 
         runs = self._rows("SELECT status, error_code FROM finding_evaluation_runs ORDER BY started_at")
-        self.assertEqual(runs[-1], {"status": "failed", "error_code": "ValueError"})
+        self.assertEqual(runs[-1], {"status": "failed", "error_code": "EvaluationLimitExceeded"})
         self.assertEqual(self._rows("SELECT * FROM finding_decisions ORDER BY finding_id"), before_decisions)
         self.assertEqual(self._rows("SELECT * FROM finding_decision_history ORDER BY history_id"), before_history)
         # The findings themselves changed, so reads report the decisions as

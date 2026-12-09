@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
+from .evaluation_limits import EvaluationLimitExceeded
+
 
 Severity = Literal["critical", "high", "medium", "low", "informational"]
 Freshness = Literal["fresh", "aging", "stale", "unknown"]
@@ -1903,7 +1905,7 @@ def evaluate_rules(
     for rule in selected_rules:
         candidates.extend(rule.evaluator(context))
         if len(candidates) > resolved_config.max_candidates:
-            raise ValueError("deterministic finding candidate limit exceeded")
+            raise EvaluationLimitExceeded("deterministic finding candidate limit exceeded")
     if asset_id:
         candidates = [
             candidate
