@@ -1,9 +1,11 @@
 "use client";
 
+import { AdvisorLauncher } from "./advisor-launcher";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { searchWorkspace, type SearchSource } from "../lib/search";
-import { ThemeToggle } from "./theme-toggle";
+import { workspaceHref } from "../lib/workspaces";
+import { ThemeSelector } from "./theme-toggle";
 
 const noticeExamples = [
   { id: "inventory", category: "Discovery", title: "Inventory refresh example", message: "New observations appear in Assets." },
@@ -21,7 +23,10 @@ function Icon({ name }: { name: "search" | "bell" | "account" }) {
   </svg>;
 }
 
-export function HeaderControls({ source, overviewUrl }: { source: SearchSource; overviewUrl: string }) {
+export function HeaderControls({ source, overviewUrl, advisorFinding }: { source: SearchSource; overviewUrl: string; advisorFinding?: { site_id: string; finding_id: string } }) {
+  const currentFinding = advisorFinding && (!source.scope.site || source.scope.site === advisorFinding.site_id)
+    ? advisorFinding : undefined;
+  const advisorScope = { ...source.scope, site: currentFinding?.site_id ?? source.scope.site, finding: currentFinding?.finding_id ?? null };
   const [panel, setPanel] = useState<"notifications" | "account" | null>(null);
   const [read, setRead] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
@@ -95,6 +100,7 @@ export function HeaderControls({ source, overviewUrl }: { source: SearchSource; 
   }
 
   return <div className="header-utilities">
+    <AdvisorLauncher key={JSON.stringify([advisorScope.site, advisorScope.finding])} scope={advisorScope} />
     <button className="shell-control header-search" ref={searchButton} type="button" aria-haspopup="dialog" aria-controls="workspace-search" aria-keyshortcuts="Control+K Meta+K" onClick={showSearch}>
       <Icon name="search" /><span>Search OpenAssetWatch...</span><kbd aria-hidden="true">Ctrl + K</kbd>
     </button>
@@ -102,7 +108,7 @@ export function HeaderControls({ source, overviewUrl }: { source: SearchSource; 
       aria-controls="header-notifications" aria-expanded={panel === "notifications"} onClick={() => setPanel(panel === "notifications" ? null : "notifications")}>
       <Icon name="bell" />{unread > 0 && <span className="header-badge" aria-hidden="true" title="Unread demonstration notifications">{unread}</span>}
     </button>
-    <ThemeToggle />
+    <ThemeSelector />
     <button className="shell-control account-control" ref={account} type="button" aria-controls="header-account" aria-expanded={panel === "account"}
       onClick={() => setPanel(panel === "account" ? null : "account")}>
       <span className="account-avatar"><Icon name="account" /></span>Account <span className="account-chevron" aria-hidden="true">⌄</span>
@@ -124,6 +130,8 @@ export function HeaderControls({ source, overviewUrl }: { source: SearchSource; 
     {panel === "account" && <section ref={menu} className="header-popover account-popover" id="header-account" aria-labelledby="account-heading">
       <div className="header-popover-top"><div><h2 id="account-heading">Local workspace</h2><p className="muted">Profile details unavailable</p></div></div>
       <Link className="header-list-item" href={overviewUrl} prefetch={false} onClick={() => { setPanel(null); account.current?.focus(); }}>Overview</Link>
+      <Link className="header-list-item" href={workspaceHref(source.scope, "settings", "account")} prefetch={false} onNavigate={() => setPanel(null)}>Operator account</Link>
+      <Link className="header-list-item" href={workspaceHref(source.scope, "settings", "access")} prefetch={false} onNavigate={() => setPanel(null)}>Site access</Link>
       <button className="header-list-item" type="button" onClick={showSearch}>Search workspace</button>
     </section>}
 

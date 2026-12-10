@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { severities, type Asset, type Collector, type Finding, type FindingPage, type Site } from "../lib/contracts";
 import {
   assetCategory, assetCountsBySite, collectorState, dashboardUrl, filterFindings, findingIntervals,
@@ -12,8 +12,10 @@ import { panelDrilldownParam, panelDrilldownUrl, panelFindingResults } from "../
 import { AssetChart, categoryLabel, FindingChart, Panel } from "./charts";
 import { useSource, type Result } from "./data";
 import { AppShell, viewLabel } from "./app-shell";
+import { AdvisorLauncher } from "./advisor-launcher";
+import { DetailDrawer } from "./detail-drawer";
 
-const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in", "unknown-at-cutoff": "Unknown at cutoff" };
+const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in" };
 
 function formatDate(value: number | null) {
   return value === null ? "Unknown" : new Date(value).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -31,29 +33,6 @@ function Table({ columns, rows }: { columns: string[]; rows: ReactNode[][] }) {
       <tbody>{rows.map(([key, ...cells]) => <tr key={String(key)}>{cells.map((cell, index) => <td key={columns[index]}>{cell}</td>)}</tr>)}</tbody>
     </table>
   </div>;
-}
-
-function DetailDrawer({ title, subtitle, children, close }: { title: string; subtitle: string; children: ReactNode; close: () => void }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const dialog = ref.current;
-    // Let showModal focus its first control after remembering the launch point.
-    const trigger = document.activeElement;
-    if (dialog && !dialog.open) dialog.showModal();
-    return () => {
-      dialog?.close();
-      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true });
-    };
-  }, []);
-
-  return <dialog ref={ref} className="drawer" aria-labelledby="drawer-title" onCancel={(event) => { event.preventDefault(); close(); }}
-    onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
-    <div className="drawer-content">
-      <div className="drawer-top"><span>Overview details</span><button type="button" className="quiet-button" aria-label="Close details" onClick={close}>×</button></div>
-      <h2 id="drawer-title">{title}</h2><p className="muted">{subtitle}</p>
-      {children}
-    </div>
-  </dialog>;
 }
 
 function Kpi({ label, count, note, icon, url }: { label: string; count?: number; note: string; icon: string; url: string }) {
@@ -95,7 +74,7 @@ export function Dashboard() {
   const reporting = scopedCollectors?.filter((row) => collectorState(row, now) === "reporting").length;
   const latestCheckIn = scopedCollectors?.reduce<number | null>((latest, collector) => {
     const seen = timestamp(collector.last_seen_at);
-    return seen !== null && (latest === null || seen > latest) ? seen : latest;
+    return seen !== null && seen <= now && (latest === null || seen > latest) ? seen : latest;
   }, null) ?? null;
   const siteName = (id: string) => siteList.find((site) => site.site_id === id)?.name || id;
   const scopeName = scope.site ? siteName(scope.site) : "All sites";
@@ -169,7 +148,9 @@ export function Dashboard() {
           <dt>Severity</dt><dd className="capitalize">{finding.severity}</dd><dt>Status</dt><dd className="capitalize">{finding.status}</dd>
           <dt>Site</dt><dd>{siteName(finding.site_id)}</dd><dt>First seen</dt><dd>{formatDate(timestamp(finding.first_seen_at))}</dd>
           <dt>Evidence freshness</dt><dd className="capitalize">{finding.evidence_freshness}</dd>
-        </dl><div className="recommendation"><strong>Recommendation</strong><p>{finding.recommendation}</p></div></>;
+        </dl><div className="recommendation"><strong>Recommendation</strong><p>{finding.recommendation}</p></div>
+          <AdvisorLauncher key={JSON.stringify([finding.site_id, finding.finding_id])}
+            scope={{ ...scope, site: finding.site_id, finding: finding.finding_id }} /></>;
       }
       const interval = scope.bucket === null ? undefined : intervals?.[scope.bucket];
       const rows = scopedRows ?? filterFindings(priority, scope.severity, interval);
@@ -201,21 +182,22 @@ export function Dashboard() {
     if (scope.view === "collectors") {
       if (!scopedCollectors) return <p className="message">{unavailable(collectors)}</p>;
       const cutoff = fromPanel ? scope.asOf : now;
+      const laterLabel = fromPanel ? "Unknown at cutoff" : "After snapshot";
       const rows = scopedCollectors.map((collector) => {
         const seen = timestamp(collector.last_seen_at);
-        const state: keyof typeof stateLabel = fromPanel && seen !== null && seen > cutoff
-          ? "unknown-at-cutoff" : collectorState(collector, cutoff);
-        return { collector, state };
-      }).filter(({ state }) => !scope.collector || (state === "unknown-at-cutoff" ? "unknown" : state) === scope.collector);
+        const state = collectorState(collector, cutoff);
+        const label = seen !== null && seen > cutoff ? laterLabel : stateLabel[state];
+        return { collector, state, label, seen };
+      }).filter(({ state }) => !scope.collector || state === scope.collector);
       const emptyMessage = !scopedCollectors.length ? "No enrolled collectors in this scope."
         : fromPanel ? "No collectors match this status at the selected cutoff." : "No collectors match this status.";
       return <>
         <p className="muted">{fromPanel
           ? `Status at ${formatDate(cutoff)}. Reporting requires a check-in within the preceding 15 minutes.`
-          : "Reporting requires a check-in within 15 minutes."}</p>
-        {rows.length ? <Table columns={["Collector", "Site", "Check-in status", "Last seen"]} rows={rows.map(({ collector, state }) => [collector.agent_id,
+          : "Reporting requires a check-in within the 15 minutes ending at this snapshot."}</p>
+        {rows.length ? <Table columns={["Collector", "Site", "Check-in status", "Last seen"]} rows={rows.map(({ collector, label, seen }) => [collector.agent_id,
           <><strong>{collector.display_name || collector.hostname || collector.agent_id}</strong><small>{collector.agent_type}</small></>,
-          siteName(collector.site_id), stateLabel[state], formatDate(timestamp(collector.last_seen_at)),
+          siteName(collector.site_id), label, formatDate(seen),
         ])} /> : <p className="message">{emptyMessage}</p>}
       </>;
     }
@@ -241,6 +223,8 @@ export function Dashboard() {
 
   return <AppShell view={currentView} site={scopeName}
     snapshot={now ? `Snapshot requested ${formatDate(now)}` : "Connecting to Control Tower…"}
+    advisorFinding={scope.view === "findings" && scope.finding ? findings?.find(row =>
+      row.finding_id === scope.finding && (!scope.site || row.site_id === scope.site)) : undefined}
     findingTotal={findingTotal} search={{ scope: overview, assets: scopedAssets, findings, pending: !assets || (!findings && !findingError), truncated }}>
       <header className="heading"><div><span className="eyebrow">Asset intelligence</span><h1>{viewLabel(currentView)}</h1>
         {showOverview && <p>See what’s connected, what changed, and where to focus next.</p>}</div>
@@ -290,6 +274,6 @@ export function Dashboard() {
         </div>
       </> : <Panel title={resultsTitle} subtitle={scopeName} className="detail-panel">{viewDetails()}</Panel>}
 
-    {scope.drawer && <DetailDrawer title={resultsTitle} subtitle={scopeName} close={close}>{viewDetails()}</DetailDrawer>}
+    {scope.drawer && <DetailDrawer title={resultsTitle} subtitle={scopeName} close={close} headingId="drawer-title">{viewDetails()}</DetailDrawer>}
   </AppShell>;
 }
