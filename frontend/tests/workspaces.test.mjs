@@ -169,3 +169,25 @@ test("the metric catalog carries the selected site and accepts unbound catalog r
   const rows = inventoryPage({ metrics: [{ metric_id: "work.verified", display_name: "Verified work", version: "1" }] }, metrics, "site-a").rows;
   assert.deepEqual(rows.map(row => row.key), ["work.verified"]);
 });
+
+test("Sensors requires a site, sends that site upstream and returns only its display fields", async t => {
+  const page = workspacePages("inventory").find(item => item.id === "sensors");
+  assert.equal(page.read.site, "required");
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async url => {
+    calls++;
+    assert.equal(new URL(url).searchParams.get("site_id"), "north");
+    return Response.json({ sensors: [
+      { site_id: "north", sensor_id: "one", credential_id: "private" },
+      { site_id: "south", sensor_id: "two" },
+    ] });
+  });
+  const ctx = { params: Promise.resolve({ source: "sensors" }) };
+  const path = "http://localhost/api/dashboard/sensors";
+  assert.equal((await GET(new Request(path), ctx)).status, 400);
+  assert.equal(calls, 0);
+  const scoped = await GET(new Request(path + "?site=north"), ctx);
+  assert.equal(scoped.status, 200);
+  assert.deepEqual(await scoped.json(), { sensors: [{ site_id: "north", sensor_id: "one" }] });
+  assert.equal(calls, 1);
+});

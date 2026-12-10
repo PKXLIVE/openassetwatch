@@ -1,5 +1,6 @@
 "use client";
 
+import { AdvisorLauncher } from "./advisor-launcher";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { searchWorkspace, type SearchSource } from "../lib/search";
@@ -22,7 +23,10 @@ function Icon({ name }: { name: "search" | "bell" | "account" }) {
   </svg>;
 }
 
-export function HeaderControls({ source, overviewUrl }: { source: SearchSource; overviewUrl: string }) {
+export function HeaderControls({ source, overviewUrl, advisorFinding }: { source: SearchSource; overviewUrl: string; advisorFinding?: { site_id: string; finding_id: string } }) {
+  const currentFinding = advisorFinding && (!source.scope.site || source.scope.site === advisorFinding.site_id)
+    ? advisorFinding : undefined;
+  const advisorScope = { ...source.scope, site: currentFinding?.site_id ?? source.scope.site, finding: currentFinding?.finding_id ?? null };
   const [panel, setPanel] = useState<"notifications" | "account" | null>(null);
   const [read, setRead] = useState<string[]>([]);
   const [open, setOpen] = useState(false);
@@ -96,6 +100,7 @@ export function HeaderControls({ source, overviewUrl }: { source: SearchSource; 
   }
 
   return <div className="header-utilities">
+    <AdvisorLauncher key={JSON.stringify([advisorScope.site, advisorScope.finding])} scope={advisorScope} />
     <button className="shell-control header-search" ref={searchButton} type="button" aria-haspopup="dialog" aria-controls="workspace-search" aria-keyshortcuts="Control+K Meta+K" onClick={showSearch}>
       <Icon name="search" /><span>Search OpenAssetWatch...</span><kbd aria-hidden="true">Ctrl + K</kbd>
     </button>

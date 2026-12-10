@@ -37,6 +37,8 @@ const workspaceSources: Record<string, WorkspaceSource> = {
   unverified: { path: "/api/v1/verification/unverified-work", paged: true },
   sensors: {
     path: "/api/v1/hub/sensors",
+    siteQuery: true,
+    requiresSite: true,
     projection: { key: "sensors", fields: ["sensor_id", "site_id", "sensor_name", "sensor_status", "last_seen_at"] },
   },
   "metric-catalog": { path: "/api/v1/metrics/catalog", siteQuery: true },

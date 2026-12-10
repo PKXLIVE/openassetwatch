@@ -22,12 +22,13 @@ export function viewLabel(view: Scope["view"]) {
   return navigation.find((item) => item.view === view)?.label ?? "Overview";
 }
 
-export function AppShell({ view, site, snapshot, findingTotal, search, workspace, children }: {
+export function AppShell({ view, site, snapshot, findingTotal, search, workspace, advisorFinding, children }: {
   view: Scope["view"];
   site: string;
   snapshot: string;
   findingTotal?: number;
   search: SearchSource;
+  advisorFinding?: { site_id: string; finding_id: string };
   workspace?: { section: string; tab: string; title: string };
   children: ReactNode;
 }) {
@@ -68,7 +69,7 @@ export function AppShell({ view, site, snapshot, findingTotal, search, workspace
             aria-controls="workspace-navigation" onClick={() => setCompact(!compact)}>☰</button>
           <div className="crumb">{site} <span aria-hidden="true">/</span> <strong>{workspace?.title ?? viewLabel(view)}</strong><span className="snapshot">{snapshot}</span></div>
         </div>
-        <HeaderControls source={search} overviewUrl={overview} />
+        <HeaderControls source={search} overviewUrl={overview} advisorFinding={advisorFinding} />
       </header>
       <main id="main-content" tabIndex={-1}>{children}</main>
     </div>

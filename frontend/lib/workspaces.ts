@@ -39,7 +39,7 @@ export const workspaceSections = [
         read: { source: "workspace-collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
         fields: [{ key: "agent_type", label: "Type" }, siteField, statusField("identity_status", "Identity"), lastSeen] },
       { id: "sensors", label: "Sensors", description: "Sensor health and reporting provenance.",
-        read: { source: "sensors", envelope: "sensors", idKey: "sensor_id", titleKey: "sensor_name", site: "row" },
+        read: { source: "sensors", envelope: "sensors", idKey: "sensor_id", titleKey: "sensor_name", site: "required" },
         fields: [siteField, statusField("sensor_status", "Status"), lastSeen] },
     ],
   },

@@ -17,6 +17,7 @@ import { TableSkeleton } from "../table-skeleton";
 import { DraftForm } from "./draft-form";
 import { SavedViews } from "./saved-views";
 import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
+import { AdvisorLauncher } from "../advisor-launcher";
 import { AdvisorQuery } from "./advisor-query";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
@@ -339,7 +340,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
           <td><button className="quiet-button workspace-record-link" type="button" onClick={() => openRecord(row)}>{row.title}</button></td>
           {columns.map(field => <td key={field.key}>{display(field, row.cells[field.key])}</td>)}
         </tr>)}</tbody></table>
-      </div> : <p className="message">{query || visibleFilter || filterQuery ? "No records match this filter." : "No records are available on this page."}</p>}
+      </div> : <p className="message">{query || visibleFilter || filterQuery ? "No records match this filter." : page.id === "sensors" ? "No network sensors are enrolled in this site." : "No records are available on this page."}</p>}
       <div className="workspace-controls workspace-pagination" aria-label="Pagination">
         <button type="button" className="shell-control workspace-button" disabled={!offset} onClick={() => paginate(offset - workspaceLimit)}>Previous</button>
         <span>Page {Math.floor(offset / workspaceLimit) + 1}</span>
@@ -373,6 +374,9 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
           site: typeof detail.cells.site_id === "string" ? detail.cells.site_id : site,
           finding: typeof detail.cells.finding_id === "string" ? detail.cells.finding_id : detail.key,
         })} prefetch={false}>Open finding details</Link>}
+      {page.id === "findings" && <AdvisorLauncher key={JSON.stringify([site, detail.key])}
+          scope={{ ...scope, site: typeof detail.cells.site_id === "string" ? detail.cells.site_id : site,
+            finding: typeof detail.cells.finding_id === "string" ? detail.cells.finding_id : detail.key }} />}
       {page.blocked && (workflowDrafts[page.id]?.record ? <DraftForm draft={workflowDrafts[page.id]} operation={page.blocked} />
         : <UnavailableAction blocked={page.blocked} />)}
     </DetailDrawer>}

@@ -12,6 +12,7 @@ import { panelDrilldownParam, panelDrilldownUrl, panelFindingResults } from "../
 import { AssetChart, categoryLabel, FindingChart, Panel } from "./charts";
 import { useSource, type Result } from "./data";
 import { AppShell, viewLabel } from "./app-shell";
+import { AdvisorLauncher } from "./advisor-launcher";
 import { DetailDrawer } from "./detail-drawer";
 
 const stateLabel = { reporting: "Reporting", stale: "Stale", unknown: "No check-in" };
@@ -147,7 +148,9 @@ export function Dashboard() {
           <dt>Severity</dt><dd className="capitalize">{finding.severity}</dd><dt>Status</dt><dd className="capitalize">{finding.status}</dd>
           <dt>Site</dt><dd>{siteName(finding.site_id)}</dd><dt>First seen</dt><dd>{formatDate(timestamp(finding.first_seen_at))}</dd>
           <dt>Evidence freshness</dt><dd className="capitalize">{finding.evidence_freshness}</dd>
-        </dl><div className="recommendation"><strong>Recommendation</strong><p>{finding.recommendation}</p></div></>;
+        </dl><div className="recommendation"><strong>Recommendation</strong><p>{finding.recommendation}</p></div>
+          <AdvisorLauncher key={JSON.stringify([finding.site_id, finding.finding_id])}
+            scope={{ ...scope, site: finding.site_id, finding: finding.finding_id }} /></>;
       }
       const interval = scope.bucket === null ? undefined : intervals?.[scope.bucket];
       const rows = scopedRows ?? filterFindings(priority, scope.severity, interval);
@@ -220,6 +223,8 @@ export function Dashboard() {
 
   return <AppShell view={currentView} site={scopeName}
     snapshot={now ? `Snapshot requested ${formatDate(now)}` : "Connecting to Control Tower…"}
+    advisorFinding={scope.view === "findings" && scope.finding ? findings?.find(row =>
+      row.finding_id === scope.finding && (!scope.site || row.site_id === scope.site)) : undefined}
     findingTotal={findingTotal} search={{ scope: overview, assets: scopedAssets, findings, pending: !assets || (!findings && !findingError), truncated }}>
       <header className="heading"><div><span className="eyebrow">Asset intelligence</span><h1>{viewLabel(currentView)}</h1>
         {showOverview && <p>See what’s connected, what changed, and where to focus next.</p>}</div>

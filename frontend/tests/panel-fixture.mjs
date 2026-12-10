@@ -44,6 +44,8 @@ const themeSelector = await import("../app/theme-toggle.tsx");
 const operatorSettings = await import("../app/workspaces/operator-settings.tsx");
 const operatorSignIn = await import("../app/operator-signin.tsx");
 const advisorAnswer = await import("../app/advisor-answer.tsx");
+export const { HeaderControls } = await import("../app/header-controls.tsx");
+export const { AdvisorLauncher } = await import("../app/advisor-launcher.tsx");
 hooks.deregister();
 
 const scope = readScope(new URLSearchParams("view=findings&site=site-a&range=7d&asOf=2026-11-27T12:00:00Z&severity=high"));

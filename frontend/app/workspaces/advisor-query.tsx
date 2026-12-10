@@ -78,7 +78,7 @@ export function AdvisorQuery({ scope }: { scope: Scope }) {
     <Link className="text-link" href={workspaceHref(scope, "settings", "account")} prefetch={false}>Open operator account</Link></div>;
   if (entitlement !== "entitled" || session.kind !== "active") return <OperatorReadFailure status={403} scope={scope} fallback="" />;
   const authority = advisorAuthorityKey(session.session);
-  return <AdvisorQueryForm key={authority} authority={authority} session={session.session} scope={scope} refresh={refresh} accept={accept} />;
+  return <AdvisorQueryForm key={JSON.stringify([authority, scope.finding])} authority={authority} session={session.session} scope={scope} refresh={refresh} accept={accept} />;
 }
 
 function AdvisorQueryForm({ authority, session, scope, refresh, accept }: {
@@ -87,7 +87,11 @@ function AdvisorQueryForm({ authority, session, scope, refresh, accept }: {
   const site = scope.site;
   const ids = { question: useId(), hosted: useId(), status: useId() };
   const [findings, setFindings] = useState<Findings>({ kind: "loading" });
-  const [finding, setFinding] = useState("");
+  const [selection, setFinding] = useState<string | undefined>();
+  const requested = scope.finding;
+  const unavailable = !!requested && selection === undefined &&
+    (findings.kind !== "ready" || !findings.options.some(option => option.id === requested));
+  const finding = selection ?? (unavailable ? "" : requested ?? "");
   const [question, setQuestion] = useState("");
   const [error, setError] = useState<string>();
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
@@ -127,6 +131,7 @@ function AdvisorQueryForm({ authority, session, scope, refresh, accept }: {
 
   async function ask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (unavailable) return;
     const problem = checkWorkflowDraft(workflowDrafts.advisor, { question });
     setError(problem);
     if (problem) return;
@@ -173,6 +178,9 @@ function AdvisorQueryForm({ authority, session, scope, refresh, accept }: {
   const answer = phase.kind === "answer" && phase.reading.kind === "answer" ? phase.reading.response : undefined;
   return <section className="panel panel-pad advisor-query" aria-label="Ask the Advisor">
     <form className="workspace-draft-form advisor-query-form" noValidate onSubmit={ask} aria-describedby={ids.status}>
+      {unavailable && <p role="status">{findings.kind === "loading" ? "Checking this finding..." :
+        "This finding is unavailable in the current site list."}
+        <button type="button" className="quiet-button" onClick={() => setFinding("")}>Ask about the site instead</button></p>}
       <label><span>Finding (optional)</span>
       <select value={finding} onChange={event => { setFinding(event.currentTarget.value); discard(); }}
         disabled={findings.kind !== "ready"}>
@@ -194,7 +202,7 @@ function AdvisorQueryForm({ authority, session, scope, refresh, accept }: {
         <p id={ids.hosted} className="muted">Unavailable: hosted providers need a separate owner approval. Questions stay in this deployment.</p>
       </fieldset>
       <div className="workspace-controls">
-        <button type="submit" className="shell-control workspace-button" disabled={phase.kind === "asking"}>Ask Advisor</button>
+        <button type="submit" className="shell-control workspace-button" disabled={unavailable || phase.kind === "asking"}>Ask Advisor</button>
       </div>
     </form>
     <p id={ids.status} className="muted" role="status">{phase.kind === "asking" ? "Asking the Advisor…" : "Answers are advisory and cite recorded evidence for this site."}</p>
