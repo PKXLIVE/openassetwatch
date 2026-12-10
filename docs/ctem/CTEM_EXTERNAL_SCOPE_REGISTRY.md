@@ -1,8 +1,10 @@
 # CTEM Verified External Scope Registry
 
 **Status:** IMPLEMENTED (first `CTEM-GAP-03` slice: registry, audit history,
-and guard). No external source, provider adapter, exposure derivation, or
-decision change exists yet.
+and guard). No external source, provider adapter, or decision change exists
+yet. Exposure is derived separately, from reviewed configuration evidence, and
+never from scope records; see
+[CTEM_SERVICE_EXPOSURE_EVIDENCE.md](CTEM_SERVICE_EXPOSURE_EVIDENCE.md).
 
 The registry records which external scope an operator has verified for a site,
 so that future read-only external enrichment can be limited to scope the

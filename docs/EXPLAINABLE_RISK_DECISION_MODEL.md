@@ -292,7 +292,10 @@ cannot prove Internet exposure. An absent observation cannot prove
 
 The current repository does not yet have a complete durable exposure model.
 Until that exists, most findings will carry `unknown` or `not-applicable`.
-That is an honest intermediate state.
+That is an honest intermediate state. A per-service exposure state derived from
+operator-reviewed configuration evidence is implemented but is not yet a
+decision input; see
+[CTEM_SERVICE_EXPOSURE_EVIDENCE.md](ctem/CTEM_SERVICE_EXPOSURE_EVIDENCE.md).
 
 ### Asset importance
 
