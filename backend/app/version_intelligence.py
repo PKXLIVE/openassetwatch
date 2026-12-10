@@ -243,6 +243,11 @@ def compare_versions(
         return VersionComparison("invalid", None, "version-missing")
     if not _SAFE_VERSION_RE.fullmatch(left) or not _SAFE_VERSION_RE.fullmatch(right):
         return VersionComparison("invalid", None, "version-contains-unsupported-characters")
+    if ecosystem == "git-release":
+        # Upstream release tags use three numeric parts and an optional numbered release candidate.
+        if not all(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?", value) for value in (left, right)):
+            return VersionComparison("unsupported", None, "unsupported-git-release")
+        return VersionComparison("supported", _compare_tuple(Version(left), Version(right)), "git-release-order")
     if left == right:
         return VersionComparison("supported", 0, "exact-equality")
     try:

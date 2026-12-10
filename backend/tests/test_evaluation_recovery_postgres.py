@@ -82,6 +82,59 @@ class EvaluationRecoveryPostgresTests(OperatorAccessPostgresTests):
 
     # ----- red witnesses named by the amendment ---------------------------------
 
+    def test_owner_and_drainer_share_capacity(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from app import vulnerability_service as vs
+        from app.finding_obligations import SqlFindingObligationStore
+        store = SqlFindingObligationStore()
+        with self.database_engine.begin() as conn:
+            conn.execute(text("INSERT INTO sites(site_id,name) VALUES ('site-c','C')"))
+        self.lifecycle_sites("site-a","site-b","site-c")
+        a = self.LIFECYCLE_A
+        self.import_lifecycle_catalog(self.lifecycle_advisory(a,severity="medium",cvss=5.5,fixed="1.2.0"),self.lifecycle_defaults()[1])
+        with patch.object(SqlFindingObligationStore,"claim_owned",return_value=None):
+            run = vs.evaluate_vulnerabilities(trigger_type="manual",advisory_id=self.advisory_id(a))
+        self.assertEqual(self.obligation_states(run.run_id),["pending"]*3)
+        self.advance(3600)
+        # Mixed ownership: a drainer occupies one slot before two owners compete.
+        claimed = store.claim_due(limit=1)
+        self.assertEqual(len(claimed),1)
+        barrier = Barrier(2)
+        def owner():
+            barrier.wait(20)
+            return store.claim_owned(run.run_id)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            owners = [item for item in pool.map(lambda _:owner(),range(2)) if item]
+        self.assertEqual(len(owners),1)
+        self.assertNotEqual(owners[0].site_id,claimed[0].site_id)
+        self.assertIsNone(store.claim_owned(run.run_id))
+        self.assertEqual(store.claim_due(),[])
+
+    def test_stale_risk_does_not_settle_and_retry_commits_risk(self):
+        from app import vulnerability_service as vs
+        from datetime import timedelta
+        from app.finding_store import SqlFindingStore
+        run = self.failing_obligation()
+        (before,) = self.rows("SELECT r.started_at FROM site_risk_scores s JOIN finding_evaluation_runs r ON r.run_id=s.evaluation_run_id WHERE s.site_id='site-a'")
+        old = SqlFindingStore.replace_risk
+        def stale(store,**kw):
+            return old(store,**{**kw,"snapshot_at":before["started_at"]-timedelta(seconds=1)})
+        self.advance(3600)
+        with patch.object(SqlFindingStore,"replace_risk",stale):
+            vs.recover_finding_obligations(requested_by="alpha-qualification")
+        failed=self.unit_of(run.run_id)
+        self.assertEqual(failed["state"],"failed")
+        self.assertIsNone(failed["risk_stage_at"])
+        self.assertIsNone(failed["settled_at"])
+        self.advance(3600)
+        vs.recover_finding_obligations(requested_by="alpha-qualification")
+        unit=self.unit_of(run.run_id)
+        self.assertEqual(unit["state"],"completed")
+        self.assertIsNotNone(unit["risk_stage_at"])
+        (score,)=self.rows("SELECT evaluation_run_id FROM site_risk_scores WHERE site_id='site-a'")
+        self.assertEqual(score["evaluation_run_id"],unit["findings_receipt"])
+
     def test_an_overlapping_recoverer_never_charges_a_second_attempt_for_work_in_flight(self) -> None:
         """Two recoverers, the first still evaluating: the obligation is attempted, and charged, once."""
 
@@ -180,6 +233,39 @@ class EvaluationRecoveryPostgresTests(OperatorAccessPostgresTests):
                             headers={"Idempotency-Key": key})
 
     # ----- leases, fencing and charges --------------------------------------
+
+    def test_missing_join_leaves_pair_outstanding_until_visible(self) -> None:
+        from app import finding_service, vulnerability_service
+
+        run = self.failing_obligation()
+        from app.finding_obligations import InputsChanged
+        risk_sql = "SELECT * FROM asset_risk_scores WHERE site_id='site-a' ORDER BY asset_id"
+        factors_sql = "SELECT * FROM risk_factors WHERE site_id='site-a' ORDER BY asset_id, risk_factor_id"
+        risk = self.rows(risk_sql)
+        factors = self.rows(factors_sql)
+        self.assertTrue(risk and factors)
+        original = finding_service._load_inputs
+
+        def omit_assets(**kwargs):
+            sites, sensors, _ = original(**kwargs)
+            return sites, sensors, []
+
+        self.advance(3600)
+        with patch.object(finding_service, "_load_inputs", side_effect=omit_assets):
+            vulnerability_service.recover_finding_obligations(requested_by="omitted-pair")
+            with self.assertRaises(InputsChanged):
+                finding_service.evaluate_findings(trigger_type="manual", site_id="site-a")
+        self.assertEqual(self.rows(risk_sql), risk)
+        self.assertEqual(self.rows(factors_sql), factors)
+        unit = self.unit_of(run.run_id)
+        self.assertIsNone(unit["settled_at"])
+        pairs = self.rows("SELECT covered_at FROM finding_obligation_pairs WHERE obligation_id = :id",
+                          id=unit["obligation_id"])
+        self.assertTrue(pairs)
+        self.assertTrue(all(row["covered_at"] is None for row in pairs))
+        self.advance(3600)
+        vulnerability_service.recover_finding_obligations(requested_by="pair-visible")
+        self.assertEqual(self.unit_of(run.run_id)["state"], "completed")
 
     def test_a_lost_lease_releases_unstarted_work_free_and_charges_started_work_once(self) -> None:
         from app import finding_service

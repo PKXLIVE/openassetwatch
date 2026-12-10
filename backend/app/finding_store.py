@@ -720,8 +720,6 @@ class SqlFindingStore:
                     "hashtext('openassetwatch-risk')::bigint)"
                 )
             )
-            if stage_hook is not None:
-                stage_hook(connection)
             newest = connection.execute(
                 text(
                     """
@@ -735,7 +733,13 @@ class SqlFindingStore:
                 {"site_id": site_id},
             ).scalar_one_or_none()
             if newest is not None and newest > snapshot_at:
+                if stage_hook is not None:
+                    # Obligation settlement needs risk computed from these committed findings.
+                    # Leave the unit outstanding so recovery takes a fresh snapshot.
+                    raise RuntimeError("risk snapshot superseded before obligation settlement")
                 return
+            if stage_hook is not None:
+                stage_hook(connection)
             recorded = self._recorded_asset_risk(connection, site_id=site_id)
             wanted = {(score.site_id, score.asset_id): score for score in asset_scores}
             stale = [key for key in recorded if key not in wanted]

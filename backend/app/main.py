@@ -212,6 +212,7 @@ from .hub_contracts import (
     SensorEnrollmentExchangeResponse,
     SensorEnrollmentListResponse,
     SensorEnrollmentPublic,
+    SensorSummary,
     SensorSummaryResponse,
     SiteIntelligenceSummaryResponse,
 )
@@ -4301,11 +4302,23 @@ def api_hub_site_summaries(
 @app.get("/api/v1/hub/sensors", response_model=SensorSummaryResponse)
 def api_hub_sensors(
     request: Request,
+    site_id: str | None = Query(default=None, min_length=1, max_length=128),
 ):
-    operator_read_held(request)
     try:
-        tools = build_read_only_hub_tools()
-        return {"sensors": tools.run("sensor_health")["items"], "data_as_of": tools.data_as_of()}
+        with operator_read_sites(request, "inventory.read") as grants:
+            if not site_id:
+                raise HTTPException(status_code=400, detail="select a site")
+            if not site_visible(grants, site_id):
+                raise HTTPException(status_code=404, detail="site not found")
+            rows = list_agent_enrollments(site_id=site_id, authorized_sites=(site_id,))
+            enrolled = [row for row in rows if row["agent_type"] == "network-sensor"]
+            tools = ReadOnlyHubTools(sites=[], sensors=enrolled, assets=[])
+            sensors = [
+                {key: sensor[key] for key in SensorSummary.model_fields}
+                for sensor in tools.sensors
+            ]
+            seen = (sensor["last_seen_at"] for sensor in sensors if sensor["last_seen_at"])
+            return {"sensors": sensors, "data_as_of": max(seen, default=None)}
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load sensor intelligence summary") from exc
 

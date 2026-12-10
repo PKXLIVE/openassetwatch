@@ -371,22 +371,24 @@ def _obligation_hooks(
 
     if attempt is None and not visible_units:
         return None
-    from .finding_obligations import CoverageScope, cover, guard
+    from .finding_obligations import CoverageScope, cover, guard, require_visible_pairs
 
-    expected: dict[str, Any] = {}
-    if attempt is not None and match_scope is not None:
-        decided = {
-            str(match.get("match_id")): match.get("evaluated_at")
-            for asset in assets
-            for match in (asset.get("vulnerability_matches") or [])
-            if isinstance(match, dict)
-        }
-        # Only pairs the snapshot read: a pair it could not see (its asset or
-        # component no longer listed) is not evaluated, so it is not compared.
-        expected = {
-            str(match_id): decided[str(match_id)] for match_id in match_scope if str(match_id) in decided
-        }
+    # Match and asset inventories can be read in different snapshots. A match
+    # detached from its asset was never presented to the rules.
+    observed = {
+        str(match["match_id"]): match["evaluated_at"]
+        for asset in assets if asset_id is None or asset.get("asset_id") == asset_id
+        for match in (asset.get("vulnerability_matches") or [])
+        if isinstance(match, dict) and match.get("match_id") and match.get("evaluated_at") is not None
+    }
+    requested = None if match_scope is None else frozenset(map(str, match_scope))
+    if requested is not None and requested.difference(observed):
+        from .finding_obligations import InputsChanged
+
+        raise InputsChanged("requested pair missing from finding inputs")
+    expected = {key: observed[key] for key in requested} if requested is not None else {}
     scope = CoverageScope(
+        observed_match_ids=frozenset(observed),
         visible_unit_ids=tuple(visible_units or ()),
         finding_run_id=finding_run_id,
         match_ids=frozenset(str(value) for value in match_scope) if match_scope is not None else None,
@@ -395,6 +397,8 @@ def _obligation_hooks(
 
     def stage(name: str):
         def run(connection: Any) -> None:
+            if name == "findings":
+                require_visible_pairs(connection, scope)
             if attempt is not None:
                 guard(connection, attempt, name, receipt=finding_run_id if name == "findings" else None,
                       expected=expected)

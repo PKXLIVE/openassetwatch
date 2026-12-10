@@ -235,6 +235,7 @@ class CoverageScope:
 
     visible_unit_ids: tuple[str, ...]
     finding_run_id: str
+    observed_match_ids: frozenset[str] = frozenset()
     match_ids: frozenset[str] | None = None
     asset_id: str | None = None
 
@@ -294,6 +295,23 @@ def guard(connection: Any, attempt: Attempt, stage: str, *, receipt: str | None 
     )
 
 
+def require_visible_pairs(connection: Any, scope: CoverageScope) -> None:
+    """Refuse to reconcile an incomplete asset or site snapshot with outstanding pair work."""
+    if not scope.visible_unit_ids or scope.match_ids is not None:
+        return
+    missing = connection.execute(
+        text(
+            "SELECT 1 FROM finding_obligation_pairs WHERE obligation_id = ANY(CAST(:units AS text[])) "
+            "AND covered_at IS NULL AND (CAST(:asset AS text) IS NULL OR asset_id = :asset) "
+            "AND NOT (match_id = ANY(CAST(:observed AS text[]))) LIMIT 1"
+        ),
+        {"units": sorted(scope.visible_unit_ids), "asset": scope.asset_id,
+         "observed": sorted(scope.observed_match_ids)},
+    ).scalar_one_or_none()
+    if missing is not None:
+        raise InputsChanged("outstanding pair missing from finding inputs")
+
+
 def cover(connection: Any, scope: CoverageScope, *, attempt: Attempt | None = None) -> list[str]:
     """Record what a complete evaluation covered and settle every unit it fully covers.
 
@@ -330,12 +348,14 @@ def cover(connection: Any, scope: CoverageScope, *, attempt: Attempt | None = No
                 SET covered_at = :now, covered_by_run_id = :run_id
                 WHERE obligation_id = ANY(CAST(:units AS text[]))
                   AND covered_at IS NULL
+                  AND match_id = ANY(CAST(:observed_ids AS text[]))
                   AND (CAST(:match_ids AS text[]) IS NULL OR match_id = ANY(CAST(:match_ids AS text[])))
                   AND (CAST(:asset_id AS text) IS NULL OR asset_id = :asset_id)
                 RETURNING obligation_id
                 """
             ),
             {"now": now, "run_id": scope.finding_run_id, "units": pair_units,
+             "observed_ids": sorted(scope.observed_match_ids),
              "match_ids": sorted(scope.match_ids) if scope.match_ids is not None else None,
              "asset_id": scope.asset_id},
         ).scalars().all()
@@ -345,8 +365,10 @@ def cover(connection: Any, scope: CoverageScope, *, attempt: Attempt | None = No
     remaining = {
         str(row["obligation_id"])
         for row in connection.execute(
-            text("SELECT DISTINCT obligation_id FROM finding_obligation_pairs "
-                 "WHERE obligation_id = ANY(CAST(:units AS text[])) AND covered_at IS NULL"),
+            text("SELECT unit AS obligation_id FROM unnest(CAST(:units AS text[])) AS ids(unit) "
+                 "WHERE NOT EXISTS (SELECT 1 FROM finding_obligation_pairs p WHERE p.obligation_id = unit) "
+                 "OR EXISTS (SELECT 1 FROM finding_obligation_pairs p WHERE p.obligation_id = unit "
+                 "AND p.covered_at IS NULL)"),
             {"units": pair_units},
         ).mappings()
     } if pair_units else set()
@@ -435,18 +457,24 @@ class SqlFindingObligationStore:
 
         with self._transaction() as connection:
             self._bounded(connection)
+            connection.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext('openassetwatch-finding-obligation-claims')::bigint)")
+            )
             now = current_time(connection)
             value = connection.execute(
                 text(
                     """
-                    SELECT obligation_id FROM finding_obligations
-                    WHERE run_id = :run_id AND state = 'pending' AND fence = 0
-                    ORDER BY site_id, obligation_id
+                    SELECT candidate.obligation_id FROM finding_obligations AS candidate
+                    WHERE candidate.run_id = :run_id AND candidate.state = 'pending' AND candidate.fence = 0
+                      AND (SELECT count(*) FROM finding_obligations WHERE state = 'running') < :total
+                      AND (SELECT count(*) FROM finding_obligations AS busy WHERE busy.state = 'running'
+                           AND busy.site_id = candidate.site_id) < :per_site
+                    ORDER BY candidate.site_id, candidate.obligation_id
                     LIMIT 1
                     FOR UPDATE SKIP LOCKED
                     """
                 ),
-                {"run_id": run_id},
+                {"run_id": run_id, "total": MAX_RUNNING_TOTAL, "per_site": MAX_RUNNING_PER_SITE},
             ).scalar_one_or_none()
             if value is None:
                 return None

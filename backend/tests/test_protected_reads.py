@@ -60,6 +60,7 @@ def setUpModule() -> None:
     unittest.addModuleCleanup(guard.stop)
 
 SITE_SCOPED = {
+    "/api/v1/hub/sensors": "inventory.read",
     "/api/v1/sites": "inventory.read",
     "/api/v1/agents": "inventory.read",
     "/api/v1/assets": "inventory.read",
@@ -138,7 +139,6 @@ HELD = {
     "/api/v1/findings/rules",
     "/api/v1/decisions/rules",
     "/api/v1/verification/rules",
-    "/api/v1/hub/sensors",
     "/api/v1/hub/sites/summary",
     "/api/v1/ai/status",
 }
@@ -217,6 +217,7 @@ def sample(path: str, name: str) -> str:
 # Reads that require a query value only after authorization (so an unauthorized
 # caller is refused before validation): their sample names it explicitly.
 AUTHORIZED_REQUIRED_QUERY = {
+    "/api/v1/hub/sensors": ("site_id",),
     "/api/v1/vulnerabilities/evaluation-obligations": ("site_id",),
 }
 

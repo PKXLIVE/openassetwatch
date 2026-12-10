@@ -1039,6 +1039,19 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.same_refusal(alice, f"/findings/{findings['site-a']}", "/findings/fnd_" + "0" * 32)
         self.assertEqual(alice.call("GET", "/auth/session").status, 200)
 
+    def test_sensor_reads_require_a_site_grant(self):
+        operators = self.principals()
+        path = "/hub/sensors?site_id="
+        self.assertEqual(self.browser().call("GET", path + "site-a").status, 401)
+        for who, site in (("alice","site-b"),("bob","site-a"),("carol","site-a")):
+            self.assertEqual(operators[who].call("GET", path + site).status, 404)
+        for who, site in (("alice","site-a"),("bob","site-b"),("admin","site-a")):
+            reply = operators[who].call("GET", path + site)
+            self.assertEqual(reply.status, 200, reply.body)
+            self.assertEqual(reply.body, {"sensors": [], "data_as_of": None})
+
+        self.assertEqual(operators["alice"].call("GET", "/hub/sensors").status, 400)
+
     def test_held_and_administrator_reads_with_real_sessions(self) -> None:
         # The identity modules bind the engine at import, like their own gated suites patch them.
         for module in ("app.endpoint_agent_identity", "app.sensor_identity"):
@@ -1047,7 +1060,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                 patcher.start()
                 self.addCleanup(patcher.stop)
         principals = self.principals()
-        for path in ("/kev/status", "/classifications", "/temporal/metrics", "/ai/status", "/hub/sensors"):
+        for path in ("/kev/status", "/classifications", "/temporal/metrics", "/ai/status"):
             for name in ("admin", "alice"):
                 with self.subTest(path=path, principal=name):
                     self.assertRefused(principals[name].call("GET", path), 403, "permission_denied")
