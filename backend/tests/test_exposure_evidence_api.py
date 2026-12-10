@@ -5,13 +5,11 @@ from __future__ import annotations
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from pydantic import ValidationError
 from sqlalchemy.exc import IntegrityError, OperationalError
-from starlette.datastructures import QueryParams
 
 from app.exposure_evidence import ExposureValueError, derive_service_exposure, evidence_digest
 from app.exposure_evidence_contracts import (
@@ -29,13 +27,21 @@ from app.main import (
 )
 from tests.http_server import LiveServer
 from tests.test_exposure_evidence import ev
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import operator_request, operator_session
 
 # A fixed time in the past: the route refuses cutoffs later than the real current time.
 NOW = datetime(2026, 1, 15, 12, 0, tzinfo=timezone.utc)
 TOKEN = "test-admin-token"
 # Direct calls of the read route carry no query parameters beyond its arguments.
-NO_QUERY = SimpleNamespace(query_params=QueryParams(""))
+# A read with no query string, carrying a fixture operator session.
+NO_QUERY = operator_request()
 EVIDENCE_ID = "exv_" + "a" * 32
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
 
 
 class _DatabaseError(Exception):
@@ -80,9 +86,8 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         self.addCleanup(store_patch.stop)
 
     def calls(self):
+        # The read takes the operator session instead; see test_the_read_requires_an_operator_session.
         return (
-            lambda token: admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443,
-                                                 as_of=None, admin_token=token),
             lambda token: admin_record_exposure_evidence(record_request(), "site-a", admin_token=token),
             lambda token: admin_withdraw_exposure_evidence(
                 ExposureEvidenceWithdrawRequest(actor="sam", reason="wrong service", expected_revision=1),
@@ -102,10 +107,28 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         self.store.assert_not_called()
         self.assertFalse(self.store.method_calls)
 
+    def test_the_read_requires_an_operator_session(self) -> None:
+        for request, refusal in ((operator_request(session=False), (401, "authentication_required")),
+                                 (operator_request(session=False, admin_token=TOKEN), (401, "authentication_required")),
+                                 (operator_request(admin_token=TOKEN), (400, "ambiguous_principal"))):
+            with self.subTest(refusal=refusal):
+                with self.assertRaises(OperatorAccessError) as raised:
+                    admin_service_exposure(request, "site-a", asset_id="asset-1", protocol="tcp", port=443,
+                                           as_of=None)
+                self.assertEqual((raised.exception.status, raised.exception.code), refusal)
+        self.assertFalse(self.store.method_calls)
+
+    def test_a_site_outside_the_grants_is_refused_like_an_asset_outside_the_site(self) -> None:
+        with operator_session(administrator=False, sites={"site-a": "viewer"}):
+            with self.assertRaises(HTTPException) as raised:
+                admin_service_exposure(NO_QUERY, "site-b", asset_id="asset-1", protocol="tcp", port=443, as_of=None)
+        self.assertEqual((raised.exception.status_code, raised.exception.detail),
+                         (404, "asset not found in this site"))
+        self.assertFalse(self.store.method_calls)
+
     def test_read_leaves_the_default_cutoff_to_the_store_and_validates_the_result(self) -> None:
         self.store.service_exposure.return_value = exposure_result()
-        result = admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=None,
-                                        admin_token=TOKEN)
+        result = admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=None)
         ServiceExposureResponse.model_validate(result)
         kwargs = self.store.service_exposure.call_args.kwargs
         self.assertEqual((kwargs["asset_id"], kwargs["protocol"], kwargs["port"]), ("asset-1", "tcp", 443))
@@ -117,27 +140,25 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         # The handler does not compare a cutoff with the application clock;
         # the store compares it with database time.
         for as_of in (NOW, datetime.now(timezone.utc) + timedelta(hours=1)):
-            admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of,
-                                   admin_token=TOKEN)
+            admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=as_of)
             self.assertEqual(self.store.service_exposure.call_args.kwargs["as_of"], as_of)
         self.store.service_exposure.side_effect = ExposureValueError("as_of cannot be in the future")
         with self.assertRaises(HTTPException) as raised:
             admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443,
-                                   as_of=datetime.now(timezone.utc) + timedelta(hours=1), admin_token=TOKEN)
+                                   as_of=datetime.now(timezone.utc) + timedelta(hours=1))
         self.assertEqual((raised.exception.status_code, raised.exception.detail),
                          (400, "as_of cannot be in the future"))
         self.store.reset_mock(side_effect=True)
         with self.assertRaises(HTTPException) as raised:
             admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443,
-                                   as_of=NOW.replace(tzinfo=None), admin_token=TOKEN)
+                                   as_of=NOW.replace(tzinfo=None))
         self.assertEqual(raised.exception.status_code, 400)
         self.store.service_exposure.assert_not_called()
 
     def test_an_asset_outside_the_site_is_not_found(self) -> None:
         self.store.service_exposure.return_value = None
         with self.assertRaises(HTTPException) as raised:
-            admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=None,
-                                   admin_token=TOKEN)
+            admin_service_exposure(NO_QUERY, "site-a", asset_id="asset-1", protocol="tcp", port=443, as_of=None)
         self.assertEqual(raised.exception.status_code, 404)
 
     def test_record_and_withdraw_leave_the_time_to_the_store_and_return_the_audit_event(self) -> None:
@@ -193,7 +214,9 @@ class ExposureEvidenceApiTests(unittest.TestCase):
         self.assertIn(("/api/v1/admin/sites/{site_id}/service-exposure", ("GET",)), routes)
         self.assertIn(("/api/v1/admin/sites/{site_id}/exposure-evidence", ("POST",)), routes)
         self.assertIn(("/api/v1/admin/sites/{site_id}/exposure-evidence/{evidence_id}/withdraw", ("POST",)), routes)
-        exposure_routes = [path for path, _ in routes if "exposure" in path]
+        # Critical exposure decisions are separate read-only projections, not exposure evidence routes.
+        exposure_routes = [path for path, _ in routes
+                           if "exposure" in path and not path.startswith("/api/v1/critical-exposures")]
         self.assertEqual(len(exposure_routes), 3)
 
 
@@ -230,8 +253,8 @@ class ExposureEvidenceHttpTests(unittest.TestCase):
         store_patch.start()
         self.addCleanup(store_patch.stop)
 
-    def get(self, query: str, *, token: str | None = TOKEN) -> tuple[int, object]:
-        return self.server.request("GET", f"{READ_PATH}?{query}", token=token)
+    def get(self, query: str, *, session: bool = True) -> tuple[int, object]:
+        return self.server.request("GET", f"{READ_PATH}?{query}", session=session)
 
     def test_unknown_query_parameters_are_refused_before_the_store_is_called(self) -> None:
         for query in ("asset_id=asset-1&protocol=tcp&port=443&asof=2026-01-01T00:00:00Z",
@@ -249,8 +272,8 @@ class ExposureEvidenceHttpTests(unittest.TestCase):
                 self.assertEqual(status, 400)
                 self.assertRegex(body["detail"], r"^repeated query parameter: ")
         self.store.service_exposure.assert_not_called()
-        # Authentication is checked first, as on the other administrative routes.
-        self.assertEqual(self.get("asset_id=asset-1&protocol=tcp&port=443&asof=x", token="wrong")[0], 401)
+        # Authentication is checked first, as on the other protected reads.
+        self.assertEqual(self.get("asset_id=asset-1&protocol=tcp&port=443&asof=x", session=False)[0], 401)
 
     def test_a_valid_read_returns_the_store_result(self) -> None:
         status, body = self.get("asset_id=asset-1&protocol=tcp&port=443&as_of=2026-01-15T12%3A00%3A00%2B00%3A00")

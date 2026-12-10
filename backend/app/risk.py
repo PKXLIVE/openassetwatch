@@ -209,6 +209,10 @@ def _kev_contributions(
     for finding in findings:
         if str(finding.get("rule_id")) != "vulnerable-component":
             continue
+        # Exploitation evidence kept from a revision that is no longer
+        # verified is not current: it adds no priority.
+        if finding.get("evidence_state") not in (None, "verified"):
+            continue
         finding_id = str(finding.get("finding_id") or "")
         evidence = finding.get("evidence")
         if not isinstance(evidence, list):

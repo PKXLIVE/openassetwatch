@@ -67,7 +67,9 @@ transaction retires any prior active credential for that sensor.
 
 Credential-issuing administration fails closed unless
 `OPENASSETWATCH_ADMIN_TOKEN` is configured. Supply it in
-`X-OpenAssetWatch-Admin-Token`; never put it in a URL.
+`X-OpenAssetWatch-Admin-Token`; never put it in a URL. The `GET` routes
+below instead need an operator session holding `identity.manage`; see
+[Protected reads](OPERATOR_ACCESS.md#protected-reads).
 
 | Method and path | Result |
 | --- | --- |

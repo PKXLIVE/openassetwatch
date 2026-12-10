@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Sequence
 from uuid import uuid4
 
@@ -218,6 +218,153 @@ def _record_snapshot(record: KevRecord) -> dict[str, Any]:
     return record.model_dump(mode="json")
 
 
+def current_kev_matches_sql(condition: str = "TRUE") -> str:
+    """Current KEV evidence of every match, derived from authoritative state.
+
+    A pair is current only for an affected match whose advisory evidence is
+    verified (the shared rule), through an exact CVE alias of the advisory
+    revision it verified, listed by the active KEV catalog. Persisted
+    priority factors never decide it. ``condition`` is reviewed SQL over
+    ``vm`` that bounds the rows.
+    """
+
+    from .vulnerability_store import MATCH_EVIDENCE_LATERALS_SQL
+
+    return (
+        """
+        SELECT DISTINCT vm.match_id, vm.site_id, vm.asset_id, vm.advisory_id,
+            kr.import_id, kr.kev_record_id, kr.cve_id,
+            kr.ransomware_campaign_status
+        FROM vulnerability_matches vm
+        JOIN advisories a ON a.advisory_id = vm.advisory_id
+        """
+        + MATCH_EVIDENCE_LATERALS_SQL
+        + """
+        JOIN kev_catalog_imports kci
+          ON kci.source_id = :kev_source_id AND kci.active = TRUE
+        JOIN kev_records kr
+          ON kr.import_id = kci.import_id AND kr.active = TRUE
+        WHERE vm.match_status = 'affected'
+          AND bound.evidence_state = 'verified'
+          AND kr.cve_id IN (
+              SELECT UPPER(aa.alias) FROM advisory_aliases aa
+              WHERE aa.advisory_id = vm.advisory_id
+          )
+          AND """
+        + condition
+    )
+
+
+def _priority(ransomware_status: Any, freshness: str) -> tuple[str, float, float]:
+    ransomware = ransomware_status == "Known"
+    base = KEV_RANSOMWARE_WEIGHT if ransomware else KEV_WEIGHT
+    return (
+        "known_exploited_ransomware" if ransomware else "known_exploited",
+        base,
+        round(base * _freshness_factor(freshness), 4),
+    )
+
+
+def _date_value(value: Any) -> Any:
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value[:10]) if len(value) == 10 else datetime.fromisoformat(value)
+        except ValueError:
+            return value
+    return value
+
+
+def project_current_kev(
+    item: dict[str, Any],
+    *,
+    active: dict[str, Any] | None,
+    records: Sequence[Any],
+    now: datetime,
+) -> dict[str, Any]:
+    """The KEV projection of one match from evidence its own read derived.
+
+    ``records`` are the active catalog's records for the exact CVE aliases
+    of the verified advisory revision (empty unless the match is affected and
+    verified). Nothing here reads persisted factors.
+    """
+
+    current = now.astimezone(timezone.utc)
+    freshness = catalog_freshness(active["catalog_date_released"], now=current) if active is not None else "unavailable"
+    aliases = item.get("aliases") if isinstance(item.get("aliases"), list) else []
+    cve_aliases: list[str] = []
+    for alias in aliases:
+        if not isinstance(alias, str):
+            continue
+        try:
+            cve_aliases.append(normalize_cve(alias))
+        except ValueError:
+            continue
+    projected: list[dict[str, Any]] = []
+    if active is not None:
+        for record in records:
+            if not isinstance(record, dict) or not record.get("cve_id"):
+                continue
+            priority_status, base_weight, adjusted_weight = _priority(
+                record.get("ransomware_campaign_status"), freshness
+            )
+            projected.append(
+                {
+                    "factor_id": _identifier(
+                        "kevfac_", str(active["import_id"]), str(item.get("match_id")), str(record["cve_id"])
+                    ),
+                    "import_id": active["import_id"],
+                    "match_id": item.get("match_id"),
+                    "advisory_id": item.get("advisory_id"),
+                    "kev_record_id": record.get("kev_record_id"),
+                    "cve_id": record.get("cve_id"),
+                    "priority_status": priority_status,
+                    "source_freshness": freshness,
+                    "base_weight": base_weight,
+                    "adjusted_weight": adjusted_weight,
+                    "first_seen_at": _date_value(record.get("first_seen_at")),
+                    "current": True,
+                    "vendor_project": record.get("vendor_project"),
+                    "product": record.get("product"),
+                    "vulnerability_name": record.get("vulnerability_name"),
+                    "date_added": _date_value(record.get("date_added")),
+                    "short_description": record.get("short_description"),
+                    "required_action": record.get("required_action"),
+                    "cisa_due_date": _date_value(record.get("cisa_due_date")),
+                    "ransomware_campaign_status": record.get("ransomware_campaign_status"),
+                    "catalog_version": active.get("catalog_version"),
+                    "catalog_date_released": active.get("catalog_date_released"),
+                    "source_id": active.get("source_id"),
+                    "license_identifier": active.get("license_identifier"),
+                    "payload_sha256": active.get("payload_sha256"),
+                    "provenance": active.get("provenance") or {},
+                }
+            )
+    if item.get("match_status") != "affected":
+        state = "not-currently-affected"
+    elif projected:
+        state = (
+            "known_exploited_ransomware"
+            if any(value["priority_status"] == "known_exploited_ransomware" for value in projected)
+            else "known_exploited"
+        )
+    elif active is None:
+        state = "KEV data unavailable"
+    elif not cve_aliases:
+        state = "alias missing"
+    else:
+        state = "not_in_active_kev"
+    return {
+        "status": state,
+        "source_id": CISA_KEV_SOURCE_ID,
+        "freshness": freshness,
+        "catalog_version": str(active["catalog_version"]) if active is not None else None,
+        "exact_cve_aliases": sorted(set(cve_aliases)),
+        "records": projected,
+        "local_compromise_established": False,
+        "required_action_execution": "disabled",
+    }
+
+
 def _record_factor_deactivations(
     connection: Any,
     *,
@@ -279,31 +426,18 @@ def refresh_match_priority_factors(
     freshness = "unavailable"
     if active is not None:
         freshness = catalog_freshness(active["catalog_date_released"], now=now)
+        # The same derivation readers use: verified affected matches through
+        # the current aliases of the revision they verified.
         query = text(
-            """
-            SELECT DISTINCT vm.match_id, vm.advisory_id, vm.site_id,
-                akc.kev_record_id, akc.cve_id,
-                kr.ransomware_campaign_status
-            FROM vulnerability_matches vm
-            JOIN advisory_kev_correlations akc
-              ON akc.advisory_id = vm.advisory_id
-             AND akc.import_id = :import_id
-             AND akc.current = TRUE
-            JOIN kev_records kr
-              ON kr.import_id = akc.import_id
-             AND kr.kev_record_id = akc.kev_record_id
-             AND kr.active = TRUE
-            WHERE vm.match_id IN :match_ids
-              AND vm.match_status = 'affected'
-            ORDER BY vm.match_id, akc.cve_id
-            LIMIT :limit
-            """
-        ).bindparams(bindparam("match_ids", expanding=True))
+            "SELECT * FROM ("
+            + current_kev_matches_sql("vm.match_id = ANY(CAST(:match_ids AS text[]))")
+            + ") current_kev ORDER BY match_id, cve_id LIMIT :limit"
+        )
         desired_rows = connection.execute(
             query,
             {
                 "match_ids": bounded_ids,
-                "import_id": active["import_id"],
+                "kev_source_id": CISA_KEV_SOURCE_ID,
                 "limit": MAX_KEV_FACTORS + 1,
             },
         ).mappings().all()
@@ -693,25 +827,16 @@ def import_kev_catalog(
         )
 
     freshness = catalog_freshness(catalog.catalog_date_released, now=now)
+    # Factors (an audit trail) follow the same derivation readers use: only a
+    # verified affected match, through a current exact alias of the advisory
+    # revision it verified. A pending or superseded revision gets none.
     factor_rows = connection.execute(
         text(
-            """
-            SELECT DISTINCT vm.match_id, vm.advisory_id, vm.site_id,
-                akc.kev_record_id, akc.cve_id,
-                kr.ransomware_campaign_status
-            FROM advisory_kev_correlations akc
-            JOIN vulnerability_matches vm ON vm.advisory_id = akc.advisory_id
-            JOIN kev_records kr
-              ON kr.import_id = akc.import_id
-             AND kr.kev_record_id = akc.kev_record_id
-            WHERE akc.import_id = :import_id
-              AND akc.current = TRUE
-              AND vm.match_status = 'affected'
-            ORDER BY vm.match_id, akc.cve_id
-            LIMIT :limit
-            """
+            "SELECT * FROM ("
+            + current_kev_matches_sql()
+            + ") current_kev ORDER BY match_id, cve_id LIMIT :limit"
         ),
-        {"import_id": import_id, "limit": MAX_KEV_FACTORS + 1},
+        {"kev_source_id": CISA_KEV_SOURCE_ID, "limit": MAX_KEV_FACTORS + 1},
     ).mappings().all()
     if len(factor_rows) > MAX_KEV_FACTORS:
         raise ValueError("KEV priority-factor limit exceeded")
@@ -799,6 +924,20 @@ def import_kev_catalog(
     )
     affected_site_values: set[str] = set()
     if changed:
+        # Sites whose verified evidence the change adds now (no prior factor
+        # may exist), and below, sites with any factor for a changed CVE.
+        affected_site_values.update(
+            str(value)
+            for value in connection.execute(
+                text(
+                    "SELECT DISTINCT site_id FROM ("
+                    + current_kev_matches_sql()
+                    + ") current_kev WHERE cve_id = ANY(CAST(:changed_cves AS text[])) "
+                    "ORDER BY site_id LIMIT :limit"
+                ),
+                {"kev_source_id": CISA_KEV_SOURCE_ID, "changed_cves": changed, "limit": 10_001},
+            ).scalars().all()
+        )
         site_query = text(
             """
             SELECT DISTINCT vm.site_id
@@ -875,14 +1014,108 @@ class SqlKevStore:
         ensure_schema_ready(self._engine())
         self._schema_ready = True
 
+    def public_catalog_status(self, *, now: datetime | None = None) -> dict[str, Any]:
+        """Freshness of the active catalog only, for site-scoped readers.
+
+        Reads one row of catalog identity. It does not count priority factors,
+        matches or import history across sites, and returns no import
+        administration identity.
+        """
+
+        self.ensure_schema()
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        with self._engine().begin() as connection:
+            active = connection.execute(
+                text(
+                    "SELECT catalog_version, catalog_date_released FROM kev_catalog_imports "
+                    "WHERE source_id = :source_id AND active = TRUE"
+                ),
+                {"source_id": CISA_KEV_SOURCE_ID},
+            ).mappings().one_or_none()
+        if active is None:
+            return {"status": "KEV data unavailable", "source_id": CISA_KEV_SOURCE_ID, "freshness": "unavailable",
+                    "active_catalog": None}
+        freshness = catalog_freshness(active["catalog_date_released"], now=current)
+        return {
+            "status": "KEV catalog stale" if freshness == "stale" else "available",
+            "source_id": CISA_KEV_SOURCE_ID,
+            "freshness": freshness,
+            "active_catalog": {"catalog_version": active["catalog_version"],
+                               "catalog_date_released": active["catalog_date_released"]},
+        }
+
+    def catalog_membership(self, cve_ids: Sequence[str], *, now: datetime | None = None) -> dict[str, Any]:
+        """Exact-CVE membership of the active catalog, from one consistent read.
+
+        One statement reads the active catalog revision, its release and
+        activation times and the listed CVEs of that same revision, so a
+        catalog rotation can never mix revisions. Only catalog tables are read:
+        no priority factors, matches or other site data. ``records`` names
+        every requested CVE, with None where the revision does not list it.
+        """
+
+        self.ensure_schema()
+        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        requested = sorted({normalize_cve(value) for value in cve_ids})
+        with self._engine().begin() as connection:
+            row = connection.execute(
+                text(
+                    """
+                    SELECT kci.catalog_version, kci.catalog_date_released, kci.activated_at,
+                        COALESCE(
+                            (
+                                SELECT jsonb_agg(
+                                    jsonb_build_object('cve_id', kr.cve_id, 'kev_record_id', kr.kev_record_id,
+                                                       'ransomware_campaign_status', kr.ransomware_campaign_status)
+                                    ORDER BY kr.cve_id
+                                )
+                                FROM kev_records kr
+                                WHERE kr.import_id = kci.import_id
+                                  AND kr.cve_id = ANY(CAST(:cve_ids AS text[]))
+                            ),
+                            '[]'::jsonb
+                        ) AS listed_json
+                    FROM kev_catalog_imports kci
+                    WHERE kci.source_id = :source_id AND kci.active = TRUE
+                    """
+                ),
+                {"source_id": CISA_KEV_SOURCE_ID, "cve_ids": requested},
+            ).mappings().one_or_none()
+        if row is None:
+            return {"freshness": "unavailable", "active_catalog": None, "activated_at": None, "records": {}}
+        listed = {
+            str(item["cve_id"]): {"kev_record_id": str(item["kev_record_id"]), "cve_id": str(item["cve_id"]),
+                                  "ransomware_campaign_status": item.get("ransomware_campaign_status")}
+            for item in _json_value(row["listed_json"], [])
+            if isinstance(item, dict)
+        }
+        return {
+            "freshness": catalog_freshness(row["catalog_date_released"], now=current),
+            "active_catalog": {
+                "catalog_version": row["catalog_version"],
+                "catalog_date_released": row["catalog_date_released"],
+            },
+            "activated_at": row["activated_at"],
+            "records": {value: listed.get(value) for value in requested},
+        }
+
     def status(self, *, now: datetime | None = None) -> dict[str, Any]:
         self.ensure_schema()
         current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         with self._engine().begin() as connection:
             active = _active_import(connection)
             history_count = int(connection.execute(text("SELECT COUNT(*) FROM kev_catalog_imports")).scalar_one())
-            factor_count = int(connection.execute(text("SELECT COUNT(*) FROM vulnerability_priority_factors WHERE current = TRUE")).scalar_one())
-            match_count = int(connection.execute(text("SELECT COUNT(DISTINCT match_id) FROM vulnerability_priority_factors WHERE current = TRUE")).scalar_one())
+            # Derived from verified evidence in one statement, never from factor flags.
+            counts = connection.execute(
+                text(
+                    "SELECT COUNT(*) AS factors, COUNT(DISTINCT match_id) AS matches FROM ("
+                    + current_kev_matches_sql()
+                    + ") current_kev"
+                ),
+                {"kev_source_id": CISA_KEV_SOURCE_ID},
+            ).mappings().one()
+            factor_count = int(counts["factors"])
+            match_count = int(counts["matches"])
         if active is None:
             return {
                 "status": "KEV data unavailable",
@@ -936,9 +1169,9 @@ class SqlKevStore:
             "(:ransomware_status IS NULL OR kr.ransomware_campaign_status = :ransomware_status)",
             "(:date_added_from IS NULL OR kr.date_added >= :date_added_from)",
             "(:due_date_to IS NULL OR kr.cisa_due_date <= :due_date_to)",
-            "((:site_id IS NULL AND :asset_id IS NULL) OR EXISTS (SELECT 1 FROM vulnerability_priority_factors vpf JOIN vulnerability_matches vm ON vm.match_id = vpf.match_id WHERE vpf.kev_record_id = kr.kev_record_id AND vpf.current = TRUE AND (:site_id IS NULL OR vm.site_id = :site_id) AND (:asset_id IS NULL OR vm.asset_id = :asset_id)))",
-            "(:currently_affected IS NULL OR EXISTS (SELECT 1 FROM vulnerability_priority_factors vpf WHERE vpf.kev_record_id = kr.kev_record_id AND vpf.current = TRUE) = :currently_affected)",
-            "(:priority IS NULL OR EXISTS (SELECT 1 FROM vulnerability_priority_factors vpf WHERE vpf.kev_record_id = kr.kev_record_id AND vpf.current = TRUE AND vpf.priority_status = :priority))",
+            "((:site_id IS NULL AND :asset_id IS NULL) OR EXISTS (SELECT 1 FROM current_kev ck WHERE ck.kev_record_id = kr.kev_record_id AND (:site_id IS NULL OR ck.site_id = :site_id) AND (:asset_id IS NULL OR ck.asset_id = :asset_id)))",
+            "(:currently_affected IS NULL OR EXISTS (SELECT 1 FROM current_kev ck WHERE ck.kev_record_id = kr.kev_record_id) = :currently_affected)",
+            "(:priority IS NULL OR EXISTS (SELECT 1 FROM current_kev ck WHERE ck.kev_record_id = kr.kev_record_id AND (CASE WHEN ck.ransomware_campaign_status = 'Known' THEN 'known_exploited_ransomware' ELSE 'known_exploited' END) = :priority))",
         ]
         params = {
             "cve_id": normalized_cve,
@@ -952,18 +1185,31 @@ class SqlKevStore:
             "priority": priority,
             "limit": limit,
             "offset": offset,
+            "kev_source_id": CISA_KEV_SOURCE_ID,
         }
+        # Current match counts and site, asset and priority filters come from
+        # verified evidence derived in the same statement as the records.
+        derived = "WITH current_kev AS (" + current_kev_matches_sql() + ") "
         base = " FROM kev_records kr WHERE " + " AND ".join(where)
         with self._engine().begin() as connection:
             rows = connection.execute(
                 text(
-                    "SELECT kr.*, (SELECT COUNT(*) FROM vulnerability_priority_factors vpf WHERE vpf.kev_record_id = kr.kev_record_id AND vpf.current = TRUE) AS current_match_count"
+                    derived
+                    + "SELECT kr.*, (SELECT COUNT(DISTINCT ck.match_id) FROM current_kev ck WHERE ck.kev_record_id = kr.kev_record_id) AS current_match_count, "
+                    "COUNT(*) OVER () AS snapshot_total"
                     + base
                     + " ORDER BY kr.date_added DESC, kr.cve_id LIMIT :limit OFFSET :offset"
                 ),
                 params,
             ).mappings().all()
-            total = int(connection.execute(text("SELECT COUNT(*)" + base), params).scalar_one())
+            total = (
+                int(rows[0]["snapshot_total"])
+                if rows
+                else 0
+                if offset == 0
+                else int(connection.execute(text(derived + "SELECT COUNT(*)" + base), params).scalar_one())
+            )
+            rows = [{key: value for key, value in row.items() if key != "snapshot_total"} for row in rows]
         return {
             "items": [_project_record(row) for row in rows],
             "total": total,
@@ -981,104 +1227,34 @@ class SqlKevStore:
         return result
 
     def summary(self, *, site_id: str | None = None, now: datetime | None = None) -> dict[str, Any]:
+        """Current KEV evidence counts, derived from verified evidence.
+
+        Without an active catalog the counts are unknown (None), never zero.
+        """
+
         status = self.status(now=now)
         self.ensure_schema()
+        if status["active_catalog"] is None:
+            return {**status, "current": None, "site_filter": site_id}
         with self._engine().begin() as connection:
-            params = {"site_id": site_id}
+            params = {"site_id": site_id, "kev_source_id": CISA_KEV_SOURCE_ID}
             row = connection.execute(
                 text(
                     """
-                    SELECT COUNT(DISTINCT vpf.kev_record_id) AS records,
-                        COUNT(DISTINCT vpf.match_id) AS matches,
-                        COUNT(DISTINCT vm.asset_id) AS assets,
-                        COUNT(DISTINCT vm.site_id) AS sites,
-                        COUNT(DISTINCT CASE WHEN vpf.priority_status = 'known_exploited_ransomware' THEN vpf.match_id END) AS ransomware_matches
-                    FROM vulnerability_priority_factors vpf
-                    JOIN vulnerability_matches vm ON vm.match_id = vpf.match_id
-                    WHERE vpf.current = TRUE
-                      AND (:site_id IS NULL OR vm.site_id = :site_id)
+                    SELECT COUNT(DISTINCT ck.kev_record_id) AS records,
+                        COUNT(DISTINCT ck.match_id) AS matches,
+                        COUNT(DISTINCT ck.asset_id) AS assets,
+                        COUNT(DISTINCT ck.site_id) AS sites,
+                        COUNT(DISTINCT CASE WHEN ck.ransomware_campaign_status = 'Known' THEN ck.match_id END)
+                            AS ransomware_matches
+                    FROM ("""
+                    + current_kev_matches_sql("(:site_id IS NULL OR vm.site_id = :site_id)")
+                    + """) ck
                     """
                 ),
                 params,
             ).mappings().one()
         return {**status, "current": dict(row), "site_filter": site_id}
-
-    def enrich_matches(self, matches: Sequence[dict[str, Any]], *, now: datetime | None = None) -> list[dict[str, Any]]:
-        values = [dict(item) for item in matches]
-        if not values:
-            return values
-        self.ensure_schema()
-        current = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
-        match_ids = sorted({str(item.get("match_id")) for item in values if item.get("match_id")})
-        with self._engine().begin() as connection:
-            active = _active_import(connection)
-            rows = []
-            if match_ids:
-                query = text(
-                    """
-                    SELECT vpf.*, kr.vendor_project, kr.product,
-                        kr.vulnerability_name, kr.date_added,
-                        kr.short_description, kr.required_action,
-                        kr.cisa_due_date, kr.ransomware_campaign_status,
-                        kci.catalog_version, kci.catalog_date_released,
-                        kci.source_id, kci.license_identifier,
-                        kci.payload_sha256, kci.provenance_json
-                    FROM vulnerability_priority_factors vpf
-                    JOIN kev_records kr
-                      ON kr.import_id = vpf.import_id
-                     AND kr.kev_record_id = vpf.kev_record_id
-                    JOIN kev_catalog_imports kci ON kci.import_id = vpf.import_id
-                    WHERE vpf.current = TRUE AND vpf.match_id IN :match_ids
-                    ORDER BY vpf.match_id, vpf.cve_id
-                    """
-                ).bindparams(bindparam("match_ids", expanding=True))
-                rows = connection.execute(query, {"match_ids": match_ids}).mappings().all()
-        by_match: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            item = dict(row)
-            item["provenance"] = _json_value(item.pop("provenance_json", {}), {})
-            by_match.setdefault(str(item["match_id"]), []).append(item)
-        active_freshness = (
-            catalog_freshness(active["catalog_date_released"], now=current)
-            if active is not None
-            else "unavailable"
-        )
-        for item in values:
-            factors = by_match.get(str(item.get("match_id")), [])
-            aliases = item.get("aliases") if isinstance(item.get("aliases"), list) else []
-            cve_aliases = []
-            for alias in aliases:
-                if not isinstance(alias, str):
-                    continue
-                try:
-                    cve_aliases.append(normalize_cve(alias))
-                except ValueError:
-                    continue
-            if item.get("match_status") != "affected":
-                state = "not-currently-affected"
-            elif factors:
-                state = (
-                    "known_exploited_ransomware"
-                    if any(value["priority_status"] == "known_exploited_ransomware" for value in factors)
-                    else "known_exploited"
-                )
-            elif active is None:
-                state = "KEV data unavailable"
-            elif not cve_aliases:
-                state = "alias missing"
-            else:
-                state = "not_in_active_kev"
-            item["kev"] = {
-                "status": state,
-                "source_id": CISA_KEV_SOURCE_ID,
-                "freshness": active_freshness,
-                "catalog_version": str(active["catalog_version"]) if active is not None else None,
-                "exact_cve_aliases": sorted(set(cve_aliases)),
-                "records": factors,
-                "local_compromise_established": False,
-                "required_action_execution": "disabled",
-            }
-        return values
 
     def rebuild_active(self, *, now: datetime | None = None) -> dict[str, Any]:
         self.ensure_schema()

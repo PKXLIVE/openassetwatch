@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 from app.ai_advisor import (
     AdvisorQueryRequest,
+    DeterministicDemoProvider,
     OpenAICompatibleProvider,
     ProviderConfig,
     ProviderOutputError,
@@ -23,8 +24,9 @@ from app.ai_advisor import (
     load_provider_config,
     provider_status,
     run_advisor,
+    select_tools,
 )
-from app.main import api_ai_advisor_query, require_admin_token
+from app.main import require_admin_token
 from app.local_ai_transport import (
     LocalAITransportResponse,
     LocalAITransportSecurityError,
@@ -973,66 +975,123 @@ class AIAdvisorTests(unittest.TestCase):
             self.assertEqual(raised.exception.status_code, 401)
             require_admin_token("admin-test-value")
 
-    def test_query_endpoint_audits_only_question_hash_not_question(self) -> None:
-        question = "Summarize my entire environment."
-        builder = Mock(return_value=sample_tools())
-        with (
-            patch("app.main.build_read_only_hub_tools", builder),
-            patch("app.main.record_ai_advisor_run") as audit,
-            patch.dict(os.environ, {"OPENASSETWATCH_AI_PROVIDER": "demo", "OPENASSETWATCH_ADMIN_TOKEN": ""}, clear=False),
-        ):
-            response = api_ai_advisor_query(AdvisorQueryRequest(question=question))
+    # The query route's session, site and audit contract is in test_operator_advisor.
 
-        self.assertTrue(response.evidence)
-        self.assertNotEqual(audit.call_args.kwargs["question_sha256"], question)
-        self.assertEqual(len(audit.call_args.kwargs["question_sha256"]), 64)
-        self.assertNotIn(question, str(audit.call_args))
-        builder.assert_called_once_with(include_advisory_feed_evidence=False)
-
-    def test_query_includes_feed_evidence_only_with_configured_valid_admin_token(self) -> None:
-        builder = Mock(return_value=sample_tools())
-        with (
-            patch("app.main.build_read_only_hub_tools", builder),
-            patch("app.main.record_ai_advisor_run"),
-            patch.dict(
-                os.environ,
-                {"OPENASSETWATCH_AI_PROVIDER": "demo", "OPENASSETWATCH_ADMIN_TOKEN": "configured-secret"},
-                clear=False,
-            ),
-        ):
-            api_ai_advisor_query(
-                AdvisorQueryRequest(question="Summarize advisory feed status."),
-                admin_token="configured-secret",
+    def test_an_explicit_provider_is_used_instead_of_the_configured_one(self) -> None:
+        provider = Mock(name="provider")
+        provider.name, provider.mode = "demo", "demo"
+        provider.generate.return_value = GeneratedAnswer(answer="Fixture answer.")
+        with patch("app.ai_advisor.configured_provider") as configured:
+            response = run_advisor(
+                request=AdvisorQueryRequest(question="Summarize my entire environment."),
+                tools=sample_tools(),
+                provider=provider,
             )
-        builder.assert_called_once_with(include_advisory_feed_evidence=True)
+        configured.assert_not_called()
+        provider.generate.assert_called_once()
+        self.assertEqual(response.answer, "Fixture answer.")
 
-    def test_query_endpoint_returns_safe_provider_error_codes(self) -> None:
-        payload = AdvisorQueryRequest(question="Summarize my entire environment.")
-        status = ProviderStatusResponse(
-            provider="openai-compatible",
-            mode="external",
-            enabled=False,
-            available=False,
-            external_data_sharing=False,
-            message="External provider is disabled until explicitly enabled.",
+    def test_an_answer_without_evidence_states_the_limitation(self) -> None:
+        empty = ReadOnlyHubTools(now=NOW, sites=[], sensors=[], assets=[], findings=[], asset_risks=[], site_risks=[])
+        response = run_advisor(
+            request=AdvisorQueryRequest(question="Summarize my entire environment.", site_id="site-a"),
+            tools=empty,
+            provider=DeterministicDemoProvider(),
         )
-        for error, expected_status in (
-            (ProviderUnavailableError("external provider unavailable"), 503),
-            (ProviderOutputError("external provider returned malformed structured output"), 502),
-        ):
-            with self.subTest(expected_status=expected_status):
-                with (
-                    patch("app.main.build_read_only_hub_tools", return_value=sample_tools()),
-                    patch("app.main.run_advisor", side_effect=error),
-                    patch("app.main.provider_status", return_value=status),
-                    patch("app.main.record_ai_advisor_run"),
-                    patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": ""}, clear=False),
-                ):
-                    with self.assertRaises(HTTPException) as raised:
-                        api_ai_advisor_query(payload)
+        self.assertEqual(response.evidence, [])
+        self.assertLessEqual(response.confidence, 0.35)
+        self.assertIn("No supporting evidence items were available for this answer.", response.warnings)
+        self.assertIn(
+            "No evidence was recorded in the selected scope, so this answer cannot confirm or rule out any condition.",
+            response.limitations,
+        )
 
-                self.assertEqual(raised.exception.status_code, expected_status)
-                self.assertNotIn("private", raised.exception.detail.lower())
+    def test_a_selected_finding_is_cited_first(self) -> None:
+        def finding(suffix: str, severity: str) -> dict[str, object]:
+            return {"finding_id": "fnd_" + suffix * 32, "site_id": "site-a", "asset_id": "host-1", "sensor_id": None,
+                    "rule_id": "unknown-asset", "title": f"Finding {suffix}", "severity": severity, "confidence": 0.9,
+                    "status": "active", "evidence_observed_at": NOW, "evidence_freshness": "fresh"}
+
+        # The low-severity, lower-sorting finding is chosen so ordering alone would not put it first.
+        tools = ReadOnlyHubTools(
+            now=NOW, sites=[{"site_id": "site-a", "name": "A"}], sensors=[],
+            assets=[{"asset_id": "host-1", "site_id": "site-a", "observed_at": NOW, "confidence": 0.9}],
+            findings=[finding("1", "critical"), finding("9", "low")], asset_risks=[], site_risks=[],
+        )
+        chosen = "fnd_" + "9" * 32
+        response = run_advisor(
+            request=AdvisorQueryRequest(question="Why does this finding matter?", site_id="site-a", finding_id=chosen),
+            tools=tools,
+            provider=DeterministicDemoProvider(),
+        )
+        self.assertEqual(response.evidence[0].evidence_id, f"finding:{chosen}")
+
+    def test_a_selected_sensor_finding_is_kept_when_the_question_names_a_verified_asset(self) -> None:
+        sensor_finding = "fnd_" + "5" * 32
+        tools = ReadOnlyHubTools(
+            now=NOW, sites=[{"site_id": "site-a", "name": "A"}], sensors=[],
+            assets=[{"asset_id": "host-1", "site_id": "site-a", "observed_at": NOW, "confidence": 0.9,
+                     "source_authority": "authenticated-endpoint"}],
+            findings=[
+                {"finding_id": "fnd_" + "1" * 32, "site_id": "site-a", "asset_id": "host-1", "sensor_id": None,
+                 "rule_id": "unknown-asset", "title": "Asset finding", "severity": "critical", "confidence": 0.9,
+                 "status": "active", "evidence_observed_at": NOW, "evidence_freshness": "fresh"},
+                {"finding_id": sensor_finding, "site_id": "site-a", "asset_id": None, "sensor_id": "sensor-1",
+                 "rule_id": "sensor-offline", "title": "Sensor stopped reporting", "severity": "low",
+                 "confidence": 0.8, "status": "active", "evidence_observed_at": NOW, "evidence_freshness": "fresh"},
+            ],
+            asset_risks=[], site_risks=[],
+        )
+        # The question names host-1, which asset inference would otherwise make the scope.
+        request = AdvisorQueryRequest(question="Does this finding affect host-1?", site_id="site-a",
+                                      finding_id=sensor_finding)
+        response = run_advisor(request=request, tools=tools, provider=DeterministicDemoProvider())
+        self.assertEqual(response.evidence[0].evidence_id, f"finding:{sensor_finding}")
+        self.assertEqual(response.evidence[0].sensor_id, "sensor-1")
+        self.assertIn("Sensor stopped reporting", response.answer)
+        self.assertNotIn("Asset finding", response.answer)
+
+    def test_a_selected_finding_stays_selected_when_risk_contributions_are_listed(self) -> None:
+        def finding(suffix: str, severity: str) -> dict[str, object]:
+            return {"finding_id": "fnd_" + suffix * 32, "site_id": "site-a", "asset_id": "host-1", "sensor_id": None,
+                    "rule_id": "vulnerable-component", "category": "vulnerability", "match_ids": [],
+                    "title": f"Finding {suffix}", "severity": severity, "confidence": 0.9, "status": "active",
+                    "evidence_observed_at": NOW, "evidence_freshness": "fresh"}
+
+        # The other finding sorts after the chosen one, so a risk-contribution listing ends on it.
+        tools = ReadOnlyHubTools(
+            now=NOW, sites=[{"site_id": "site-a", "name": "A"}], sensors=[],
+            assets=[{"asset_id": "host-1", "site_id": "site-a", "observed_at": NOW, "confidence": 0.9}],
+            findings=[finding("1", "critical"), finding("9", "low")], asset_risks=[], site_risks=[],
+        )
+        chosen = "fnd_" + "1" * 32
+        request = AdvisorQueryRequest(question="Which risk factors explain this finding?", site_id="site-a",
+                                      finding_id=chosen)
+        self.assertIn("vulnerability_risk_contribution", select_tools(request.question))
+        response = run_advisor(request=request, tools=tools, provider=DeterministicDemoProvider())
+        self.assertEqual(response.evidence[0].evidence_id, f"finding:{chosen}")
+        self.assertIn("Finding 1", response.answer)
+        self.assertNotIn("Finding 9", response.answer)
+
+    def test_finding_selector_accepts_only_a_finding_identifier(self) -> None:
+        for value in ("fnd_" + "A" * 32, "fnd_" + "a" * 31, "finding-1", "fnd_" + "a" * 32 + "0", "../fnd_" + "a" * 32):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                AdvisorQueryRequest(question="Why?", finding_id=value)
+        self.assertEqual(AdvisorQueryRequest(question="Why?", finding_id="fnd_" + "a" * 32).finding_id, "fnd_" + "a" * 32)
+
+    def test_kev_catalog_counts_and_import_identity_are_absent_when_not_supplied(self) -> None:
+        tools = ReadOnlyHubTools(
+            now=NOW, sites=[], sensors=[], assets=[],
+            kev_status={"status": "current", "freshness": "fresh", "active_catalog": {"catalog_version": "v1"}},
+        )
+        status = tools.run("kev_catalog_status")
+        self.assertEqual(status["catalog_version"], "v1")
+        for withheld in ("catalog_import_id", "payload_sha256", "current_factor_count", "current_match_count"):
+            self.assertIsNone(status[withheld], withheld)
+        supplied = ReadOnlyHubTools(now=NOW, sites=[], sensors=[], assets=[],
+                                    kev_status={"current_factor_count": 2, "current_match_count": 3})
+        self.assertEqual((supplied.run("kev_catalog_status")["current_factor_count"],
+                          supplied.run("kev_catalog_status")["current_match_count"]), (2, 3))
 
 
 if __name__ == "__main__":

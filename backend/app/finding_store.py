@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 from uuid import uuid4
 
 from sqlalchemy import bindparam, text
 
+from .evaluation_limits import EvaluationLimitExceeded
 from .findings import (
     RULESET_VERSION,
     EvaluationSnapshot,
@@ -21,6 +22,8 @@ from .risk import AssetRiskScore, SiteRiskScore
 MAX_RECONCILE_RECORDS = 20_000
 MAX_FINDING_PAGE = 200
 FINDING_STATUSES = frozenset({"active", "acknowledged", "resolved", "suppressed"})
+# Citations of a KEV prioritization (see findings._vulnerability_evidence).
+_KEV_EVIDENCE_TYPES = frozenset({"kev-prioritization", "kev-prioritization-ransomware"})
 FINDING_SEVERITIES = frozenset({"critical", "high", "medium", "low", "informational"})
 
 FINDINGS_SCHEMA_SQL = (
@@ -345,7 +348,7 @@ class SqlFindingStore:
             },
         ).mappings().all()
         if len(rows) > MAX_RECONCILE_RECORDS:
-            raise ValueError("finding reconciliation record limit exceeded")
+            raise EvaluationLimitExceeded("finding reconciliation record limit exceeded")
         return [dict(row) for row in rows]
 
     def reconcile(
@@ -357,6 +360,7 @@ class SqlFindingStore:
         site_id: str | None,
         asset_id: str | None,
         sensor_id: str | None,
+        stage_hook: Callable[[Any], None] | None = None,
     ) -> ReconcileResult:
         opened = updated = reopened = resolved = 0
         candidate_by_key = {candidate.dedupe_key: candidate for candidate in snapshot.candidates}
@@ -371,6 +375,9 @@ class SqlFindingStore:
                     "hashtext('openassetwatch-findings')::bigint)"
                 )
             )
+            if stage_hook is not None:
+                # A finding obligation attempt: still the owner, inputs unchanged.
+                stage_hook(connection)
             scoped = self._scope_rows(
                 connection,
                 site_id=site_id,
@@ -380,6 +387,12 @@ class SqlFindingStore:
             existing_by_key = {str(row["dedupe_key"]): row for row in scoped}
             for candidate in snapshot.candidates:
                 previous = existing_by_key.get(candidate.dedupe_key)
+                # A condition not verified for the current revision never
+                # opens or reopens a finding: it only keeps an open one.
+                if not candidate.applicability_verified and (
+                    previous is None or previous["status"] == "resolved"
+                ):
+                    continue
                 write_result = connection.execute(
                     text(
                         """
@@ -390,7 +403,7 @@ class SqlFindingStore:
                             title, description, recommendation, severity, confidence,
                             status, evidence_observed_at, evidence_freshness,
                             first_seen_at, last_seen_at, evaluated_at,
-                            last_evaluation_run_id
+                            last_evaluation_run_id, evidence_state
                         )
                         VALUES (
                             :finding_id, :dedupe_key, :rule_id, :rule_version,
@@ -398,7 +411,8 @@ class SqlFindingStore:
                             :subject_type, :site_id, :asset_id, :sensor_id,
                             :title, :description, :recommendation, :severity, :confidence,
                             'active', :evidence_observed_at, :evidence_freshness,
-                            :evaluated_at, :evaluated_at, :evaluated_at, :run_id
+                            :evaluated_at, :evaluated_at, :evaluated_at, :run_id,
+                            :evidence_state
                         )
                         ON CONFLICT (dedupe_key) DO UPDATE SET
                             previous_rule_version = CASE
@@ -414,12 +428,31 @@ class SqlFindingStore:
                             rule_version = EXCLUDED.rule_version,
                             engine_version = EXCLUDED.engine_version,
                             category = EXCLUDED.category,
-                            title = EXCLUDED.title,
-                            description = EXCLUDED.description,
-                            recommendation = EXCLUDED.recommendation,
-                            severity = EXCLUDED.severity,
+                            -- Content derived from unverified advisory
+                            -- evidence never replaces committed content.
+                            -- Unknown exploitation keeps only what committed KEV
+                            -- citations derived: their title and recommendation.
+                            title = CASE WHEN :preserve_committed
+                                THEN findings.title
+                                WHEN :keep_committed_exploitation AND findings.status <> 'resolved' AND EXISTS (
+                                    SELECT 1 FROM finding_evidence kept
+                                    WHERE kept.finding_id = findings.finding_id
+                                      AND kept.evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware'))
+                                THEN findings.title ELSE EXCLUDED.title END,
+                            description = CASE WHEN :preserve_committed
+                                THEN findings.description ELSE EXCLUDED.description END,
+                            recommendation = CASE WHEN :preserve_committed
+                                THEN findings.recommendation
+                                WHEN :keep_committed_exploitation AND findings.status <> 'resolved' AND EXISTS (
+                                    SELECT 1 FROM finding_evidence kept
+                                    WHERE kept.finding_id = findings.finding_id
+                                      AND kept.evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware'))
+                                THEN findings.recommendation ELSE EXCLUDED.recommendation END,
+                            severity = CASE WHEN :preserve_committed
+                                THEN findings.severity ELSE EXCLUDED.severity END,
                             confidence = EXCLUDED.confidence,
                             status = CASE
+                                WHEN NOT :applicability_verified THEN findings.status
                                 WHEN findings.status = 'resolved' THEN 'active'
                                 WHEN findings.status = 'suppressed'
                                      AND findings.suppressed_until IS NOT NULL
@@ -427,6 +460,7 @@ class SqlFindingStore:
                                     THEN 'active'
                                 ELSE findings.status
                             END,
+                            evidence_state = EXCLUDED.evidence_state,
                             evidence_observed_at = EXCLUDED.evidence_observed_at,
                             evidence_freshness = EXCLUDED.evidence_freshness,
                             last_seen_at = :evaluated_at,
@@ -459,6 +493,10 @@ class SqlFindingStore:
                         "evidence_freshness": candidate.evidence_freshness,
                         "evaluated_at": evaluated_at,
                         "run_id": run_id,
+                        "preserve_committed": bool(candidate.preserve_committed),
+                        "keep_committed_exploitation": bool(candidate.keep_committed_exploitation),
+                        "applicability_verified": bool(candidate.applicability_verified),
+                        "evidence_state": candidate.current_evidence_state,
                     },
                 )
                 if write_result.rowcount == 0:
@@ -470,11 +508,57 @@ class SqlFindingStore:
                 else:
                     updated += 1
                 finding_id = finding_id_for_dedupe(candidate.dedupe_key)
+                if candidate.preserve_committed and previous is not None:
+                    # The committed citations stay with the committed content,
+                    # but exploitation evidence that is not current is never
+                    # presented as current: its freshness becomes unknown.
+                    if candidate.current_evidence_state != "verified":
+                        connection.execute(
+                            text(
+                                """
+                                UPDATE finding_evidence SET freshness = 'unknown'
+                                WHERE finding_id = :finding_id
+                                  AND evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware')
+                                  AND freshness <> 'unknown'
+                                """
+                            ),
+                            {"finding_id": finding_id},
+                        )
+                    continue
+                # Never across a reopen: a new episode carries nothing of the previous one's KEV.
+                keep_kev = (
+                    candidate.keep_committed_exploitation
+                    and previous is not None
+                    and previous["status"] != "resolved"
+                )
+                if keep_kev:
+                    # Committed KEV citations stay, never presented as current;
+                    # every other citation follows the verified revision.
+                    connection.execute(
+                        text(
+                            """
+                            UPDATE finding_evidence SET freshness = 'unknown'
+                            WHERE finding_id = :finding_id
+                              AND evidence_type IN ('kev-prioritization', 'kev-prioritization-ransomware')
+                              AND freshness <> 'unknown'
+                            """
+                        ),
+                        {"finding_id": finding_id},
+                    )
                 connection.execute(
-                    text("DELETE FROM finding_evidence WHERE finding_id = :finding_id"),
+                    text(
+                        "DELETE FROM finding_evidence WHERE finding_id = :finding_id"
+                        + (
+                            " AND evidence_type NOT IN ('kev-prioritization', 'kev-prioritization-ransomware')"
+                            if keep_kev
+                            else ""
+                        )
+                    ),
                     {"finding_id": finding_id},
                 )
                 for evidence in candidate.evidence:
+                    if keep_kev and evidence.evidence_type in _KEV_EVIDENCE_TYPES:
+                        continue
                     connection.execute(
                         text(
                             """
@@ -525,6 +609,9 @@ class SqlFindingStore:
                         SET status = 'resolved',
                             resolved_at = :evaluated_at,
                             resolution_basis = 'fresh deterministic evidence no longer matches the rule',
+                            -- Only verified evidence resolves; a finding that records an
+                            -- evidence state records the one its resolution rests on.
+                            evidence_state = CASE WHEN evidence_state IS NULL THEN NULL ELSE 'verified' END,
                             evaluated_at = :evaluated_at,
                             last_evaluation_run_id = :run_id,
                             updated_at = :evaluated_at
@@ -602,7 +689,7 @@ class SqlFindingStore:
             items = [dict(row) for row in rows]
             self._attach_evidence(connection, items)
         if len(rows) > MAX_RECONCILE_RECORDS:
-            raise ValueError("active finding limit exceeded")
+            raise EvaluationLimitExceeded("active finding limit exceeded")
         return items
 
     def replace_risk(
@@ -614,7 +701,18 @@ class SqlFindingStore:
         calculated_at: datetime,
         snapshot_at: datetime,
         site_id: str | None,
+        stage_hook: Callable[[Any], None] | None = None,
     ) -> None:
+        """Record the scope's risk: site rows always, asset rows only where they changed.
+
+        An asset whose score, band, counts, evidence time and factors are
+        exactly as recorded keeps its row and factors untouched (with the run
+        that last changed them), so evaluating some pairs never rewrites the
+        risk of unrelated assets. Site rows are rewritten every time: they
+        carry the evaluation watermark that keeps an older evaluation from
+        overwriting a newer one.
+        """
+
         with self._engine().begin() as connection:
             connection.execute(
                 text(
@@ -635,20 +733,40 @@ class SqlFindingStore:
                 {"site_id": site_id},
             ).scalar_one_or_none()
             if newest is not None and newest > snapshot_at:
+                if stage_hook is not None:
+                    # Obligation settlement needs risk computed from these committed findings.
+                    # Leave the unit outstanding so recovery takes a fresh snapshot.
+                    raise RuntimeError("risk snapshot superseded before obligation settlement")
                 return
+            if stage_hook is not None:
+                stage_hook(connection)
+            recorded = self._recorded_asset_risk(connection, site_id=site_id)
+            wanted = {(score.site_id, score.asset_id): score for score in asset_scores}
+            stale = [key for key in recorded if key not in wanted]
+            changed = [
+                score for key, score in sorted(wanted.items())
+                if recorded.get(key) != self._asset_risk_fingerprint(score)
+            ]
+            for key in stale + [(score.site_id, score.asset_id) for score in changed]:
+                connection.execute(
+                    text("DELETE FROM risk_factors WHERE subject_type = 'asset' "
+                         "AND site_id = :site_id AND asset_id = :asset_id"),
+                    {"site_id": key[0], "asset_id": key[1]},
+                )
+                connection.execute(
+                    text("DELETE FROM asset_risk_scores WHERE site_id = :site_id AND asset_id = :asset_id"),
+                    {"site_id": key[0], "asset_id": key[1]},
+                )
             connection.execute(
-                text("DELETE FROM risk_factors WHERE :site_id IS NULL OR site_id = :site_id"),
-                {"site_id": site_id},
-            )
-            connection.execute(
-                text("DELETE FROM asset_risk_scores WHERE :site_id IS NULL OR site_id = :site_id"),
+                text("DELETE FROM risk_factors WHERE subject_type <> 'asset' "
+                     "AND (:site_id IS NULL OR site_id = :site_id)"),
                 {"site_id": site_id},
             )
             connection.execute(
                 text("DELETE FROM site_risk_scores WHERE :site_id IS NULL OR site_id = :site_id"),
                 {"site_id": site_id},
             )
-            for score in asset_scores:
+            for score in changed:
                 connection.execute(
                     text(
                         """
@@ -716,6 +834,55 @@ class SqlFindingStore:
                     factors=score.factors,
                     run_id=run_id,
                 )
+
+    @staticmethod
+    def _factor_fingerprint(factor: Any) -> tuple[Any, ...]:
+        return (
+            factor.finding_id, factor.factor_type, factor.category, factor.label, factor.severity,
+            float(factor.confidence), factor.freshness, float(factor.base_weight),
+            float(factor.adjusted_weight), int(factor.ordinal), factor.evidence_ref, factor.match_id,
+        )
+
+    @classmethod
+    def _asset_risk_fingerprint(cls, score: Any) -> tuple[Any, ...]:
+        return (
+            int(score.score), score.band, score.formula_version, int(score.finding_count), score.data_as_of,
+            tuple(sorted(cls._factor_fingerprint(factor) for factor in score.factors)),
+        )
+
+    @classmethod
+    def _recorded_asset_risk(cls, connection: Any, *, site_id: str | None) -> dict[tuple[str, str], Any]:
+        from types import SimpleNamespace
+
+        factors: dict[tuple[str, str], list[Any]] = {}
+        for row in connection.execute(
+            text(
+                """
+                SELECT site_id, asset_id, finding_id, factor_type, category, label, severity,
+                       confidence, freshness, base_weight, adjusted_weight, ordinal, evidence_ref, match_id
+                FROM risk_factors
+                WHERE subject_type = 'asset' AND (:site_id IS NULL OR site_id = :site_id)
+                """
+            ),
+            {"site_id": site_id},
+        ).mappings():
+            factors.setdefault((str(row["site_id"]), str(row["asset_id"])), []).append(SimpleNamespace(**row))
+        recorded: dict[tuple[str, str], Any] = {}
+        for row in connection.execute(
+            text(
+                """
+                SELECT site_id, asset_id, score, band, formula_version, finding_count, data_as_of
+                FROM asset_risk_scores
+                WHERE :site_id IS NULL OR site_id = :site_id
+                """
+            ),
+            {"site_id": site_id},
+        ).mappings():
+            key = (str(row["site_id"]), str(row["asset_id"]))
+            recorded[key] = cls._asset_risk_fingerprint(
+                SimpleNamespace(**row, factors=factors.get(key, []))
+            )
+        return recorded
 
     @staticmethod
     def _insert_factors(
@@ -814,6 +981,7 @@ class SqlFindingStore:
         updated_before: datetime | None = None,
         limit: int = 50,
         offset: int = 0,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
         if status is not None and status not in FINDING_STATUSES:
@@ -833,6 +1001,10 @@ class SqlFindingStore:
             updated_after=updated_after,
             updated_before=updated_before,
         )
+        if authorized_sites is not None:
+            # Operator grants: applied before the count, ordering and page.
+            where += (" AND " if where else " WHERE ") + "site_id = ANY(CAST(:authorized_sites AS text[]))"
+            params["authorized_sites"] = list(authorized_sites)
         with self._engine().begin() as connection:
             total = int(
                 connection.execute(text("SELECT COUNT(*) FROM findings" + where), params).scalar_one()
@@ -880,6 +1052,17 @@ class SqlFindingStore:
             by_finding.setdefault(finding_id, []).append(evidence)
         for item in items:
             item["evidence"] = by_finding.get(str(item["finding_id"]), [])
+
+    def finding_site(self, finding_id: str) -> str | None:
+        """The site that owns a finding, or None when there is no such finding."""
+
+        self.ensure_schema()
+        with self._engine().begin() as connection:
+            site_id = connection.execute(
+                text("SELECT site_id FROM findings WHERE finding_id = :finding_id"),
+                {"finding_id": finding_id},
+            ).scalar()
+        return None if site_id is None else str(site_id)
 
     def get_finding(self, finding_id: str) -> dict[str, Any] | None:
         self.ensure_schema()
@@ -1023,31 +1206,42 @@ class SqlFindingStore:
             )
             return item
 
-    def risk_summary(self, *, site_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+    def risk_summary(
+        self,
+        *,
+        site_id: str | None = None,
+        limit: int = 100,
+        authorized_sites: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
         self.ensure_schema()
         bounded_limit = max(1, min(limit, 200))
+        # Operator grants: ranks, limits and counts use only the visible sites.
+        sites = list(authorized_sites) if authorized_sites is not None else None
+        granted = "(CAST(:sites AS text[]) IS NULL OR site_id = ANY(CAST(:sites AS text[])))"
         with self._engine().begin() as connection:
             site_rows = connection.execute(
                 text(
                     """
                     SELECT * FROM site_risk_scores
                     WHERE (:site_id IS NULL OR site_id = :site_id)
+                      AND """ + granted + """
                     ORDER BY score DESC, site_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": bounded_limit},
+                {"site_id": site_id, "limit": bounded_limit, "sites": sites},
             ).mappings().all()
             asset_rows = connection.execute(
                 text(
                     """
                     SELECT * FROM asset_risk_scores
                     WHERE (:site_id IS NULL OR site_id = :site_id)
+                      AND """ + granted + """
                     ORDER BY score DESC, site_id, asset_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": bounded_limit},
+                {"site_id": site_id, "limit": bounded_limit, "sites": sites},
             ).mappings().all()
             severity_rows = connection.execute(
                 text(
@@ -1056,11 +1250,12 @@ class SqlFindingStore:
                     FROM findings
                     WHERE status IN ('active', 'acknowledged')
                       AND (:site_id IS NULL OR site_id = :site_id)
+                      AND """ + granted + """
                     GROUP BY severity
                     ORDER BY severity
                     """
                 ),
-                {"site_id": site_id},
+                {"site_id": site_id, "sites": sites},
             ).mappings().all()
             site_items = [dict(row) for row in site_rows]
             asset_items = [dict(row) for row in asset_rows]
@@ -1215,6 +1410,10 @@ class InMemoryFindingStore:
                 and previous["evaluated_at"] > evaluated_at
             ):
                 continue
+            # The same rule as the SQL store: an unverified condition never
+            # opens or reopens a finding.
+            if not candidate.applicability_verified and (previous is None or previous["status"] == "resolved"):
+                continue
             status = "active"
             reopen_count = 0
             first_seen_at = evaluated_at
@@ -1228,7 +1427,8 @@ class InMemoryFindingStore:
                     updated += 1
                     status = previous["status"]
                     if (
-                        status == "suppressed"
+                        candidate.applicability_verified
+                        and status == "suppressed"
                         and previous.get("suppressed_until") is not None
                         and previous["suppressed_until"] <= evaluated_at
                     ):
@@ -1260,8 +1460,46 @@ class InMemoryFindingStore:
             if previous is not None and previous["rule_version"] != candidate.rule_version:
                 previous_rule_version = previous["rule_version"]
                 rule_version_changed_at = evaluated_at
+            content = {
+                key: value
+                for key, value in candidate.__dict__.items()
+                if key not in {"preserve_committed", "applicability_verified", "current_evidence_state",
+                               "keep_committed_exploitation"}
+            }
+            content["evidence_state"] = candidate.current_evidence_state
+            evidence = [item.__dict__ for item in candidate.evidence]
+            if candidate.preserve_committed and previous is not None:
+                # Content derived from unverified advisory evidence never
+                # replaces committed content or its citations.
+                content.update({key: previous[key] for key in ("title", "description", "recommendation", "severity")})
+                # The same rule as the SQL store: committed KEV citations are
+                # never presented as current while the evidence is not.
+                evidence = [
+                    {**item, "freshness": "unknown"}
+                    if candidate.current_evidence_state != "verified"
+                    and item.get("evidence_type") in _KEV_EVIDENCE_TYPES
+                    else item
+                    for item in previous.get("evidence", [])
+                ]
+            elif (
+                candidate.keep_committed_exploitation
+                and previous is not None
+                and previous["status"] != "resolved"
+            ):
+                # The same rule as the SQL store: committed KEV citations stay
+                # with unknown freshness, with their title and recommendation.
+                committed_kev = [
+                    {**item, "freshness": "unknown"}
+                    for item in previous.get("evidence", [])
+                    if item.get("evidence_type") in _KEV_EVIDENCE_TYPES
+                ]
+                if committed_kev:
+                    content.update({key: previous[key] for key in ("title", "recommendation")})
+                evidence = [
+                    item for item in evidence if item.get("evidence_type") not in _KEV_EVIDENCE_TYPES
+                ] + committed_kev
             self.findings[finding_id] = {
-                **candidate.__dict__,
+                **content,
                 **administrative,
                 "engine_version": RULESET_VERSION,
                 "previous_rule_version": previous_rule_version,
@@ -1275,7 +1513,7 @@ class InMemoryFindingStore:
                 "resolution_basis": None,
                 "reopen_count": reopen_count,
                 "last_evaluation_run_id": run_id,
-                "evidence": [item.__dict__ for item in candidate.evidence],
+                "evidence": evidence,
             }
         selected = set(snapshot.evaluated_rule_ids)
         for finding_id, finding in self.findings.items():
@@ -1313,6 +1551,8 @@ class InMemoryFindingStore:
                 resolution_basis="fresh deterministic evidence no longer matches the rule",
                 last_evaluation_run_id=run_id,
             )
+            if finding.get("evidence_state") is not None:
+                finding["evidence_state"] = "verified"
             resolved += 1
         return ReconcileResult(opened=opened, updated=updated, reopened=reopened, resolved=resolved)
 

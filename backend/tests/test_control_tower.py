@@ -43,8 +43,10 @@ class ControlTowerTests(unittest.TestCase):
         self.assertEqual(response["site_id"], "site-local")
         self.assertEqual(create.call_args.kwargs["name"], "Local Lab")
 
-        with patch("app.main.list_sites", return_value=[saved_site]):
-            response = api_list_sites()
+        with patch("app.main.operator_read_sites") as scope, patch("app.main.list_sites", return_value=[saved_site]) as query:
+            scope.return_value.__enter__.return_value = ("site-local",)
+            response = api_list_sites(Mock())
+            query.assert_called_once_with(authorized_sites=("site-local",))
 
         self.assertEqual(response["sites"][0]["site_id"], "site-local")
 
@@ -79,8 +81,10 @@ class ControlTowerTests(unittest.TestCase):
         self.assertEqual(response["agent_type"], "endpoint-agent")
         self.assertEqual(create.call_args.kwargs["agent_id"], "agent-1")
 
-        with patch("app.main.list_agent_enrollments", return_value=[saved_agent]):
-            response = api_list_agents()
+        with patch("app.main.operator_read_sites") as scope, patch("app.main.list_agent_enrollments", return_value=[saved_agent]) as query:
+            scope.return_value.__enter__.return_value = ("site-local",)
+            response = api_list_agents(Mock())
+            query.assert_called_once_with(authorized_sites=("site-local",))
 
         self.assertEqual(response["agents"][0]["agent_id"], "agent-1")
 
@@ -251,7 +255,9 @@ class ControlTowerTests(unittest.TestCase):
                 "evidence_count": 5,
             },
         ):
-            response = api_control_tower_summary()
+            with patch("app.main.operator_read_sites") as scope:
+                scope.return_value.__enter__.return_value = ("site-local",)
+                response = api_control_tower_summary(Mock())
 
         self.assertEqual(response["site_count"], 1)
         self.assertEqual(response["evidence_count"], 5)

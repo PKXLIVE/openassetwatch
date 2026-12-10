@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import threading
@@ -9,12 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.pool import NullPool
 
 from app import main
-from app.advisory_catalog import load_catalog
+from app.advisory_catalog import load_catalog, parse_catalog_bytes
 from app.advisory_store import SqlAdvisoryStore
 from app.ai_advisor import AdvisorQueryRequest, ProviderConfig, run_advisor
 from app.canonical_ingestion import (
@@ -32,11 +33,67 @@ from app.hub_contracts import ObservationBatchRequest
 from app.main import CollectorInventoryRequest
 from app.schema_migrations import migrate_database_schema
 from app.component_store import SqlComponentStore
+from app.vulnerability_service import evaluate_vulnerabilities
 from app.vulnerability_store import SqlVulnerabilityStore
 
 
 ENABLED = os.getenv("OPENASSETWATCH_CANONICAL_INGESTION_POSTGRES_TEST") == "1"
 DATABASE_NAME = re.compile(r"^openassetwatch_canonical_test_[0-9a-f]{16}$")
+
+
+def _windows_lifecycle_catalog():
+    """Fictional generic advisory: Fictional Toolkit >=9.0.0,<10.0.0."""
+
+    return parse_catalog_bytes(
+        json.dumps(
+            {
+                "schema_version": "oaw.advisory-catalog.v1",
+                "catalog_version": "synthetic-windows-lifecycle-2026.1",
+                "source": {
+                    "name": "OpenAssetWatch Synthetic Windows Lifecycle Laboratory",
+                    "version": "2026.1",
+                    "license": "Apache-2.0",
+                    "provenance": "Fictional record for identity lifecycle tests.",
+                },
+                "generated_at": "2026-08-27T00:00:00Z",
+                "advisories": [
+                    {
+                        "id": "OAW-WINDOWS-DEMO-2099-0001",
+                        "aliases": [],
+                        "title": "Synthetic toolkit issue",
+                        "summary": "Fictional range for identity lifecycle tests.",
+                        "severity": "high",
+                        "cvss": 8.0,
+                        "known_exploited": False,
+                        "published_at": "2026-08-01T00:00:00Z",
+                        "modified_at": "2026-08-20T00:00:00Z",
+                        "affected": [
+                            {
+                                "ecosystem": "generic",
+                                "name": "Fictional Toolkit",
+                                "vendor": "Fictional Vendor",
+                                "ranges": [
+                                    {
+                                        "introduced": "9.0.0",
+                                        "introduced_inclusive": True,
+                                        "fixed": "10.0.0",
+                                        "fixed_inclusive": False,
+                                    }
+                                ],
+                                "fixed_versions": ["10.0.0"],
+                            }
+                        ],
+                        "references": [
+                            {
+                                "type": "advisory",
+                                "url": "https://advisories.example.invalid/OAW-WINDOWS-DEMO-2099-0001",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ).encode("utf-8")
+    )
 
 
 @unittest.skipUnless(
@@ -64,7 +121,7 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
             poolclass=NullPool,
         )
         migration = migrate_database_schema(self.database_engine)
-        self.assertEqual(migration.current_version, 10)
+        self.assertEqual(migration.current_version, 13)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
             patch("app.database.ensure_database_schema"),
@@ -561,6 +618,746 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
                 {"collection_id": acknowledgement.canonical_collection_id},
             ).scalar_one()
         self.assertEqual(final_state, "completed")
+
+    @staticmethod
+    def _windows_registry_payload(
+        *,
+        now: datetime,
+        batch_id: str,
+        records: tuple[tuple[str, str, str, str], ...],
+        status: str | dict[str, str] = "partial",
+        asset_id: str = "windows-registry-host",
+    ) -> EndpointInventoryRequest:
+        statuses = status if isinstance(status, dict) else {"32": status, "64": status}
+        components = [
+            {
+                "component_type": "application",
+                "ecosystem": "generic",
+                "name": name,
+                "version": version,
+                "vendor": "Fictional Vendor",
+                "package_manager": "windows-registry",
+                "install_scope": "system",
+                "collection_source_id": f"windows-uninstall-{view}",
+                "source_record_id": record_id,
+                "evidence_method": "windows-uninstall-registry",
+                "observed_at": now.isoformat(),
+                "confidence": 0.9,
+            }
+            for view, record_id, name, version in records
+        ]
+        return EndpointInventoryRequest.model_validate(
+            {
+                "schema_version": "oaw.endpoint-inventory.v1",
+                "inventory_batch_id": batch_id,
+                "observed_at": now.isoformat(),
+                "inventory_mode": "complete",
+                "agent_version": "0.1.0",
+                "platform": "windows",
+                "architecture": "amd64",
+                "software_sources": [
+                    {
+                        "source_id": f"windows-uninstall-{view}",
+                        "platform": "windows",
+                        "status": statuses[view],
+                        "observed_at": now.isoformat(),
+                        "record_count": sum(1 for r in records if r[0] == view),
+                        "truncated": False,
+                        "limitations": ["machine-scope-only"],
+                        **(
+                            {"error_code": "registry-access-denied"}
+                            if statuses[view] == "failed"
+                            else {}
+                        ),
+                    }
+                    for view in ("32", "64")
+                    if view in statuses
+                ],
+                "assets": [
+                    {
+                        "asset_id": asset_id,
+                        "hostname": f"{asset_id}.example.test",
+                        "os": "Fictional Windows 1",
+                        "platform": "windows",
+                        "architecture": "amd64",
+                        "components": components,
+                    }
+                ],
+            }
+        )
+
+    def test_windows_registry_views_persist_every_record_without_collision_loss(self) -> None:
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        endpoint_context, _ = self._provision_bound_sources(now)
+        records = (
+            ("32", "{RUNTIME-32}", "Fictional Runtime", "14.40.1"),
+            ("64", "{RUNTIME-64}", "Fictional Runtime", "14.40.1"),
+            ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1"),
+            ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0"),
+            ("64", "{EDITOR-64}", "Fictional Editor", "2.49.0"),
+        )
+        envelope = endpoint_envelope(
+            payload=self._windows_registry_payload(
+                now=now, batch_id="windows-registry-0001", records=records
+            ),
+            context=endpoint_context,
+            received_at=now,
+        )
+        accepted = ingest(envelope)
+        main._run_canonical_inventory_evaluation(
+            canonical_collection_id=accepted.canonical_collection_id
+        )
+
+        component_store = SqlComponentStore()
+        items = component_store.list_components(
+            site_id="site-canonical-a", asset_id="windows-registry-host", active=None
+        )["items"]
+        self.assertEqual(
+            sorted((item["name"], item["version"]) for item in items),
+            [
+                ("Fictional Editor", "2.49.0"),
+                ("Fictional Runtime", "14.40.1"),
+                ("Fictional Toolkit", "10.2.0"),
+                ("Fictional Toolkit", "9.8.1"),
+            ],
+        )
+        runtime = next(item for item in items if item["name"] == "Fictional Runtime")
+        self.assertEqual(
+            sorted(source["collection_source_id"] for source in runtime["collection_sources"]),
+            ["windows-uninstall-32", "windows-uninstall-64"],
+        )
+        with self.database_engine.connect() as connection:
+            state = connection.execute(
+                text(
+                    "SELECT evaluation_state FROM canonical_inventory_collections "
+                    "WHERE canonical_collection_id=:collection_id"
+                ),
+                {"collection_id": accepted.canonical_collection_id},
+            ).scalar_one()
+            source_counts = dict(
+                connection.execute(
+                    text(
+                        "SELECT collection_source_id, record_count "
+                        "FROM component_collection_sources "
+                        "WHERE asset_id='windows-registry-host'"
+                    )
+                ).all()
+            )
+            presence = int(
+                connection.execute(
+                    text(
+                        "SELECT COUNT(*) FROM component_source_presence "
+                        "WHERE asset_id='windows-registry-host' AND active"
+                    )
+                ).scalar_one()
+            )
+            counts_before = {
+                table: int(connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one())
+                for table in (
+                    "asset_components",
+                    "component_source_snapshots",
+                    "component_source_presence",
+                    "asset_component_history",
+                )
+            }
+        self.assertEqual(state, "completed")
+        self.assertEqual(
+            source_counts, {"windows-uninstall-32": 2, "windows-uninstall-64": 3}
+        )
+        self.assertEqual(presence, 5)
+
+        replay = ingest(envelope)
+        self.assertEqual(replay.status, "duplicate")
+        with self.database_engine.connect() as connection:
+            counts_after = {
+                table: int(connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one())
+                for table in counts_before
+            }
+        self.assertEqual(counts_after, counts_before)
+
+        later = now + timedelta(seconds=1)
+        repeated = ingest(
+            endpoint_envelope(
+                payload=self._windows_registry_payload(
+                    now=later,
+                    batch_id="windows-registry-0002",
+                    records=tuple(reversed(records)),
+                ),
+                context=endpoint_context,
+                received_at=later,
+            )
+        )
+        main._run_canonical_inventory_evaluation(
+            canonical_collection_id=repeated.canonical_collection_id
+        )
+        repeated_items = component_store.list_components(
+            site_id="site-canonical-a", asset_id="windows-registry-host", active=None
+        )["items"]
+        self.assertEqual(
+            sorted(item["component_id"] for item in repeated_items),
+            sorted(item["component_id"] for item in items),
+        )
+        self.assertEqual(
+            component_store.list_components(
+                site_id="site-canonical-b", asset_id="windows-registry-host", active=None
+            )["items"],
+            [],
+        )
+
+    def test_windows_version_lifecycle_never_reassigns_findings_or_evidence(self) -> None:
+        """Fixture provenance: fictional records modelled on the real-cycle Git pair."""
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        endpoint_context, _ = self._provision_bound_sources(now)
+        catalog, checksum = _windows_lifecycle_catalog()
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
+        lower = ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1")
+        higher = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0")
+        component_store = SqlComponentStore()
+        vulnerability_store = SqlVulnerabilityStore()
+        finding_store = SqlFindingStore()
+        asset = {"site_id": "site-canonical-a", "asset_id": "windows-registry-host"}
+
+        def submit(step: int, records):
+            observed = now + timedelta(seconds=step)
+            envelope = endpoint_envelope(
+                payload=self._windows_registry_payload(
+                    now=observed,
+                    batch_id=f"windows-lifecycle-{step:04d}",
+                    records=records,
+                    status="complete",
+                ),
+                context=endpoint_context,
+                received_at=observed,
+            )
+            accepted = ingest(envelope)
+            main._run_canonical_inventory_evaluation(
+                canonical_collection_id=accepted.canonical_collection_id
+            )
+            with self.database_engine.connect() as connection:
+                state = connection.execute(
+                    text(
+                        "SELECT evaluation_state FROM canonical_inventory_collections "
+                        "WHERE canonical_collection_id=:collection_id"
+                    ),
+                    {"collection_id": accepted.canonical_collection_id},
+                ).scalar_one()
+            self.assertEqual(state, "completed", step)
+            return envelope
+
+        def components():
+            return {
+                item["component_id"]: (item["version"], item["active"])
+                for item in component_store.list_components(**asset, active=None)["items"]
+            }
+
+        def matches():
+            return {
+                item["component_id"]: (item["installed_version"], item["match_status"])
+                for item in vulnerability_store.list_matches(**asset)["items"]
+            }
+
+        def findings():
+            return {
+                item["finding_id"]: (item["description"], item["status"])
+                for item in finding_store.list_findings(
+                    **asset, rule_id="advisory-identity-uncertain"
+                )["items"]
+            }
+
+        def evidence_and_history():
+            with self.database_engine.connect() as connection:
+                evidence = sorted(
+                    tuple(row)
+                    for row in connection.execute(
+                        text(
+                            "SELECT e.component_id, e.evidence_id FROM component_evidence e "
+                            "JOIN asset_components c ON c.component_id = e.component_id "
+                            "WHERE c.asset_id='windows-registry-host'"
+                        )
+                    ).all()
+                )
+                history = sorted(
+                    tuple(row)
+                    for row in connection.execute(
+                        text(
+                            "SELECT component_id, event_type, COALESCE(current_version, '') "
+                            "FROM asset_component_history "
+                            "WHERE asset_id='windows-registry-host'"
+                        )
+                    ).all()
+                )
+            return evidence, history
+
+        # 1. A lower version is persisted with a finding, evidence and history.
+        submit(1, (lower,))
+        (lower_id,) = components()
+        self.assertEqual(components(), {lower_id: ("9.8.1", True)})
+        self.assertEqual(matches(), {lower_id: ("9.8.1", "identity-uncertain")})
+        lower_findings = findings()
+        self.assertEqual(len(lower_findings), 1)
+        (lower_finding_id,) = lower_findings
+        self.assertIn(lower_id, lower_findings[lower_finding_id][0])
+        lower_evidence, _ = evidence_and_history()
+        self.assertTrue(lower_evidence)
+
+        # 2. A higher version is installed side by side.
+        both = submit(2, (lower, higher))
+        current = components()
+        (higher_id,) = set(current) - {lower_id}
+        self.assertEqual(
+            current, {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+        self.assertEqual(matches()[lower_id], ("9.8.1", "identity-uncertain"))
+        self.assertEqual(findings()[lower_finding_id][1], "active")
+        evidence, history = evidence_and_history()
+        self.assertTrue(set(lower_evidence) <= set(evidence))
+
+        # 3. Replay is idempotent; a reordered observation keeps both identities.
+        with self.database_engine.connect() as connection:
+            counts = {
+                table: int(connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one())
+                for table in (
+                    "asset_components",
+                    "component_evidence",
+                    "asset_component_history",
+                    "vulnerability_matches",
+                    "findings",
+                )
+            }
+        self.assertEqual(ingest(both).status, "duplicate")
+        with self.database_engine.connect() as connection:
+            self.assertEqual(
+                {
+                    table: int(
+                        connection.execute(text(f"SELECT COUNT(*) FROM {table}")).scalar_one()
+                    )
+                    for table in counts
+                },
+                counts,
+            )
+        submit(3, (higher, lower))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+
+        # 4. The higher version is removed; the lower finding still resolves to it.
+        submit(4, (lower,))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", False)}
+        )
+        self.assertEqual(matches()[lower_id], ("9.8.1", "identity-uncertain"))
+        self.assertEqual(findings()[lower_finding_id][1], "active")
+
+        # 5. The higher version returns on its original identity.
+        submit(5, (higher, lower))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+
+        # 6. Removing the lower version retires only the lower installation.
+        submit(6, (higher,))
+        self.assertEqual(
+            components(), {lower_id: ("9.8.1", False), higher_id: ("10.2.0", True)}
+        )
+        # Same removal outcome as test_native_source_lifecycle_preserves_history_and_resolves_risk.
+        self.assertEqual(matches()[lower_id], ("9.8.1", "not-affected"))
+        self.assertNotEqual(findings()[lower_finding_id][1], "active")
+        self.assertEqual(matches()[higher_id], ("10.2.0", "identity-uncertain"))
+
+        # History never moves an identity between versions, and evidence stays attached.
+        evidence, history = evidence_and_history()
+        self.assertTrue(set(lower_evidence) <= set(evidence))
+        self.assertEqual(
+            {version for component_id, _, version in history if component_id == lower_id and version},
+            {"9.8.1"},
+        )
+        self.assertEqual(
+            {version for component_id, _, version in history if component_id == higher_id and version},
+            {"10.2.0"},
+        )
+        self.assertNotIn(
+            "version-changed", {event for _, event, _ in history}
+        )
+        self.assertEqual(
+            component_store.list_components(
+                site_id="site-canonical-b", asset_id="windows-registry-host", active=None
+            )["items"],
+            [],
+        )
+
+    def _windows_harness(self, asset_id: str):
+        """Normal authenticated ingestion plus protected reads for one Windows asset."""
+
+        now = getattr(self, "_windows_harness_now", None)
+        if now is None:
+            now = datetime.now(timezone.utc).replace(microsecond=0)
+            self._windows_harness_now = now
+            self._windows_context, _ = self._provision_bound_sources(now)
+            catalog, checksum = _windows_lifecycle_catalog()
+            SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now)
+        scope = {"site_id": "site-canonical-a", "asset_id": asset_id}
+        engine = self.database_engine
+
+        def submit(step, records, status="complete", context=None):
+            observed = now + timedelta(seconds=step)
+            accepted = ingest(
+                endpoint_envelope(
+                    payload=self._windows_registry_payload(
+                        now=observed,
+                        batch_id=f"{asset_id}-{step:04d}",
+                        records=records,
+                        status=status,
+                        asset_id=asset_id,
+                    ),
+                    context=context or self._windows_context,
+                    received_at=observed,
+                )
+            )
+            main._run_canonical_inventory_evaluation(
+                canonical_collection_id=accepted.canonical_collection_id
+            )
+            with engine.connect() as connection:
+                state = connection.execute(
+                    text(
+                        "SELECT evaluation_state FROM canonical_inventory_collections "
+                        "WHERE canonical_collection_id=:collection_id"
+                    ),
+                    {"collection_id": accepted.canonical_collection_id},
+                ).scalar_one()
+            self.assertEqual(state, "completed", (asset_id, step))
+            return observed
+
+        def components():
+            return {
+                item["component_id"]: (item["version"], item["active"])
+                for item in SqlComponentStore().list_components(**scope, active=None)["items"]
+            }
+
+        def matches():
+            return {
+                item["component_id"]: item
+                for item in SqlVulnerabilityStore().list_matches(**scope)["items"]
+            }
+
+        def presence():
+            with engine.connect() as connection:
+                return {
+                    (row[0], row[1]): row[2]
+                    for row in connection.execute(
+                        text(
+                            "SELECT component_id, collection_source_id, active "
+                            "FROM component_source_presence WHERE asset_id=:asset_id"
+                        ),
+                        {"asset_id": asset_id},
+                    ).all()
+                }
+
+        def agent_presence():
+            with engine.connect() as connection:
+                return {
+                    (row[0], row[1], row[2]): row[3]
+                    for row in connection.execute(
+                        text(
+                            "SELECT component_id, agent_source_id, collection_source_id, active "
+                            "FROM component_source_presence WHERE asset_id=:asset_id"
+                        ),
+                        {"asset_id": asset_id},
+                    ).all()
+                }
+
+        def citations(component_id):
+            return {
+                value
+                for value in matches()[component_id]["evidence_ids"]
+                if value.startswith(("cpe_", "cpv_"))
+            }
+
+        def stored_evidence(component_id):
+            with engine.connect() as connection:
+                return set(
+                    connection.execute(
+                        text(
+                            "SELECT evidence_id FROM component_evidence "
+                            "WHERE component_id=:component_id"
+                        ),
+                        {"component_id": component_id},
+                    ).scalars()
+                )
+
+        def evidence_window(evidence_ids):
+            with engine.connect() as connection:
+                return {
+                    row[0]: (row[1], row[2])
+                    for row in connection.execute(
+                        text(
+                            "SELECT evidence_id, first_seen_at, last_seen_at "
+                            "FROM component_evidence WHERE evidence_id IN :ids"
+                        ).bindparams(bindparam("ids", expanding=True)),
+                        {"ids": sorted(evidence_ids) or [""]},
+                    ).all()
+                }
+
+        return SimpleNamespace(
+            submit=submit,
+            components=components,
+            matches=matches,
+            presence=presence,
+            agent_presence=agent_presence,
+            citations=citations,
+            stored_evidence=stored_evidence,
+            evidence_window=evidence_window,
+            engine=engine,
+        )
+
+    def _second_windows_agent(self):
+        """A second bound endpoint agent in the same site (fictional)."""
+
+        context = SimpleNamespace(
+            site_id="site-canonical-a",
+            agent_id="agent_" + "8" * 32,
+            deployment_id="deployment-fictional-b",
+            credential_id="acred_" + "9" * 32,
+        )
+        with self.database_engine.begin() as connection:
+            connection.execute(
+                text(
+                    "INSERT INTO agent_enrollments (agent_id, site_id, display_name, "
+                    "agent_type, updated_at, identity_status) VALUES (:agent_id, "
+                    ":site_id, 'Fictional Endpoint B', 'endpoint-agent', NOW(), 'active')"
+                ),
+                {"agent_id": context.agent_id, "site_id": context.site_id},
+            )
+            connection.execute(
+                text(
+                    "INSERT INTO endpoint_agent_credentials (credential_id, "
+                    "token_lookup_id, credential_digest, agent_id, site_id, "
+                    "deployment_id, agent_type, status) VALUES (:credential_id, "
+                    ":lookup_id, :digest, :agent_id, :site_id, :deployment_id, "
+                    "'endpoint-agent', 'active')"
+                ),
+                {
+                    "credential_id": context.credential_id,
+                    "lookup_id": "a" * 32,
+                    "digest": "b" * 64,
+                    "agent_id": context.agent_id,
+                    "site_id": context.site_id,
+                    "deployment_id": context.deployment_id,
+                },
+            )
+        return context
+
+    def test_source_less_complete_inventory_cannot_withdraw_native_presence(self) -> None:
+        installed = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        h = self._windows_harness("windows-sourceless-host")
+        h.submit(1, (installed,))
+        (installation_id,) = h.components()
+        status = h.matches()[installation_id]["match_status"]
+        self.assertNotIn(status, {"fixed", "not-affected"})
+
+        # A complete inventory with no software-source declarations says
+        # nothing about the registry views: no withdrawal, no remediation.
+        h.submit(2, (), status={})
+        self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+        self.assertTrue(h.presence()[(installation_id, "windows-uninstall-64")])
+        self.assertEqual(h.matches()[installation_id]["match_status"], status)
+
+        # Positive control: explicit complete coverage of the exact view does
+        # withdraw it, and the removal is recognized.
+        h.submit(3, (), status={"64": "complete"})
+        self.assertEqual(h.components(), {installation_id: ("9.8.1", False)})
+        self.assertEqual(h.matches()[installation_id]["match_status"], "not-affected")
+
+    def test_second_agent_cannot_take_or_withdraw_another_agents_installation(self) -> None:
+        h = self._windows_harness("windows-shared-host")
+        agent_b = self._second_windows_agent()
+        lower = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        higher = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0")
+        h.submit(1, (lower,))
+        (installation_id,) = h.components()
+        # Presence is keyed by the server-derived authenticated source.
+        ((_, a_id, _),) = h.agent_presence()
+        status = h.matches()[installation_id]["match_status"]
+
+        # Agent B reports the same view and key at a higher version, complete.
+        # A's live installation keeps its identity, version and presence.
+        h.submit(2, (higher,), context=agent_b)
+        current = h.components()
+        self.assertEqual(current[installation_id], ("9.8.1", True))
+        (other_id,) = set(current) - {installation_id}
+        self.assertEqual(current[other_id], ("10.2.0", True))
+        (b_id,) = {agent for _, agent, _ in h.agent_presence()} - {a_id}
+        self.assertTrue(h.agent_presence()[(installation_id, a_id, "windows-uninstall-64")])
+        self.assertEqual(h.matches()[installation_id]["installed_version"], "9.8.1")
+        self.assertEqual(h.matches()[installation_id]["match_status"], status)
+
+        # B's explicit empty coverage withdraws only B's own presence.
+        h.submit(3, (), status={"64": "complete"}, context=agent_b)
+        presence = h.agent_presence()
+        self.assertTrue(presence[(installation_id, a_id, "windows-uninstall-64")])
+        self.assertFalse(presence[(other_id, b_id, "windows-uninstall-64")])
+        self.assertEqual(h.components()[installation_id], ("9.8.1", True))
+
+        # Both agents describing the same version correlate on one installation;
+        # one agent's withdrawal leaves it active while the other still reports it.
+        h.submit(4, (lower,), context=agent_b)
+        self.assertTrue(h.agent_presence()[(installation_id, b_id, "windows-uninstall-64")])
+        h.submit(5, (), status={"64": "complete"})
+        self.assertEqual(h.components()[installation_id], ("9.8.1", True))
+        self.assertNotIn(h.matches()[installation_id]["match_status"], {"fixed", "not-affected"})
+
+    def test_unknown_version_observation_never_supports_a_known_version(self) -> None:
+        h = self._windows_harness("windows-unknown-host")
+        known = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        unknown = ("64", "{TOOLKIT-64}", "Fictional Toolkit", None)
+        h.submit(1, (known,))
+        (installation_id,) = h.components()
+        known_citations = h.citations(installation_id)
+        self.assertTrue(known_citations)
+
+        h.submit(2, (unknown,))
+        self.assertEqual(h.components(), {installation_id: (None, True)})
+        unknown_evidence = h.stored_evidence(installation_id) - known_citations
+        self.assertTrue(unknown_evidence)
+
+        h.submit(3, (known,))
+        self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+        cited = h.citations(installation_id)
+        # The unknown reading stays stored as unknown and never supports 9.8.1.
+        self.assertEqual(cited, known_citations)
+        self.assertTrue(unknown_evidence <= h.stored_evidence(installation_id))
+
+    def test_partial_or_failed_registry_view_cannot_transfer_an_active_identity(self) -> None:
+        lower = ("32", "{TOOLKIT-32}", "Fictional Toolkit", "9.8.1")
+        higher = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "10.2.0")
+        h = self._windows_harness("windows-partial-host")
+        h.submit(1, (lower,))
+        (lower_id,) = h.components()
+        lower_match = h.matches()[lower_id]
+
+        # The 32-bit view is incomplete and omits the lower record; another view
+        # reports a higher version. The lower install must keep its identity.
+        h.submit(2, (higher,), status={"32": "partial", "64": "complete"})
+        current = h.components()
+        (higher_id,) = set(current) - {lower_id}
+        self.assertEqual(
+            current, {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+        self.assertTrue(h.presence()[(lower_id, "windows-uninstall-32")])
+        self.assertEqual(h.matches()[lower_id]["installed_version"], "9.8.1")
+        self.assertEqual(h.matches()[lower_id]["match_status"], lower_match["match_status"])
+
+        # Failed or omitted coverage cannot withdraw it either.
+        h.submit(3, (higher,), status={"32": "failed", "64": "complete"})
+        h.submit(4, (higher,), status={"64": "complete"})
+        self.assertEqual(
+            h.components(), {lower_id: ("9.8.1", True), higher_id: ("10.2.0", True)}
+        )
+        self.assertTrue(h.presence()[(lower_id, "windows-uninstall-32")])
+
+        # An explicitly complete empty view does withdraw it, and only it.
+        h.submit(5, (higher,), status={"32": "complete", "64": "complete"})
+        self.assertEqual(
+            h.components(), {lower_id: ("9.8.1", False), higher_id: ("10.2.0", True)}
+        )
+        self.assertFalse(h.presence()[(lower_id, "windows-uninstall-32")])
+        self.assertEqual(h.matches()[lower_id]["installed_version"], "9.8.1")
+
+    def test_single_install_version_changes_keep_version_specific_citations(self) -> None:
+        for label, upgraded_key in (("reused", "{TOOLKIT-64}"), ("changed", "{TOOLKIT-64-NEW}")):
+            with self.subTest(source_record=label):
+                asset_id = f"windows-upgrade-{label}"
+                h = self._windows_harness(asset_id)
+                lower = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+                higher = ("64", upgraded_key, "Fictional Toolkit", "10.2.0")
+                h.submit(1, (lower,))
+                (installation_id,) = h.components()
+                lower_citations = {
+                    value
+                    for value in h.matches()[installation_id]["evidence_ids"]
+                    if value.startswith(("cpe_", "cpv_"))
+                }
+                self.assertTrue(lower_citations)
+
+                upgraded_at = h.submit(2, (higher,))
+                # An ordinary upgrade keeps the installation identity...
+                self.assertEqual(h.components(), {installation_id: ("10.2.0", True)})
+                current = h.matches()[installation_id]
+                self.assertEqual(current["installed_version"], "10.2.0")
+                current_citations = {
+                    value
+                    for value in current["evidence_ids"]
+                    if value.startswith(("cpe_", "cpv_"))
+                }
+                # ...but the current match cites only observations of 10.2.0.
+                self.assertTrue(current_citations)
+                self.assertFalse(current_citations & lower_citations)
+                for first_seen, _ in h.evidence_window(current_citations).values():
+                    self.assertGreaterEqual(first_seen, upgraded_at)
+                # Prior citations still resolve to observations of the lower version only.
+                for first_seen, last_seen in h.evidence_window(lower_citations).values():
+                    self.assertLess(last_seen, upgraded_at)
+                with h.engine.connect() as connection:
+                    prior = connection.execute(
+                        text(
+                            "SELECT current_version, snapshot_json FROM vulnerability_match_history "
+                            "WHERE component_id=:component_id ORDER BY history_id"
+                        ),
+                        {"component_id": installation_id},
+                    ).all()
+                self.assertEqual(prior[0][0], "9.8.1")
+
+                downgraded_at = h.submit(3, (lower,))
+                self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+                downgraded = {
+                    value
+                    for value in h.matches()[installation_id]["evidence_ids"]
+                    if value.startswith(("cpe_", "cpv_"))
+                }
+                # The 9.8.1-specific citation is cited again; nothing from 10.2.0.
+                self.assertTrue(downgraded)
+                self.assertFalse(downgraded & current_citations)
+                for first_seen, _ in h.evidence_window(downgraded).values():
+                    self.assertTrue(first_seen < upgraded_at or first_seen >= downgraded_at)
+
+                h.submit(4, ())
+                self.assertEqual(h.components(), {installation_id: ("9.8.1", False)})
+                h.submit(5, (lower,))
+                self.assertEqual(h.components(), {installation_id: ("9.8.1", True)})
+
+    def test_ambiguous_legacy_citation_is_insufficient_evidence(self) -> None:
+        h = self._windows_harness("windows-legacy-host")
+        lower = ("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.8.1")
+        h.submit(1, (lower,))
+        (installation_id,) = h.components()
+        upgraded_at = h.submit(2, (("64", "{TOOLKIT-64}", "Fictional Toolkit", "9.9.0"),))
+        self.assertEqual(h.matches()[installation_id]["installed_version"], "9.9.0")
+        # Recreate what an earlier writer stored: one reused citation spanning
+        # both versions and no observation specific to the current version.
+        with h.engine.begin() as connection:
+            connection.execute(
+                text(
+                    "DELETE FROM component_evidence "
+                    "WHERE component_id=:component_id AND first_seen_at >= :upgraded_at"
+                ),
+                {"component_id": installation_id, "upgraded_at": upgraded_at},
+            )
+            connection.execute(
+                text(
+                    "UPDATE component_evidence SET last_seen_at=:upgraded_at, "
+                    "evidence_id='cpe_' || substr(evidence_id, 5) "
+                    "WHERE component_id=:component_id"
+                ),
+                {"component_id": installation_id, "upgraded_at": upgraded_at},
+            )
+        evaluate_vulnerabilities(
+            trigger_type="canonical-inventory",
+            site_id="site-canonical-a",
+            asset_id="windows-legacy-host",
+        )
+        match = h.matches()[installation_id]
+        self.assertEqual(match["installed_version"], "9.9.0")
+        self.assertEqual(match["match_status"], "insufficient-evidence")
 
     def test_native_source_lifecycle_preserves_history_and_resolves_risk(self) -> None:
         now = datetime.now(timezone.utc).replace(microsecond=0)

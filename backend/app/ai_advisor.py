@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from ipaddress import ip_address
-from typing import Annotated, Any, Literal, Protocol, Sequence
+from typing import Annotated, Any, Literal, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -25,6 +25,7 @@ from .local_ai import (
     RuntimeHealthStatus,
     load_qualification_result,
 )
+from .critical_exposure import advisory_evidence_state
 from .local_ai_transport import LocalAITransportSecurityError, local_ai_request
 from .model_artifact_provenance import (
     ArtifactAdvisoryState,
@@ -49,6 +50,9 @@ MAX_LOCAL_PROVIDER_TIMEOUT_SECONDS = 90.0
 STALE_SENSOR_MINUTES = 90
 AGING_DATA_MINUTES = 60
 STALE_DATA_MINUTES = 24 * 60
+NO_SCOPED_EVIDENCE = (
+    "No evidence was recorded in the selected scope, so this answer cannot confirm or rule out any condition."
+)
 AI_PROVIDER_ENV = "OPENASSETWATCH_AI_PROVIDER"
 AI_EXTERNAL_ENABLED_ENV = "OPENASSETWATCH_AI_EXTERNAL_ENABLED"
 AI_BASE_URL_ENV = "OPENASSETWATCH_AI_BASE_URL"
@@ -86,6 +90,8 @@ class AdvisorQueryRequest(StrictModel):
     question: str = Field(..., min_length=3, max_length=500)
     site_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
     asset_id: str | None = Field(default=None, min_length=1, max_length=160)
+    # One finding, for a question about it; an asset can carry several findings.
+    finding_id: str | None = Field(default=None, pattern=r"^fnd_[0-9a-f]{32}$")
 
 
 class ProviderStatusResponse(StrictModel):
@@ -867,9 +873,13 @@ class ReadOnlyHubTools:
         advisory_feed_evidence: list[dict[str, Any]] | None = None,
         kev_status: dict[str, Any] | None = None,
         now: datetime | None = None,
+        critical_exposures: list[dict[str, Any]] | None = None,
     ) -> None:
         self.now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         self.sites = [dict(site) for site in sites]
+        # Server-issued critical exposure items (`oaw.critical-exposure.v1`),
+        # JSON-safe; the Advisor explains them and never re-decides them.
+        self.critical_exposures = [_advisor_exposure_view(item) for item in (critical_exposures or [])]
         self.authoritative_findings = findings is not None
         self.findings = [self._project_finding(finding) for finding in (findings or [])]
         self.asset_risks = {
@@ -921,6 +931,11 @@ class ReadOnlyHubTools:
 
     def _project_kev_status(self, item: dict[str, Any]) -> dict[str, Any]:
         active = item.get("active_catalog") if isinstance(item.get("active_catalog"), dict) else {}
+
+        def count(key: str) -> int | None:
+            # Catalog-wide counts span every site; a site-scoped caller omits them.
+            return int(item.get(key) or 0) if key in item else None
+
         return {
             "status": _text(item.get("status"), limit=40) or "KEV data unavailable",
             "source_id": _text(item.get("source_id"), limit=64) or "cisa-kev-official",
@@ -929,8 +944,8 @@ class ReadOnlyHubTools:
             "catalog_import_id": _text(active.get("import_id"), limit=80) or None,
             "catalog_date_released": _datetime(active.get("catalog_date_released")),
             "payload_sha256": _text(active.get("payload_sha256"), limit=64) or None,
-            "current_factor_count": int(item.get("current_factor_count") or 0),
-            "current_match_count": int(item.get("current_match_count") or 0),
+            "current_factor_count": count("current_factor_count"),
+            "current_match_count": count("current_match_count"),
             "authority": "signed-cisa-kev-catalog",
         }
 
@@ -1064,11 +1079,16 @@ class ReadOnlyHubTools:
         self,
         item: dict[str, Any],
     ) -> dict[str, Any]:
-        aliases = item.get("aliases")
-        references = item.get("references")
-        kev = item.get("kev") if isinstance(item.get("kev"), dict) else {}
+        # Advisory-derived values belong to the advisory's current revision;
+        # they describe this match only when it evaluated that revision.
+        revision = _advisory_revision_state(item)
+        verified = revision == "verified"
+        aliases = item.get("aliases") if verified else []
+        references = item.get("references") if verified else []
+        kev = item.get("kev") if verified and isinstance(item.get("kev"), dict) else {}
         kev_records = kev.get("records") if isinstance(kev.get("records"), list) else []
         return {
+            "advisory_revision_state": revision,
             "match_id": _text(item.get("match_id"), limit=80),
             "site_id": _text(item.get("site_id"), limit=128),
             "asset_id": _text(item.get("asset_id"), limit=160),
@@ -1085,14 +1105,18 @@ class ReadOnlyHubTools:
                 limit=160,
             )
             or None,
-            "fixed_version": _text(item.get("fixed_version"), limit=160)
-            or None,
-            "affected_range": _text(item.get("affected_range"), limit=320)
-            or None,
+            # The range and fixed version the evaluation recorded are given
+            # only while the evaluated revision is verified.
+            "fixed_version": (_text(item.get("fixed_version"), limit=160) or None)
+            if verified
+            else None,
+            "affected_range": (_text(item.get("affected_range"), limit=320) or None)
+            if verified
+            else None,
             "component_name": _text(item.get("component_name"), limit=240),
             "ecosystem": _text(item.get("ecosystem"), limit=40),
-            "severity": _text(item.get("severity"), limit=32),
-            "known_exploited": bool(item.get("known_exploited")),
+            "severity": _text(item.get("severity"), limit=32) if verified else "unknown",
+            "known_exploited": verified and bool(item.get("known_exploited")),
             "source": _text(item.get("source"), limit=120),
             "source_record_id": _text(
                 item.get("source_record_id"),
@@ -1101,12 +1125,12 @@ class ReadOnlyHubTools:
             "catalog_version": _text(
                 item.get("catalog_version"),
                 limit=120,
-            ),
+            ) if verified else "",
             "source_license": _text(
                 item.get("source_license"),
                 limit=120,
-            ),
-            "provenance": _text(item.get("provenance"), limit=500),
+            ) if verified else "",
+            "provenance": _text(item.get("provenance"), limit=500) if verified else "",
             "aliases": [
                 _text(value, limit=120)
                 for value in (aliases if isinstance(aliases, list) else [])[:32]
@@ -1838,6 +1862,7 @@ class ReadOnlyHubTools:
                         "site_id": item["site_id"],
                         "asset_id": item["asset_id"],
                         "fixed_version": item["fixed_version"],
+                        "advisory_revision_state": item["advisory_revision_state"],
                         "source": item["source"],
                         "authority": item["authority"],
                     }
@@ -2153,7 +2178,21 @@ class ReadOnlyHubTools:
             )
         advisory_evidence_ids: set[str] = set()
         kev_evidence_ids: set[str] = set()
-        for item in self._filtered_vulnerability_matches(site_id, asset_id):
+        matches = self._filtered_vulnerability_matches(site_id, asset_id)
+        # An advisory's current catalog record is cited only for matches that
+        # evaluated its current revision.
+        evaluated_current = {
+            item["advisory_id"] for item in matches if item["advisory_revision_state"] == "verified"
+        }
+        # The catalog record is described from a match that evaluated it, when one is cited.
+        advisory_items: dict[str, dict[str, Any]] = {}
+        for item in matches:
+            if item["advisory_id"] and (
+                item["advisory_id"] not in advisory_items or item["advisory_revision_state"] == "verified"
+                and advisory_items[item["advisory_id"]]["advisory_revision_state"] != "verified"
+            ):
+                advisory_items[item["advisory_id"]] = item
+        for item in matches:
             evidence.append(
                 EvidenceItem(
                     evidence_id=item["match_id"],
@@ -2163,6 +2202,7 @@ class ReadOnlyHubTools:
                         f"{item['component_id']} to advisory "
                         f"{item['advisory_id']} as "
                         f"{item['match_status']}."
+                        + _REVISION_STATE_NOTES.get(item["advisory_revision_state"], "")
                     ),
                     site_id=item["site_id"],
                     asset_id=item["asset_id"],
@@ -2178,21 +2218,27 @@ class ReadOnlyHubTools:
                 and item["advisory_id"] not in advisory_evidence_ids
             ):
                 advisory_evidence_ids.add(item["advisory_id"])
+                record_item = advisory_items[item["advisory_id"]]
                 evidence.append(
                     EvidenceItem(
-                        evidence_id=item["advisory_id"],
+                        evidence_id=record_item["advisory_id"],
                         evidence_type="reviewed_advisory_record",
                         summary=(
-                            f"{item['advisory_id']} is reviewed catalog record "
-                            f"{item['source_record_id']} from {item['source']} "
-                            f"({item['catalog_version']}, "
-                            f"{item['source_license']})."
+                            f"{record_item['advisory_id']} is reviewed catalog record "
+                            f"{record_item['source_record_id']} from {record_item['source']} "
+                            f"({record_item['catalog_version']}, "
+                            f"{record_item['source_license']})."
+                            if record_item["advisory_id"] in evaluated_current
+                            else f"{record_item['advisory_id']} is catalog record "
+                            f"{record_item['source_record_id']} from {record_item['source']}; "
+                            "its current revision has not been evaluated for "
+                            "the matches cited here."
                         ),
-                        site_id=item["site_id"],
-                        asset_id=item["asset_id"],
+                        site_id=record_item["site_id"],
+                        asset_id=record_item["asset_id"],
                         authority="normalized-evidence",
                         source="reviewed-advisory-catalog",
-                        observed_at=item["evaluated_at"],
+                        observed_at=record_item["evaluated_at"],
                         freshness="unknown",
                         confidence=1.0,
                     )
@@ -2517,6 +2563,176 @@ class ReadOnlyHubTools:
         return "live"
 
 
+def _json_default(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.astimezone(timezone.utc).isoformat()
+    raise TypeError(f"unsupported value {type(value).__name__}")
+
+
+_ADVISOR_CODE = re.compile(r"^[A-Z0-9_]{1,64}$")
+_RESTRICTED_CODE_PARTS = ("IMPORTANCE", "CRITICAL_ASSET")
+
+
+def _advisor_codes(values: Any, limit: int = 24) -> list[str]:
+    """Server codes the Advisor may see: well-formed and never about restricted importance inputs."""
+
+    return [
+        value
+        for value in (values if isinstance(values, list) else [])
+        if isinstance(value, str)
+        and _ADVISOR_CODE.fullmatch(value)
+        and not any(part in value for part in _RESTRICTED_CODE_PARTS)
+    ][:limit]
+
+
+_REVISION_STATE_NOTES = {
+    "pending-reevaluation": " It was evaluated against an advisory revision that is not the current one "
+    "(ADVISORY_REVISION_REEVALUATION_PENDING); reevaluation is pending.",
+    "unavailable": " No consistent evaluation record ties it to an advisory revision "
+    "(ADVISORY_REVISION_EVIDENCE_UNAVAILABLE); reevaluation is needed.",
+}
+
+
+def _advisory_revision_state(item: Mapping[str, Any]) -> str:
+    """Whether a match row evaluated the advisory revision joined onto it.
+
+    The shared rule (``critical_exposure.advisory_evidence_state``), the one
+    the store applies when it reads the row.
+    """
+
+    return advisory_evidence_state(item)
+
+
+def _fixed_version_clause(match: Mapping[str, Any]) -> str:
+    """The fixed version of a match, only from a verified evaluated revision."""
+
+    state = match.get("advisory_revision_state")
+    if state != "verified":
+        code = (
+            "ADVISORY_REVISION_REEVALUATION_PENDING"
+            if state == "pending-reevaluation"
+            else "ADVISORY_REVISION_EVIDENCE_UNAVAILABLE"
+        )
+        return (
+            "No fixed version is given: the match was not evaluated against the advisory's "
+            f"current revision ({code}); reevaluate before planning remediation. "
+        )
+    return f"Fixed version {match.get('fixed_version') or 'is not supplied by the reviewed catalog'}. "
+
+
+def _advisor_exposure_view(item: Mapping[str, Any]) -> dict[str, Any]:
+    """The explicit field and value allowlist of a critical exposure item for the Advisor.
+
+    Importance never reaches the Advisor: not the impact block, not importance
+    basis or unknown codes, and not the priority rank, which orders items
+    partly by importance. No decision rule identifier or decision reason code
+    is included for any rule, so no rule, placeholder or reason reveals which
+    rule decided. The authoritative decision band, the applicability evidence
+    and the citation identifiers are kept.
+    """
+
+    def get(*path: str) -> Any:
+        value: Any = item
+        for key in path:
+            value = value.get(key) if isinstance(value, Mapping) else None
+        return value
+
+    def short(*path: str, limit: int = 160) -> str | None:
+        value = get(*path)
+        return _text(value, limit=limit) or None if isinstance(value, str) else None
+
+    as_of = get("as_of")
+    return {
+        "finding_id": short("finding_id", limit=40),
+        "as_of": as_of.astimezone(timezone.utc).isoformat() if isinstance(as_of, datetime) else short("as_of", limit=40),
+        "decision": {
+            "action_band": short("decision", "action_band", limit=32),
+            "urgency": short("decision", "urgency", limit=32),
+            "ruleset_version": short("decision", "ruleset_version", limit=64),
+            "finding_rule_id": short("decision", "finding_rule_id", limit=64),
+        },
+        "software": {
+            "component_id": short("software", "component_id", limit=40),
+            "observed_name": short("software", "observed_name"),
+            "installed_version": short("software", "installed_version"),
+            "product_identity": {
+                "state": short("software", "product_identity", "state", limit=32),
+                "vendor": short("software", "product_identity", "vendor", limit=80),
+                "product": short("software", "product_identity", "product", limit=80),
+                "mapping_ref": short("software", "product_identity", "mapping_ref", limit=80),
+            },
+        },
+        "applicability": {
+            "match_id": short("applicability", "match_id", limit=40),
+            "match_status": short("applicability", "match_status", limit=32),
+            "affected_range": short("applicability", "affected_range", limit=300),
+            "fixed_version": short("applicability", "fixed_version"),
+            "advisory": {
+                "advisory_id": short("applicability", "advisory", "advisory_id", limit=80),
+                "source_record_id": short("applicability", "advisory", "source_record_id", limit=120),
+                "evidence_state": short("applicability", "advisory", "evidence_state", limit=32),
+            },
+        },
+        "severity": short("severity", "level", limit=16),
+        "exploitation": {
+            "active": short("exploitation", "active", "state", limit=32),
+            "public_exploit": short("exploitation", "public_exploit", "state", limit=32),
+            "probability": short("exploitation", "probability", "state", limit=32),
+        },
+        "exposure": {
+            "asset_exposure": short("exposure", "asset_exposure", limit=32),
+            "component_reachability": short("exposure", "component_reachability", limit=32),
+        },
+        "controls": {
+            "configured": short("controls", "configured", limit=32),
+            "effectiveness": short("controls", "effectiveness", limit=32),
+        },
+        "remediation_action": short("remediation", "action", limit=300),
+        "priority_basis": _advisor_codes(get("priority_basis"), limit=8),
+        "unknowns": _advisor_codes(get("unknowns"), limit=32),
+    }
+
+
+def _critical_exposure_answer(item: Mapping[str, Any]) -> tuple[str, str]:
+    """A plain explanation of one allowlisted critical exposure view and its action."""
+
+    decision = item.get("decision") or {}
+    software = item.get("software") or {}
+    identity = software.get("product_identity") or {}
+    applicability = item.get("applicability") or {}
+    advisory = applicability.get("advisory") or {}
+    exploitation = item.get("exploitation") or {}
+    exposure = item.get("exposure") or {}
+    controls = item.get("controls") or {}
+    product = (
+        f"{identity.get('vendor')}/{identity.get('product')} (reviewed mapping {identity.get('mapping_ref')})"
+        if identity.get("state") == "reviewed"
+        else f"{software.get('observed_name') or 'the component'} (product identity not reviewed)"
+    )
+    unknowns = ", ".join(item.get("unknowns") or []) or "none recorded"
+    criteria = (
+        f"(range {applicability.get('affected_range') or 'not recorded'}; fixed version "
+        f"{applicability.get('fixed_version') or 'not recorded'})"
+        if advisory.get("evidence_state") == "verified"
+        else "(evaluated against an advisory revision that is not verified as current; its range and fixed "
+        "version are not a remediation basis until reevaluation)"
+    )
+    answer = (
+        f"The decision band is {decision.get('action_band')} ({decision.get('urgency')}) under "
+        f"{decision.get('ruleset_version')}. "
+        f"{product} version {software.get('installed_version') or 'unknown'} is "
+        f"{applicability.get('match_status')} for advisory {advisory.get('source_record_id') or advisory.get('advisory_id')} "
+        f"{criteria}. "
+        f"Reported exploitation: {exploitation.get('active')}; public exploit availability: "
+        f"{exploitation.get('public_exploit')}; exploitation probability: {exploitation.get('probability')}. "
+        f"Asset exposure: {exposure.get('asset_exposure')}; reachability of the component itself: "
+        f"{exposure.get('component_reachability')}. Security control: {controls.get('configured')}, effectiveness "
+        f"{controls.get('effectiveness')}. Priority basis: {', '.join(item.get('priority_basis') or []) or 'none'}. "
+        f"Unknown or not sourced: {unknowns}."
+    )
+    return answer, str(item.get("remediation_action") or "")
+
+
 def select_tools(question: str) -> list[str]:
     text = question.lower()
     selected = ["environment_summary", "data_freshness"]
@@ -2612,10 +2828,26 @@ def build_tool_context(
     question: str,
     site_id: str | None,
     asset_id: str | None,
+    finding_id: str | None = None,
 ) -> tuple[dict[str, Any], list[str], list[EvidenceItem]]:
     selected = select_tools(question)
     results = {name: tools.run(name, site_id=site_id, asset_id=asset_id) for name in selected}
-    priority_ids: list[str] = []
+    # A selected finding is cited before anything else, then the match,
+    # component and advisory its critical exposure decision rests on.
+    priority_ids: list[str] = [f"finding:{finding_id}"] if finding_id else []
+    exposure_item = next(
+        (item for item in tools.critical_exposures if finding_id and item.get("finding_id") == finding_id),
+        None,
+    )
+    if exposure_item is not None:
+        applicability = exposure_item.get("applicability") or {}
+        for value in (
+            applicability.get("match_id"),
+            (exposure_item.get("software") or {}).get("component_id"),
+            (applicability.get("advisory") or {}).get("advisory_id"),
+        ):
+            if isinstance(value, str) and value:
+                priority_ids.append(value)
     for tool_name in (
         "vulnerable_components",
         "known_exploited_matches",
@@ -2643,9 +2875,9 @@ def build_tool_context(
         "vulnerability_risk_contribution",
         {},
     ).get("items", [])[:8]:
-        finding_id = item.get("finding_id")
-        if isinstance(finding_id, str):
-            priority_ids.append(f"finding:{finding_id}")
+        contribution_finding_id = item.get("finding_id")
+        if isinstance(contribution_finding_id, str):
+            priority_ids.append(f"finding:{contribution_finding_id}")
         risk = item.get("risk")
         if isinstance(risk, dict):
             risk_evidence_id = _asset_risk_evidence_id(
@@ -2673,8 +2905,10 @@ def build_tool_context(
         "evidence": [item.model_dump(mode="json") for item in evidence],
         "data_as_of": tools.data_as_of(site_id=site_id),
         "data_state": tools.data_state(site_id=site_id),
-        "scope": {"site_id": site_id, "asset_id": asset_id},
+        "scope": {"site_id": site_id, "asset_id": asset_id, "finding_id": finding_id},
     }
+    if exposure_item is not None:
+        context["critical_exposure"] = exposure_item
     return context, selected, evidence
 
 
@@ -2712,7 +2946,52 @@ class DeterministicDemoProvider:
             return matches[:8]
 
         actions = ["Review the cited OpenAssetWatch evidence before making configuration or remediation decisions."]
-        if "sensor" in text or "checking in" in text or "stopped" in text:
+        selected_finding_id = (context.get("scope") or {}).get("finding_id")
+        selected_finding = next(
+            (
+                item
+                for item in evidence
+                if selected_finding_id
+                and item.get("finding_id") == selected_finding_id
+                and item.get("evidence_type") == "deterministic_finding"
+            ),
+            None,
+        )
+        exposure_item = context.get("critical_exposure")
+        if selected_finding is not None and isinstance(exposure_item, dict):
+            answer, action = _critical_exposure_answer(exposure_item)
+            answer = f"The deterministic findings engine recorded {selected_finding['summary']} {answer}"
+            known = {item["evidence_id"] for item in evidence}
+            applicability = exposure_item.get("applicability") or {}
+            basis = [
+                value
+                for value in (
+                    applicability.get("match_id"),
+                    (exposure_item.get("software") or {}).get("component_id"),
+                    (applicability.get("advisory") or {}).get("advisory_id"),
+                )
+                if isinstance(value, str) and value in known
+            ]
+            evidence_ids = list(dict.fromkeys([selected_finding["evidence_id"], *basis]))[:8]
+            if action:
+                actions.append(action)
+            actions.append("Treat unknown and not-sourced factors as unresolved, not as safe.")
+        elif selected_finding is not None:
+            answer = (
+                f"The deterministic findings engine recorded {selected_finding['summary']} "
+                "The cited evidence for its subject is listed with this answer."
+            )
+            related = [
+                item_id
+                for item_id in matching_evidence(
+                    asset_ids={selected_finding["asset_id"]} if selected_finding.get("asset_id") else None,
+                    site_id=selected_finding.get("site_id"),
+                )
+                if item_id != selected_finding["evidence_id"]
+            ]
+            evidence_ids = [selected_finding["evidence_id"], *related][:8]
+            actions.append("Confirm the selected finding against its cited evidence before planning remediation.")
+        elif "sensor" in text or "checking in" in text or "stopped" in text:
             sensors = results.get("sensor_health", {}).get("items", [])
             stale = [sensor for sensor in sensors if sensor["sensor_status"] in {"stale", "never-seen"}]
             answer = (
@@ -2904,8 +3183,7 @@ class DeterministicDemoProvider:
                     f"advisory {match['advisory_id']} "
                     f"({match['severity']}, installed "
                     f"{match['installed_version'] or 'version unknown'}). "
-                    f"Fixed version "
-                    f"{match['fixed_version'] or 'is not supplied by the reviewed catalog'}. "
+                    f"{_fixed_version_clause(match)}"
                     f"{source_clause}"
                     f"{finding_clause}"
                     f"{kev_clause}"
@@ -3308,9 +3586,18 @@ def run_advisor(
     request: AdvisorQueryRequest,
     tools: ReadOnlyHubTools,
     config: ProviderConfig | None = None,
+    provider: AdvisorProvider | None = None,
 ) -> AdvisorResponse:
+    """Answer ``request`` from ``tools``.
+
+    ``provider`` replaces the configured provider, so a caller can require the
+    deterministic local provider whatever the environment configures.
+    """
+
     resolved_asset_id = request.asset_id
-    if not resolved_asset_id:
+    # An explicit finding is authoritative: its own asset (or none, for a sensor or
+    # site finding) is the scope, and no asset is inferred from the question text.
+    if not resolved_asset_id and not request.finding_id:
         question_text = request.question.lower()
         inferred: list[tuple[str, str]] = []
         for asset in tools.assets:
@@ -3345,8 +3632,9 @@ def run_advisor(
         question=request.question,
         site_id=request.site_id,
         asset_id=resolved_asset_id,
+        finding_id=request.finding_id,
     )
-    provider = configured_provider(config)
+    provider = provider or configured_provider(config)
     generated = provider.generate(question=request.question, context=context)
     evidence_by_id = {item.evidence_id: item for item in evidence}
     unknown_evidence_ids = [item_id for item_id in generated.evidence_ids if item_id not in evidence_by_id]
@@ -3354,11 +3642,14 @@ def run_advisor(
         raise ProviderOutputError("AI provider returned unknown evidence references")
     selected_evidence = [evidence_by_id[item_id] for item_id in dict.fromkeys(generated.evidence_ids)]
     warnings = list(generated.warnings)
+    limitations = list(generated.limitations)
     confidence = generated.confidence
     if not selected_evidence:
         confidence = min(confidence, 0.35)
         if "No supporting evidence items were available for this answer." not in warnings:
             warnings.append("No supporting evidence items were available for this answer.")
+        if not evidence and NO_SCOPED_EVIDENCE not in limitations:
+            limitations.append(NO_SCOPED_EVIDENCE)
     return AdvisorResponse(
         run_id=str(uuid4()),
         answer=generated.answer,
@@ -3374,5 +3665,5 @@ def run_advisor(
         data_state=tools.data_state(site_id=request.site_id),
         tools_used=tool_names,
         warnings=warnings,
-        limitations=generated.limitations,
+        limitations=limitations,
     )

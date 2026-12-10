@@ -73,7 +73,17 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual(migrations[11].name, "revision_coherence")
+        self.assertEqual(
+            migrations[11].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0012_revision_coherence.sql").read_bytes()).hexdigest(),
+        )
+        self.assertEqual(migrations[10].name, "operator_access")
+        self.assertEqual(
+            migrations[10].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0011_operator_access.sql").read_bytes()).hexdigest(),
+        )
         self.assertEqual(migrations[9].name, "exposure_evidence")
         self.assertEqual(
             migrations[9].checksum,
@@ -182,7 +192,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         for table in ("finding_decisions", "finding_work", "risk_factors", "finding_evidence"):
             self.assertNotIn(table, importance.sql)
         previous = schema_contract(migrations[:6])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:7])
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
@@ -217,7 +227,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertNotRegex(exposure.sql, r"(?i)\bDELETE\s+FROM\b")
         self.assertNotRegex(exposure.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
         previous = schema_contract(migrations[:9])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:10])
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
@@ -229,6 +239,94 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertIn("BEFORE UPDATE OR DELETE ON exposure_evidence_events", exposure.sql)
         self.assertIn("BEFORE TRUNCATE ON exposure_evidence_events", exposure.sql)
         self.assertIn("BEFORE DELETE ON exposure_evidence_subjects", exposure.sql)
+
+    def test_evaluation_recovery_migration_only_adds_its_own_tables(self) -> None:
+        """0013 adds the work-unit tables; existing tables and indexes keep their exact definition.
+
+        Its only data statements import the outstanding 0012 run obligations,
+        into its own tables; no existing row is updated or deleted.
+        """
+
+        migrations = discover_migrations()
+        recovery = migrations[12]
+        self.assertEqual(recovery.identifier, "0013_evaluation_recovery")
+        self.assertNotRegex(recovery.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN)\b")
+        self.assertNotRegex(recovery.sql, r"(?i)\bALTER\s+TABLE\b")
+        self.assertNotRegex(recovery.sql, r"(?i)\bDELETE\s+FROM\b")
+        self.assertNotRegex(recovery.sql, r"(?i)\bUPDATE\s+[a-z_]+\s+SET\b")
+        self.assertEqual(set(re.findall(r"(?i)\bINSERT\s+INTO\s+([a-z_]+)", recovery.sql)),
+                         {"finding_obligations", "finding_obligation_events"})
+        previous = schema_contract(migrations[:12])
+        contract = schema_contract(migrations)
+        for table, columns in previous.columns.items():
+            self.assertEqual(contract.columns[table], columns, table)
+        self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
+        self.assertEqual(set(contract.columns) - set(previous.columns),
+                         {"finding_obligations", "finding_obligation_pairs", "finding_obligation_events",
+                          "finding_obligation_retry_requests"})
+        # The attempt ledger and the approval receipts are append-only, like the other audit tables.
+        for table in ("finding_obligation_events", "finding_obligation_retry_requests"):
+            self.assertIn(f"BEFORE UPDATE OR DELETE ON {table}", recovery.sql)
+            self.assertIn(f"BEFORE TRUNCATE ON {table}", recovery.sql)
+
+    def test_revision_coherence_migration_only_adds_nullable_or_defaulted_columns(self) -> None:
+        migrations = discover_migrations()
+        coherence = migrations[11]
+        self.assertEqual(coherence.identifier, "0012_revision_coherence")
+        # Additive, with no data rewrite: no table, drop, insert, delete or update.
+        self.assertNotRegex(coherence.sql, r"(?i)\bCREATE\s+TABLE\b")
+        self.assertNotRegex(coherence.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN)\b")
+        self.assertNotRegex(coherence.sql, r"(?i)\bINSERT\s+INTO\b")
+        self.assertNotRegex(coherence.sql, r"(?i)\bDELETE\s+FROM\b")
+        self.assertNotRegex(coherence.sql, r"(?i)\bUPDATE\s+[a-z_]+\s+SET\b")
+        previous = schema_contract(migrations[:11])
+        contract = schema_contract(migrations[:12])
+        self.assertEqual(set(contract.columns), set(previous.columns))
+        added = {
+            (table, column): contract.columns[table][column]
+            for table, columns in contract.columns.items()
+            for column in set(columns) - set(previous.columns[table])
+        }
+        self.assertEqual(
+            set(added),
+            {
+                ("advisories", "activation"),
+                ("vulnerability_match_history", "current_advisory_activation"),
+                ("vulnerability_evaluation_runs", "findings_status"),
+                ("vulnerability_evaluation_runs", "findings_error_code"),
+                ("vulnerability_evaluation_runs", "findings_attempts"),
+                ("vulnerability_evaluation_runs", "findings_attempted_at"),
+                ("findings", "evidence_state"),
+            },
+        )
+        for table, columns in previous.columns.items():
+            for column, expected in columns.items():
+                self.assertEqual(contract.columns[table][column], expected, (table, column))
+
+    def test_operator_access_migration_is_additive_and_audit_is_append_only(self) -> None:
+        migrations = discover_migrations()
+        access = migrations[10]
+        self.assertEqual(access.identifier, "0011_operator_access")
+        self.assertNotRegex(access.sql, r"(?i)\bALTER\s+TABLE\b")
+        self.assertNotRegex(access.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN)\b")
+        self.assertNotRegex(access.sql, r"(?i)\bINSERT\s+INTO\b")
+        self.assertNotRegex(access.sql, r"(?i)\bDELETE\s+FROM\b")
+        self.assertNotRegex(access.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
+        previous = schema_contract(migrations[:10])
+        contract = schema_contract(migrations[:11])
+        for table, columns in previous.columns.items():
+            self.assertEqual(contract.columns[table], columns, table)
+        self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
+        self.assertEqual(set(contract.columns) - set(previous.columns),
+                         {"operator_accounts", "operator_site_grants", "operator_sessions", "operator_auth_events"})
+        # Secrets are stored only as a password hash and a session-token digest.
+        self.assertEqual(
+            {name for name in contract.columns["operator_sessions"] if "token" in name or "csrf" in name},
+            {"token_digest", "csrf_nonce"},
+        )
+        self.assertNotIn("password", " ".join(contract.columns["operator_auth_events"]))
+        self.assertIn("BEFORE UPDATE OR DELETE ON operator_auth_events", access.sql)
+        self.assertIn("BEFORE TRUNCATE ON operator_auth_events", access.sql)
 
     def test_external_scope_migration_is_additive_site_bound_and_append_only(self) -> None:
         migrations = discover_migrations()
@@ -261,7 +359,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertNotRegex(verification.sql, r"(?i)\bDELETE\s+FROM\b")
         self.assertNotRegex(verification.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
         previous = schema_contract(migrations[:7])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:8])
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
@@ -306,7 +404,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         )
         self.assertNotIn("finding_work", decision.sql)
         previous = schema_contract(migrations[:5])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:6])
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
@@ -332,7 +430,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertNotRegex(work.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN)\b")
         self.assertNotRegex(work.sql, r"(?i)\b(UPDATE|DELETE\s+FROM|INSERT\s+INTO)\s+findings\b")
         previous = schema_contract(migrations[:4])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:5])
         # Existing tables keep exactly their prior column contract.
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)

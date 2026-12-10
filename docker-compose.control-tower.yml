@@ -1,0 +1,197 @@
+# Production-style local Control Tower: PostgreSQL, backend and the Next.js
+# frontend behind a loopback HTTPS entry point. docker-compose.yml remains the
+# development stack. See docs/CONTROL_TOWER_DEPLOYMENT.md before starting.
+#
+# The backend API is never published. The edge publishes two loopback TLS
+# listeners: the browser entry point (Next.js only) and an agent ingress that
+# forwards only the endpoint-agent machine routes, over verified TLS.
+#
+# Prepare build contexts with scripts/control_tower_stage.py and pass its
+# build.env plus a private deployment env file:
+#   docker compose -f docker-compose.control-tower.yml \
+#     --env-file <stage>/build.env --env-file <private>/deploy.env up -d --build
+name: oaw-local-operator
+
+services:
+  postgres:
+    image: postgres:16@sha256:4b7183ac05f8ef417db21fd72d71047a4238340c261d3cc3ddb6d579ab5071ae
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: openassetwatch
+      POSTGRES_USER: openassetwatch
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openassetwatch -d openassetwatch"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  backend-migrate:
+    build:
+      context: ${OAW_BACKEND_CONTEXT:?Run scripts/control_tower_stage.py and pass its build.env}
+      target: production
+      args:
+        OAW_SOURCE_COMMIT: ${OAW_BACKEND_COMMIT:?}
+        OAW_SOURCE_TREE: ${OAW_BACKEND_TREE:?}
+        OAW_PACKAGING_COMMIT: ${OAW_PACKAGING_COMMIT:?}
+    image: openassetwatch-control-tower-backend:${OAW_BACKEND_COMMIT:?}
+    command: ["migrate"]
+    restart: "no"
+    environment:
+      OPENASSETWATCH_TRUSTED_ORIGINS: https://localhost:${OAW_EDGE_PORT:-8443}
+      OPENASSETWATCH_AI_PROVIDER: demo
+      OPENASSETWATCH_AI_EXTERNAL_ENABLED: "false"
+      OPENASSETWATCH_ADVISORY_STAGING_ROOT: /var/lib/openassetwatch/advisory-staging
+      OPENASSETWATCH_CONTROL_TOWER_VERSION: ${OPENASSETWATCH_CONTROL_TOWER_VERSION:-0.1.0}
+      OPENASSETWATCH_EXPECTED_AGENT_VERSION: ${OPENASSETWATCH_EXPECTED_AGENT_VERSION:-0.1.0}
+      OPENASSETWATCH_AGENT_RELEASE_CHANNEL: ${OPENASSETWATCH_AGENT_RELEASE_CHANNEL:-local}
+    secrets:
+      # The backend's own copy of the database password (UID 10001), mounted
+      # under the name the launcher reads. See docker/control-tower/lab_secrets.sh.
+      - source: backend_database_password
+        target: postgres_password
+      - admin_token
+      - collector_token
+    networks:
+      - data
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: ${OAW_BACKEND_CONTEXT:?Run scripts/control_tower_stage.py and pass its build.env}
+      target: production
+      args:
+        OAW_SOURCE_COMMIT: ${OAW_BACKEND_COMMIT:?}
+        OAW_SOURCE_TREE: ${OAW_BACKEND_TREE:?}
+        OAW_PACKAGING_COMMIT: ${OAW_PACKAGING_COMMIT:?}
+    image: openassetwatch-control-tower-backend:${OAW_BACKEND_COMMIT:?}
+    command: ["serve"]
+    restart: unless-stopped
+    environment:
+      OPENASSETWATCH_TRUSTED_ORIGINS: https://localhost:${OAW_EDGE_PORT:-8443}
+      OPENASSETWATCH_AI_PROVIDER: demo
+      OPENASSETWATCH_AI_EXTERNAL_ENABLED: "false"
+      OPENASSETWATCH_ADVISORY_STAGING_ROOT: /var/lib/openassetwatch/advisory-staging
+      OPENASSETWATCH_CONTROL_TOWER_VERSION: ${OPENASSETWATCH_CONTROL_TOWER_VERSION:-0.1.0}
+      OPENASSETWATCH_EXPECTED_AGENT_VERSION: ${OPENASSETWATCH_EXPECTED_AGENT_VERSION:-0.1.0}
+      OPENASSETWATCH_AGENT_RELEASE_CHANNEL: ${OPENASSETWATCH_AGENT_RELEASE_CHANNEL:-local}
+    secrets:
+      # The backend's own copy of the database password (UID 10001), mounted
+      # under the name the launcher reads. See docker/control-tower/lab_secrets.sh.
+      - source: backend_database_password
+        target: postgres_password
+      - admin_token
+      - collector_token
+      - backend_tls_key
+    volumes:
+      - ${OAW_TLS_DIR:?Set OAW_TLS_DIR to the directory holding lab-ca.crt and the server certificates}/backend.crt:/etc/openassetwatch/tls/backend.crt:ro
+      - ${OAW_TLS_DIR:?}/lab-ca.crt:/etc/openassetwatch/tls/lab-ca.crt:ro
+    tmpfs:
+      - /var/lib/openassetwatch:mode=0700,uid=10001,gid=10001,size=16777216
+    # Never published: the full API is reachable only on the private networks.
+    networks:
+      - data
+      - app
+    depends_on:
+      backend-migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        # Verifies the backend certificate and its name against the lab CA.
+        - "import ssl, urllib.request; urllib.request.urlopen('https://backend:8443/ready', timeout=2, context=ssl.create_default_context(cafile='/etc/openassetwatch/tls/lab-ca.crt')).read()"
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ${OAW_FRONTEND_CONTEXT:?Run scripts/control_tower_stage.py and pass its build.env}
+      target: production
+      args:
+        OAW_SOURCE_COMMIT: ${OAW_FRONTEND_COMMIT:?}
+        OAW_SOURCE_TREE: ${OAW_FRONTEND_TREE:?}
+        OAW_PACKAGING_COMMIT: ${OAW_PACKAGING_COMMIT:?}
+    image: openassetwatch-control-tower-frontend:${OAW_FRONTEND_COMMIT:?}
+    restart: unless-stopped
+    environment:
+      OAW_API_ORIGIN: https://backend:8443
+      NODE_EXTRA_CA_CERTS: /etc/openassetwatch/tls/lab-ca.crt
+    volumes:
+      - ${OAW_TLS_DIR:?}/lab-ca.crt:/etc/openassetwatch/tls/lab-ca.crt:ro
+    networks:
+      - app
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3000/api/ready').then(r => process.exit(r.status === 200 ? 0 : 1), () => process.exit(1))"
+      interval: 5s
+      timeout: 3s
+      retries: 24
+      start_period: 20s
+
+  edge:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    restart: unless-stopped
+    secrets:
+      - edge_tls_key
+    volumes:
+      - ./docker/control-tower/edge.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${OAW_TLS_DIR:?}/edge.crt:/etc/openassetwatch/tls/edge.crt:ro
+      - ${OAW_TLS_DIR:?}/lab-ca.crt:/etc/openassetwatch/tls/lab-ca.crt:ro
+    ports:
+      - "127.0.0.1:${OAW_EDGE_PORT:-8443}:8443"
+      # Endpoint-agent ingress: allowlisted machine routes only (edge.conf).
+      - "127.0.0.1:${OAW_AGENT_PORT:-18443}:9443"
+    networks:
+      - app
+    depends_on:
+      frontend:
+        condition: service_healthy
+    healthcheck:
+      # Configuration and upstream check over the private network; browser TLS
+      # is verified against the lab CA during acceptance, never skipped here.
+      test: ["CMD-SHELL", "nginx -t -q && wget -q -O /dev/null http://frontend:3000/api/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+networks:
+  data:
+    internal: true
+  app: {}
+
+volumes:
+  postgres_data:
+
+secrets:
+  postgres_password:
+    file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/postgres_password
+  backend_database_password:
+    file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/backend_database_password
+  admin_token:
+    file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/admin_token
+  collector_token:
+    file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/collector_token
+  backend_tls_key:
+    file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/backend_tls_key
+  edge_tls_key:
+    file: ${OAW_SECRETS_DIR:?Set OAW_SECRETS_DIR to the private secrets directory}/edge_tls_key

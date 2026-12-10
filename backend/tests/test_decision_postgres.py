@@ -63,6 +63,8 @@ def vulnerable_asset(
                 "component_id": "cmp_" + "c" * 32,
                 "advisory_id": "adv_" + "d" * 32,
                 "match_status": status,
+                # The store's shared evidence rule verified this revision.
+                "advisory_evidence_state": "verified",
                 "match_confidence": 1.0,
                 "component_name": "example-agent",
                 # A fixed match reflects an installed version at the fix, with
@@ -77,7 +79,10 @@ def vulnerable_asset(
                 "component_freshness": "fresh",
                 "component_last_seen_at": at,
                 "evaluated_at": at,
-                "kev": {"records": [kev_record()] if kev else []},
+                # The status the store's KEV projection gives (an active catalog is held).
+                "kev": {"records": [kev_record()] if kev else [],
+                        "status": "not-currently-affected" if status != "affected"
+                        else "known_exploited" if kev else "not_in_active_kev"},
             }
         ],
     }
@@ -99,7 +104,7 @@ class DecisionPostgresTests(unittest.TestCase):
         with self.admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
         self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 10)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 13)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
             patch("app.database.ensure_database_schema"),
@@ -475,7 +480,7 @@ class DecisionPostgresTests(unittest.TestCase):
         self.assertIn("record limit exceeded", str(raised.exception))
 
         runs = self._rows("SELECT status, error_code FROM finding_evaluation_runs ORDER BY started_at")
-        self.assertEqual(runs[-1], {"status": "failed", "error_code": "ValueError"})
+        self.assertEqual(runs[-1], {"status": "failed", "error_code": "EvaluationLimitExceeded"})
         self.assertEqual(self._rows("SELECT * FROM finding_decisions ORDER BY finding_id"), before_decisions)
         self.assertEqual(self._rows("SELECT * FROM finding_decision_history ORDER BY history_id"), before_history)
         # The findings themselves changed, so reads report the decisions as

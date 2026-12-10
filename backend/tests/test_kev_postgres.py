@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import tempfile
 import unittest
@@ -9,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from sqlalchemy import text
+from sqlalchemy import event, text
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,6 +34,7 @@ from app.kev_store import (  # noqa: E402
     refresh_match_priority_factors,
 )
 from app.advisory_transport import PrivateStagingArea  # noqa: E402
+from app.vulnerability_matching import identity_basis  # noqa: E402
 from app.kev_publisher import _verification_registry, sign_kev_bundle  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey  # noqa: E402
 
@@ -49,12 +51,78 @@ COMPONENT_ID_B = "cmp_" + "4" * 32
 MATCH_ID_B = "vmt_" + "5" * 32
 
 
+def _membership(engine, cve_ids, *, now):
+    """Catalog membership and every statement it executed."""
+
+    store = SqlKevStore()
+    store.ensure_schema()
+    statements: list[str] = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        return store.catalog_membership(cve_ids, now=now), statements
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+
 def _catalog(name: str):
     return normalize_cisa_kev_catalog(parse_cisa_kev_bytes((FIXTURES / name).read_bytes()))
 
 
 def _checksum(catalog) -> str:
     return hashlib.sha256(canonical_kev_bytes(catalog)).hexdigest()
+
+
+def _record_evaluation(connection, match_id: str) -> None:
+    """Append the evaluation record the vulnerability store writes with each match result.
+
+    It names the advisory revision the match evaluated (the catalog's current
+    one) and the component identity basis, so match reads bind the match to
+    that revision as they would a stored result.
+    """
+
+    match = connection.execute(
+        text(
+            "SELECT vm.*, a.checksum AS advisory_checksum FROM vulnerability_matches vm "
+            "JOIN advisories a USING (advisory_id) WHERE vm.match_id = :match_id"
+        ),
+        {"match_id": match_id},
+    ).mappings().one()
+    component = connection.execute(
+        text("SELECT * FROM asset_components WHERE component_id = :component_id"),
+        {"component_id": match["component_id"]},
+    ).mappings().one()
+    connection.execute(
+        text(
+            """
+            INSERT INTO vulnerability_match_history (
+                match_id, site_id, asset_id, component_id, advisory_id,
+                current_status, current_version, current_advisory_checksum,
+                snapshot_json, evaluated_at, evaluation_run_id
+            ) VALUES (
+                :match_id, :site_id, :asset_id, :component_id, :advisory_id,
+                :status, :version, :checksum, CAST(:snapshot AS JSONB),
+                :evaluated_at, :run_id
+            )
+            """
+        ),
+        {
+            "match_id": match_id,
+            "site_id": match["site_id"],
+            "asset_id": match["asset_id"],
+            "component_id": match["component_id"],
+            "advisory_id": match["advisory_id"],
+            "status": match["match_status"],
+            "version": match["installed_version"],
+            "checksum": match["advisory_checksum"],
+            "snapshot": json.dumps({"component_identity": identity_basis(dict(component))}),
+            "evaluated_at": match["evaluated_at"],
+            "run_id": match["last_run_id"],
+        },
+    )
 
 
 def _seed_authoritative_match(connection) -> None:
@@ -193,6 +261,7 @@ def _seed_authoritative_match(connection) -> None:
             "now": NOW,
         },
     )
+    _record_evaluation(connection, MATCH_ID)
 
 
 def _seed_second_site_match(connection) -> None:
@@ -276,6 +345,7 @@ def _seed_second_site_match(connection) -> None:
             "source_match_id": MATCH_ID,
         },
     )
+    _record_evaluation(connection, MATCH_ID_B)
 
 
 def _write_signed_fixture(
@@ -467,6 +537,21 @@ class KevPostgresLifecycleTests(unittest.TestCase):
         self.assertEqual(current_factors, 1)
         self.assertGreaterEqual(deactivation_history, 1)
 
+        # Catalog-only membership after rotation: one statement, the active
+        # revision only, and no priority factor, match or other site table.
+        requested = ["CVE-2099-10002", "cve-2099-10004", "CVE-2099-10009"]
+        membership, statements = _membership(engine, requested, now=NOW + timedelta(days=21))
+        self.assertEqual(membership["active_catalog"]["catalog_version"], "2099.01.02")
+        self.assertIsNotNone(membership["activated_at"])
+        self.assertEqual(sorted(membership["records"]), ["CVE-2099-10002", "CVE-2099-10004", "CVE-2099-10009"])
+        self.assertIsNone(membership["records"]["CVE-2099-10002"])  # withdrawn by the rotation
+        self.assertIsNotNone(membership["records"]["CVE-2099-10004"])
+        self.assertIsNone(membership["records"]["CVE-2099-10009"])
+        self.assertEqual(len(statements), 1)
+        for table in ("vulnerability_priority_factors", "vulnerability_matches", "control_tower_assets"):
+            self.assertNotIn(table, statements[0])
+        rotated_activation = membership["activated_at"]
+
         with engine.begin() as connection:
             rollback_result = import_kev_catalog(
                 connection,
@@ -501,6 +586,12 @@ class KevPostgresLifecycleTests(unittest.TestCase):
             )
         self.assertTrue(rollback_result["reactivated"])
         self.assertEqual(active_after_fix, 0)
+        restored, statements = _membership(engine, requested, now=NOW + timedelta(days=22))
+        self.assertEqual(restored["active_catalog"]["catalog_version"], "2099.01.01")
+        self.assertIsNotNone(restored["records"]["CVE-2099-10002"])
+        self.assertIsNone(restored["records"]["CVE-2099-10004"])
+        self.assertNotEqual(restored["activated_at"], rotated_activation)
+        self.assertEqual(len(statements), 1)
         self.assertEqual(fixed_result["deactivated_factor_count"], 1)
         self.assertGreaterEqual(match_history, 5)
 

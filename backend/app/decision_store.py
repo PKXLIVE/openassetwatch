@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from sqlalchemy import text
 
@@ -23,6 +23,7 @@ from .decisions import (
     decision_input_from_records,
     evaluate_decision,
 )
+from .evaluation_limits import EvaluationLimitExceeded
 
 
 MAX_DECISION_RECORDS = 20_000
@@ -145,11 +146,14 @@ class SqlDecisionStore:
         run_id: str,
         evaluated_at: datetime,
         site_id: str | None,
+        stage_hook: Callable[[Any], None] | None = None,
     ) -> DecisionReconcileResult:
         """Recompute decisions for every finding in scope after a finding evaluation.
 
         Idempotent: unchanged inputs write nothing. An older evaluation never
-        overwrites a decision produced by a newer one.
+        overwrites a decision produced by a newer one. ``stage_hook`` runs in
+        this, the evaluation's last write transaction: it records the
+        finding obligations the evaluation covered, atomically with it.
         """
 
         evaluated = changed = transitions = 0
@@ -157,6 +161,8 @@ class SqlDecisionStore:
             connection.execute(
                 text("SELECT pg_advisory_xact_lock(hashtext('openassetwatch-decisions')::bigint)")
             )
+            if stage_hook is not None:
+                stage_hook(connection)
             findings = connection.execute(
                 text(
                     """
@@ -178,7 +184,7 @@ class SqlDecisionStore:
                 {"site_id": site_id, "limit": MAX_DECISION_RECORDS + 1},
             ).mappings().all()
             if len(findings) > MAX_DECISION_RECORDS:
-                raise ValueError("decision evaluation record limit exceeded")
+                raise EvaluationLimitExceeded("decision evaluation record limit exceeded")
             finding_ids = [str(row["finding_id"]) for row in findings]
             evidence = self._evidence_by_finding(connection, finding_ids)
             existing = {
@@ -540,6 +546,7 @@ class SqlDecisionStore:
         decision_state: str | None = "current",
         limit: int = 50,
         offset: int = 0,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         self.ensure_schema()
         if action_band is not None and action_band not in ACTION_BANDS:
@@ -557,6 +564,10 @@ class SqlDecisionStore:
             if value is not None:
                 clauses.append(f"d.{column} = :{column}")
                 params[column] = value
+        if authorized_sites is not None:
+            # Operator grants: applied before the count, ordering and page.
+            clauses.append("d.site_id = ANY(CAST(:authorized_sites AS text[]))")
+            params["authorized_sites"] = list(authorized_sites)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._engine().begin() as connection:
             total = int(
