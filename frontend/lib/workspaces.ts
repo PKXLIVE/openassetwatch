@@ -109,6 +109,7 @@ export const workspaceSections = [
   },
   {
     id: "settings", label: "Settings", pages: [
+      { id: "administration", label: "Administration", description: "Manage deployment-wide Advisor settings.", fields: [] },
       { id: "preferences", label: "Preferences", description: "Set this browser’s display preferences.", fields: [] },
       { id: "account", label: "Account", description: "Review operator identity and session status.", fields: [] },
       { id: "access", label: "Access", description: "Review site membership and effective permissions.", fields: [] },

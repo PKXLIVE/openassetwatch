@@ -18,6 +18,7 @@ import { DraftForm } from "./draft-form";
 import { SavedViews } from "./saved-views";
 import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
 import { AdvisorLauncher } from "../advisor-launcher";
+import { AdvisorConfiguration } from "./advisor-configuration";
 import { AdvisorQuery } from "./advisor-query";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
@@ -409,7 +410,7 @@ export function Workbench({ section }: { section: string }) {
   return <AppShell view="overview" site={site} snapshot="" search={{ scope }} workspace={{ section, tab: page.id, title }}>
     <header className="heading">
       <div><h1>{group.label}</h1><p>{page.description}</p></div>
-      {!operatorTab && <label className="workspace-site"><span>Site scope</span>
+      {!operatorTab && page.id !== "administration" && <label className="workspace-site"><span>Site scope</span>
         <select value={scope.site} onChange={event => router.push(workspaceHref({ ...scope, site: event.currentTarget.value }, section, page.id))}>
           <option value="">All sites</option>
           {scope.site && !sites?.data?.some(({ site_id }) => site_id === scope.site) && <option value={scope.site}>{scope.site}</option>}
@@ -431,6 +432,7 @@ export function Workbench({ section }: { section: string }) {
       <p className="muted">Choose Light, Dark or System. System follows your device setting as it changes.</p>
       <ThemeSelector />
     </section>}
+    {page.id === "administration" && <AdvisorConfiguration />}
     {operatorTab && <OperatorSettings tab={operatorTab} scope={scope} />}
     {page.id === "advisor" && <AdvisorQuery key={scope.site} scope={scope} />}
   </AppShell>;

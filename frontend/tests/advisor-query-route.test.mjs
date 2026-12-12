@@ -124,3 +124,32 @@ test("unavailable, non-JSON, oversized and redirected backend replies become a g
     assert.equal(response.headers.get("Cache-Control"), "no-store");
   }
 });
+
+test("administration projects only the deployment policy and suppresses credential-bearing failures", async t => {
+  const route = await import("../app/api/operator/[operation]/route.ts");
+  const path = "https://oaw.test/api/operator/advisor-configuration";
+  const context = { params: Promise.resolve({ operation: "advisor-configuration" }) };
+  const policy = { provider: "demo", model: null, revision: 1 };
+  const upstream = t.mock.method(globalThis, "fetch", async () =>
+    Response.json({ ...policy, api_key: "never-display", endpoint: "private" }));
+  const result = await route.GET(new Request(path, { headers: { Cookie: session } }), context);
+  assert.deepEqual(await result.json(), policy);
+  assert.equal(result.headers.get("cache-control"), "no-store");
+  upstream.mock.mockImplementation(async () => Response.json({ detail: "never-display" }, { status: 403 }));
+  const failed = await route.POST(new Request(path, { method: "POST", body: JSON.stringify(policy),
+    headers: { Cookie: session, "Content-Type": "application/json", Origin: "https://oaw.test",
+      "X-OpenAssetWatch-CSRF": "fixture" } }), context);
+  assert.equal(failed.status, 403);
+  assert.doesNotMatch(await failed.text(), /never-display/);
+});
+
+test("follow-ups carry only bounded question text, never client-supplied answers or citations", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(advisorFixture));
+  const followup = { ...body, previous_question: "Which findings are urgent?" };
+  assert.equal((await ask({ payload: followup })).status, 200);
+  assert.deepEqual(JSON.parse(fetch.mock.calls[0].arguments[1].body), followup);
+  for (const extra of [{ previous_question: "x".repeat(501) }, { evidence: [] }, { answer: "invented" }]) {
+    assert.equal((await ask({ payload: { ...followup, ...extra } })).status, 400);
+  }
+  assert.equal(fetch.mock.callCount(), 1);
+});

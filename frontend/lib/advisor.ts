@@ -134,22 +134,25 @@ export function advisorEvidenceHref(scope: Scope, item: AdvisorEvidenceItem) {
   return undefined;
 }
 
-// The one request shape the Advisor operation forwards: a question, the selected site and, optionally, the
+// Forward a question with at most one prior question, the selected site and optionally the
 // finding the operator selected. Any other key (an asset, a provider, tools, credentials) refuses the request.
-export type AdvisorQueryBody = { question: string; site_id: string; finding_id?: string };
+export type AdvisorQueryBody = { question: string; previous_question?: string; site_id: string; finding_id?: string };
 export const advisorQuestionLimits = { minimum: 3, maximum: 500 } as const;
 const siteIdPattern = /^[A-Za-z0-9._-]{1,128}$/;
 const findingIdPattern = /^fnd_[0-9a-f]{32}$/;
 
 export function readAdvisorQueryBody(value: unknown): AdvisorQueryBody | undefined {
-  if (!record(value) || !Object.keys(value).every(key => ["question", "site_id", "finding_id"].includes(key))) return;
+  if (!record(value) || !Object.keys(value).every(key => ["question", "previous_question", "site_id", "finding_id"].includes(key))) return;
   const { question, site_id, finding_id } = value;
   if (typeof question !== "string" || typeof site_id !== "string" || !siteIdPattern.test(site_id)) return;
   const trimmed = question.trim();
   if (trimmed.length < advisorQuestionLimits.minimum || trimmed.length > advisorQuestionLimits.maximum) return;
-  if (finding_id === undefined) return { question: trimmed, site_id };
+  const prior = value.previous_question;
+  if (prior !== undefined && (typeof prior !== "string" || prior.trim().length < 3 || prior.length > 500)) return;
+  const query = { question: trimmed, site_id, ...(prior ? { previous_question: prior.trim() } : {}) };
+  if (finding_id === undefined) return query;
   if (typeof finding_id !== "string" || !findingIdPattern.test(finding_id)) return;
-  return { question: trimmed, site_id, finding_id };
+  return { ...query, finding_id };
 }
 
 export const advisorPermission = "advisor.query";

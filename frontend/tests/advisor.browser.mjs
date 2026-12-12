@@ -146,14 +146,16 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.match(await focused(), /^TEXTAREA/);
     const question = "Does this affect host-b?";
     await call("Input.insertText", { text: question });
-    await tab();
-    assert.match(await focused(), /^INPUT:radio/, "the deterministic local provider is focusable");
-    await tab();
-    assert.match(await focused(), /^BUTTON:submit:Ask Advisor/, "the disabled hosted provider is skipped");
+    assert.equal(await evaluate("document.querySelectorAll('.advisor-query-form input[type=radio], .advisor-query-form button[type=submit]').length"), 0);
+    await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", modifiers: 8, text: "\r" });
+    await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", modifiers: 8 });
+    assert.match(await evaluate("document.querySelector('.advisor-query-form textarea').value"), /\n$/);
+    assert.equal(await answerShown(), false);
     await shot("ready-desktop-light");
     await key("Enter", "Enter", 13);
     await waitFor(answerShown, "advisor answer");
-    assert.match(await focused(), /^DIV/, "focus moves to the result");
+    assert.equal(await evaluate("document.querySelectorAll('.advisor-thread .advisor-result').length"), 1);
+    assert.match(await focused(), /^TEXTAREA/, "focus stays in the composer");
 
     // The first visible citation identifies the selected sensor finding.
     const citation = await evaluate(`(() => {
@@ -168,9 +170,8 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.equal(citation.href, sensorFinding);
     assert.equal(citation.site, "site-a");
     assert.ok(/sensor/i.test(citation.text), citation.text);
-    const provenance = await evaluate("document.querySelector('.advisor-provenance').innerText");
-    assert.match(provenance, /Requested provider\s+Deterministic local/);
-    assert.match(provenance, /Fallback\s+None/);
+    const provenance = await evaluate("document.querySelector('.advisor-badges').innerText");
+    assert.match(provenance, /Deterministic/);
     step("first-citation", { citation: citation.text.split("\n")[0], finding: citation.href, provenance: provenance.replace(/\s+/g, " ") });
 
     // The one request: fixed same-origin path, POST, session CSRF, the selected site and explicit finding only.
@@ -223,7 +224,7 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     paused = undefined;
     await evaluate("document.querySelector('.advisor-query-form textarea').focus()");
     await call("Input.insertText", { text: "What is the riskiest asset?" });
-    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await key("Enter", "Enter", 13);
     await waitFor(() => paused, "paused Advisor request");
     await evaluate(`(() => { const s = document.querySelector('.workspace-site select'); const set = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value').set; set.call(s, 'site-b'); s.dispatchEvent(new Event('change', { bubbles: true })); })()`);
     await waitFor(() => evaluate("location.search.includes('site=site-b') && !!document.querySelector('.advisor-query-form textarea')"), "site-b form");
@@ -234,24 +235,25 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.equal(await evaluate("document.body.innerText.includes('host-a')"), false);
     step("late-reply-discarded");
 
-    // Offline: a new question clears the previous answer and states the fallback.
+    // Offline: keep verified turns and offer a retry.
     await open(advisorUrl("site-a"));
     await waitFor(() => evaluate("!!document.querySelector('.advisor-query-form textarea')"), "site-a form");
     await evaluate("document.querySelector('.advisor-query-form textarea').focus()");
     await call("Input.insertText", { text: "Summarize this site." });
-    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await key("Enter", "Enter", 13);
     await waitFor(answerShown, "site answer");
+    await call("Input.insertText", { text: "What evidence supports that?" });
     await call("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
-    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await key("Enter", "Enter", 13);
     await waitText("You appear to be offline", "offline fallback");
-    assert.equal(await answerShown(), false, "the previous answer is cleared");
+    assert.equal(await answerShown(), true, "the previous cited answer survives a failed follow-up");
     await shot("offline-desktop-light");
     await call("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     step("offline-fallback");
 
     // A grant change clears the answer when the view regains focus.
-    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
-    await waitFor(answerShown, "answer before grant change");
+    await key("Enter", "Enter", 13);
+    await waitFor(() => evaluate("document.querySelectorAll('.advisor-answer').length === 2"), "both turns before grant change");
     const admin = await adminSession(api, origin, credentials.admin.password);
     await admin.revoke(credentials.rita.operator_id, "site-a");
     await evaluate("window.dispatchEvent(new Event('focus'))");
@@ -270,7 +272,7 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     // Signing out (here from another tab) clears the answer when the view regains focus.
     await evaluate("document.querySelector('.advisor-query-form textarea').focus()");
     await call("Input.insertText", { text: "Summarize this site." });
-    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await key("Enter", "Enter", 13);
     await waitFor(answerShown, "answer before sign-out");
     const signedOut = await evaluate(`fetch("/api/operator/logout", { method: "POST", headers: { "X-OpenAssetWatch-CSRF": ${JSON.stringify(await sessionCsrf())} } }).then(r => r.status)`);
     assert.equal(signedOut, 204);
@@ -304,7 +306,7 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.equal(await signInFromPage("rita", credentials.rita.password), 200);
     await open(advisorUrl("site-a"));
     await prepareQuestion(ritaQuestion);
-    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await key("Enter", "Enter", 13);
     await waitFor(answerShown, "rita's answer");
     let loads = findingsRequests.length;
     assert.equal(await signOutFromPage(), 204);
@@ -333,7 +335,7 @@ test("an entitled operator asks the live Advisor about a selected sensor finding
     assert.equal(await signInFromPage("ada", credentials.ada.password), 200);
     await open(advisorUrl("site-a"));
     await prepareQuestion("Ada asks about this site as an administrator");
-    await evaluate("document.querySelector('.advisor-query-form button[type=submit]').click()");
+    await key("Enter", "Enter", 13);
     await waitFor(answerShown, "administrator answer");
     loads = findingsRequests.length;
     const before = await evaluate(`fetch("/api/operator/session", { cache: "no-store" }).then(r => r.json()).then(b => JSON.stringify(b.sites))`);

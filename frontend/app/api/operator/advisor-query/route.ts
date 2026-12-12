@@ -4,7 +4,7 @@ import { operatorSessionCookie } from "../../../../lib/operator-access.ts";
 
 // The one same-origin operation that asks the Advisor. It forwards only the operator session cookie, the
 // request origin and the session CSRF token, with a body rebuilt from the allowlisted question, selected site
-// and optional finding. The backend authorizes the site and answers with its deterministic local provider.
+// and optional finding. The backend authorizes the site and answers with the configured local provider.
 const noStore = { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" };
 const maxBodyBytes = 4096;
 const maxReplyBytes = 256 * 1024;

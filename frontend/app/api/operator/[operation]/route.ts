@@ -3,6 +3,7 @@ import { apiOrigin } from "../../../../lib/api-origin.ts";
 const operations = {
   "login-challenge": "GET",
   session: "GET",
+  "advisor-configuration": "GET",
   login: "POST",
   logout: "POST",
   password: "POST",
@@ -38,7 +39,9 @@ async function readBody(request: Request) {
 
 async function proxy(request: Request, { params }: { params: Promise<{ operation: string }> }) {
   const { operation } = await params;
-  if (!Object.hasOwn(operations, operation) || request.method !== operations[operation as keyof typeof operations]) {
+  const configuration = operation === "advisor-configuration";
+  const writeConfig = configuration && request.method === "POST";
+  if (!Object.hasOwn(operations, operation) || (!writeConfig && request.method !== operations[operation as keyof typeof operations])) {
     return failure(404, "Unknown operator operation");
   }
   if (new URL(request.url).search) return failure(400, "Operator operations do not take query parameters");
@@ -50,7 +53,7 @@ async function proxy(request: Request, { params }: { params: Promise<{ operation
       if (value !== null) headers.set(name, value);
     }
     let body: Uint8Array<ArrayBuffer> | undefined;
-    if (operation === "login" || operation === "password") {
+    if (writeConfig || operation === "login" || operation === "password") {
       if (request.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "application/json") {
         return failure(415, "Operator credentials must be sent as JSON");
       }
@@ -66,6 +69,16 @@ async function proxy(request: Request, { params }: { params: Promise<{ operation
       method: request.method, cache: "no-store", redirect: "error", headers, body,
       signal: AbortSignal.timeout(10_000),
     });
+    if (configuration) {
+      if (!upstream.ok) return failure(upstream.status >= 500 ? 502 : upstream.status, "Configuration request refused");
+      const { provider, model, revision } = await upstream.json();
+      if (!Number.isSafeInteger(revision) || revision < 1 ||
+          !(provider === "demo" && model === null || provider === "openai-compatible" &&
+            typeof model === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/.test(model))) {
+        return failure(502, "Invalid configuration response");
+      }
+      return Response.json({ provider, model, revision }, { headers: noStore });
+    }
     const responseHeaders = new Headers(noStore);
     for (const cookie of upstream.headers.getSetCookie()) responseHeaders.append("Set-Cookie", cookie);
     // A session that ends or changes hands must not leave the previous operator's pages in the browser cache.
