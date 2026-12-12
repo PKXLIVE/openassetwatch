@@ -1039,6 +1039,33 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.same_refusal(alice, f"/findings/{findings['site-a']}", "/findings/fnd_" + "0" * 32)
         self.assertEqual(alice.call("GET", "/auth/session").status, 200)
 
+    def test_deployment_advisor_policy(self):
+        path = "/auth/advisor-configuration"
+        admin = self.admin()
+        _, responder = self.ready_operator(admin, "operator", site="site-a", role="responder")
+        policy = {"provider": "demo", "model": None, "revision": 1}
+        self.assertEqual(admin.call("GET", path).body, policy)
+        for principal, status in ((self.browser(), 401), (responder, 403)):
+            self.assertEqual(principal.call("GET", path).status, status)
+            self.assertEqual(principal.call("POST", path, policy).status, status)
+        self.assertEqual(admin.call("POST", path, policy, csrf=False).status, 403)
+        self.assertEqual(admin.call("POST", path, policy, origin=None).status, 403)
+        for extra in ({"api_key": "fixture"}, {"provider": "hosted"}, {"site_id": "site-a"}):
+            self.assertIn(admin.call("POST", path, {**policy, **extra}).status, (400, 422))
+        with self.no_provider_transport(), patch.dict(os.environ, {
+            "OPENASSETWATCH_AI_BASE_URL": "https://provider.invalid/v1",
+            "OPENASSETWATCH_AI_EXTERNAL_ENABLED": "true", "OPENASSETWATCH_AI_API_KEY": "fixture",
+        }):
+            hosted = {**policy, "provider": "openai-compatible", "model": "example"}
+            self.assertEqual(admin.call("POST", path, hosted).status, 400)
+            self.assertEqual(admin.call("POST", path, policy).body, {**policy, "revision": 2})
+            self.assertEqual(admin.call("POST", path, policy).status, 409)
+            self.assertEqual(admin.call("GET", path).body, {**policy, "revision": 2})
+        events = self.rows("SELECT reason FROM operator_auth_events WHERE event_type='advisor-configuration'")
+        self.assertEqual(len(events), 1)
+        self.assertIn("revision 2", events[0]["reason"])
+        self.assertNotIn("fixture", events[0]["reason"])
+
     def test_sensor_reads_require_a_site_grant(self):
         operators = self.principals()
         path = "/hub/sensors?site_id="

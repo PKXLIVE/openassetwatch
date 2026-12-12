@@ -88,6 +88,7 @@ class Session:
         self.all_sites = all_sites
         self.expired = False
         self.store = Mock()
+        self.store.advisor_configuration.return_value = {"provider": "demo", "model": None, "revision": 1}
         self.store.view_sites.side_effect = self.view_sites
 
     def view_sites(self, operator_id: str, administrator: bool) -> list[dict[str, str]]:

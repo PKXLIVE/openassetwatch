@@ -23,7 +23,7 @@ from . import database as database_module
 from .ai_advisor import (
     AdvisorQueryRequest,
     AdvisorResponse,
-    DeterministicDemoProvider,
+    ProviderUnavailableError,
     ProviderOutputError,
     ProviderStatusResponse,
     ReadOnlyHubTools,
@@ -266,6 +266,7 @@ from .vulnerability_store import SqlVulnerabilityStore
 from .kev_store import SqlKevStore
 from .operator_access import OperatorAccessError
 from .operator_access_api import (
+    operator_advisor_provider,
     ProtectedReadNoStoreMiddleware,
     mark_protected_request,
     operator_access_error_response,
@@ -4447,13 +4448,12 @@ def api_ai_advisor_query(
     payload: AdvisorQueryRequest,
     request: Request,
 ):
-    """A deterministic Advisor answer about one site the operator selects.
+    """An Advisor answer about one site the operator selects.
 
     Needs one operator session, a trusted origin, the session's CSRF token and
     ``advisor.query`` on ``site_id``; the administrative token is never a
     credential. Evidence is read for that site only, and the answer comes from
-    the deterministic local provider whatever provider the environment
-    configures. A foreign or missing asset or finding is refused alike.
+    the deployment-configured local provider. A foreign or missing asset or finding is refused alike.
     Access is checked again before the answer is disclosed, and the operator
     and site are audited.
     """
@@ -4475,9 +4475,11 @@ def api_ai_advisor_query(
         if payload.asset_id and not any(asset["asset_id"] == payload.asset_id for asset in tools.assets):
             raise HTTPException(status_code=404, detail="asset not found")
         scoped = payload.model_copy(update={"asset_id": payload.asset_id or (finding or {}).get("asset_id")})
-        response = run_advisor(request=scoped, tools=tools, provider=DeterministicDemoProvider())
+        response = run_advisor(request=scoped, tools=tools, provider=operator_advisor_provider())
+    except ProviderUnavailableError:
+        raise HTTPException(status_code=503, detail="Advisor configuration unavailable") from None
     except ProviderOutputError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        raise HTTPException(status_code=502, detail="Invalid Advisor response") from exc
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load AI Advisor evidence") from exc
     try:

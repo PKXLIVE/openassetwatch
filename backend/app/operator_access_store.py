@@ -530,6 +530,27 @@ class SqlOperatorAccessStore:
             raise OperatorAccessError(409, "revision_conflict", "the operator changed; reload and retry")
         return dict(row)
 
+    def advisor_configuration(self) -> dict[str, Any]:
+        with self._transaction() as connection:
+            return dict(connection.execute(text(
+                "SELECT provider, model, revision FROM advisor_configuration WHERE singleton"
+            )).mappings().one())
+
+    def configure_advisor(self, actor_id: str, client_address: str | None, *,
+                          provider: str, model: str | None, revision: int) -> dict[str, Any]:
+        def change(connection, now):
+            row = connection.execute(text(
+                "UPDATE advisor_configuration SET provider=:provider, model=:model, revision=revision+1 "
+                "WHERE singleton AND revision=:revision RETURNING provider, model, revision"
+            ), {"provider": provider, "model": model, "revision": revision}).mappings().first()
+            if row is None:
+                raise OperatorAccessError(409, "revision_conflict", "configuration changed; reload and retry")
+            self._event(connection, at=now, event_type="advisor-configuration", outcome="succeeded",
+                        operator_id=actor_id, client_address=client_address,
+                        reason=f"revision {row['revision']} provider {provider} model {model or 'none'}")
+            return dict(row)
+        return self._administer(actor_id, client_address, change)
+
     @staticmethod
     def _other_active_administrators(connection: Any, operator_id: str) -> int:
         return int(connection.execute(

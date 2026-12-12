@@ -168,7 +168,7 @@ EXEMPT = {
     # Collector machine credential, not an operator read.
     "/api/v1/collectors/policy",
     # Operator sign-in and administration (checkpoint 1), protected by their own handlers.
-    "/api/v1/auth/login-challenge", "/api/v1/auth/session", "/api/v1/auth/sessions",
+    "/api/v1/auth/advisor-configuration", "/api/v1/auth/login-challenge", "/api/v1/auth/session", "/api/v1/auth/sessions",
     "/api/v1/admin/operators", "/api/v1/admin/operators/{operator_id}", "/api/v1/admin/operator-audit",
 }
 

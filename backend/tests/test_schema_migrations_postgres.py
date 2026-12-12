@@ -98,14 +98,33 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
                 ).scalar_one()
             )
 
+    def test_advisor_upgrade_preserves_policy_and_rejects_invalid_pairs(self) -> None:
+        from sqlalchemy.exc import IntegrityError
+
+        migrations = discover_migrations()
+        self.assertEqual(migrate_database_schema(self.database_engine, migrations=migrations[:13]).current_version, 13)
+        migrate_database_schema(self.database_engine)
+        with self.database_engine.begin() as connection:
+            self.assertEqual(tuple(connection.exec_driver_sql(
+                "SELECT provider, model, revision FROM advisor_configuration"
+            ).one()), ("demo", None, 1))
+            for invalid in ("provider='hosted'", "provider='openai-compatible'", "model='wrong'",
+                            "provider='openai-compatible', model=''", "revision=0", "singleton=false"):
+                with self.assertRaises(IntegrityError), connection.begin_nested():
+                    connection.exec_driver_sql("UPDATE advisor_configuration SET " + invalid)
+            connection.exec_driver_sql("UPDATE advisor_configuration SET revision=2")
+        migrate_database_schema(self.database_engine)
+        with self.database_engine.connect() as connection:
+            self.assertEqual(connection.exec_driver_sql("SELECT revision FROM advisor_configuration").scalar_one(), 2)
+
     def test_fresh_database_and_repeated_migration_are_idempotent(self) -> None:
         first = migrate_database_schema(self.database_engine)
         second = migrate_database_schema(self.database_engine)
 
         self.assertEqual(first.state, "ready")
-        self.assertEqual(first.current_version, 13)
+        self.assertEqual(first.current_version, 14)
         self.assertEqual(second, first)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             table_count = int(
                 connection.execute(
@@ -177,7 +196,7 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
         status = migrate_database_schema(self.database_engine)
 
         self.assertEqual(status.state, "ready")
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             preserved = connection.execute(
                 text(
@@ -431,7 +450,7 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
         self.assertEqual(len(results), 2)
         self.assertTrue(all(isinstance(item, type(results[0])) for item in results))
         self.assertTrue(all(getattr(item, "state", None) == "ready" for item in results))
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(self._state_count(), 14)
 
     def test_version_one_database_upgrades_through_canonical_ingestion(self) -> None:
         migrations = discover_migrations()
@@ -441,8 +460,8 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
 
         self.assertEqual(upgraded.state, "ready")
-        self.assertEqual(upgraded.current_version, 13)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(upgraded.current_version, 14)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             tables = {
                 connection.execute(text("SELECT to_regclass('public.endpoint_agent_enrollments')")).scalar_one(),
@@ -464,8 +483,8 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
         self.assertEqual(version_two.current_version, 2)
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
 
-        self.assertEqual(upgraded.current_version, 13)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(upgraded.current_version, 14)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             tables = {
                 connection.execute(text("SELECT to_regclass('public.canonical_ingestion_sources')")).scalar_one(),
@@ -486,8 +505,8 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
         self.assertEqual(version_three.current_version, 3)
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
 
-        self.assertEqual(upgraded.current_version, 13)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(upgraded.current_version, 14)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             tables = {
                 connection.execute(
@@ -552,8 +571,8 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
 
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
 
-        self.assertEqual(upgraded.current_version, 13)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(upgraded.current_version, 14)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             after = dict(
                 connection.execute(
@@ -655,8 +674,8 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
 
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
 
-        self.assertEqual(upgraded.current_version, 13)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(upgraded.current_version, 14)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             after = {
                 table: [dict(row) for row in connection.execute(text(f"SELECT * FROM {table} ORDER BY 1")).mappings()]
@@ -846,8 +865,8 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
 
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
 
-        self.assertEqual(upgraded.current_version, 13)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(upgraded.current_version, 14)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             after = {
                 table: [dict(row) for row in connection.execute(text(f"SELECT * FROM {table} ORDER BY 1")).mappings()]
@@ -970,8 +989,8 @@ class SchemaMigrationPostgresTests(unittest.TestCase):
 
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
 
-        self.assertEqual(upgraded.current_version, 13)
-        self.assertEqual(self._state_count(), 13)
+        self.assertEqual(upgraded.current_version, 14)
+        self.assertEqual(self._state_count(), 14)
         with self.database_engine.connect() as connection:
             after = {
                 table: [dict(row) for row in connection.execute(text(f"SELECT * FROM {table} ORDER BY 1")).mappings()]

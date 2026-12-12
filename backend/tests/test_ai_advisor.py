@@ -21,6 +21,7 @@ from app.ai_advisor import (
     _configured_local_provider_hosts,
     _provider_endpoint,
     configured_provider,
+    deployment_advisor,
     load_provider_config,
     provider_status,
     run_advisor,
@@ -126,6 +127,35 @@ def sample_tools(
 
 
 class AIAdvisorTests(unittest.TestCase):
+    def test_deployment_blocks_hosted_and_unqualified_runtimes(self):
+        with patch.dict(os.environ, {"OPENASSETWATCH_AI_BASE_URL": "https://example.invalid/v1",
+                                    "OPENASSETWATCH_AI_EXTERNAL_ENABLED": "true",
+                                    "OPENASSETWATCH_AI_API_KEY": "hosted-fixture"}, clear=True):
+            self.assertIsInstance(deployment_advisor("demo", None), DeterministicDemoProvider)
+            with self.assertRaises(ProviderUnavailableError):
+                deployment_advisor("openai-compatible", "fixture")
+            os.environ["OPENASSETWATCH_AI_BASE_URL"] = "http://127.0.0.1:8080/v1"
+            with self.assertRaises(ProviderUnavailableError):
+                deployment_advisor("openai-compatible", "fixture")
+            with patch("app.ai_advisor._local_model_trust", return_value=Mock(
+                    qualification_state="approved", allows_use=True)), patch(
+                    "app.ai_advisor.Path.read_text", side_effect=FileNotFoundError):
+                provider = deployment_advisor("openai-compatible", "fixture")
+                self.assertEqual(provider.mode, "local")
+                self.assertIsNone(provider.config.api_key)
+                self.assertFalse(provider.config.external_enabled)
+
+    def test_follow_up_rebuilds_the_current_site_evidence(self):
+        provider = Mock(name="provider", mode="demo")
+        provider.name = "demo"
+        provider.generate.return_value = GeneratedAnswer(answer="No further evidence.")
+        request = AdvisorQueryRequest(question="What about those?", previous_question="List sensors",
+                                      site_id="home")
+        reply = run_advisor(request=request, tools=sample_tools(), provider=provider)
+        self.assertIn("sensor_health", reply.tools_used)
+        self.assertIn("List sensors", provider.generate.call_args.kwargs["question"])
+        self.assertFalse(reply.evidence)
+
     def setUp(self) -> None:
         provider_environment = patch.dict(
             os.environ,

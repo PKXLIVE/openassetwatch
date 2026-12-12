@@ -73,7 +73,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13])
+        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14])
         self.assertEqual(migrations[11].name, "revision_coherence")
         self.assertEqual(
             migrations[11].checksum,
@@ -240,6 +240,25 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertIn("BEFORE TRUNCATE ON exposure_evidence_events", exposure.sql)
         self.assertIn("BEFORE DELETE ON exposure_evidence_subjects", exposure.sql)
 
+    def test_advisor_configuration_is_additive_and_has_no_secrets(self):
+        migrations = discover_migrations()
+        previous = schema_contract(migrations[:13])
+        current = schema_contract(migrations[:14])
+        self.assertEqual(set(current.columns) - set(previous.columns), {"advisor_configuration"})
+        self.assertEqual(set(current.columns["advisor_configuration"]), {"singleton", "provider", "model", "revision"})
+        # Match the pretty-printed PostgreSQL expressions used by the startup check.
+        definitions = [
+            "singleton", "revision >= 1",
+            "provider::text = ANY (ARRAY['demo'::character varying, 'openai-compatible'::character varying]::text[])",
+            "provider::text <> 'demo'::text OR model IS NULL",
+            "provider::text = 'demo'::text OR model IS NOT NULL",
+            "model IS NULL OR model::text <> ''::text",
+        ]
+        self.assertEqual(current.check_constraints["advisor_configuration"],
+                         {_normalize_sql_fragment(value) for value in definitions})
+        for name, columns in previous.columns.items():
+            self.assertEqual(current.columns[name], columns)
+
     def test_evaluation_recovery_migration_only_adds_its_own_tables(self) -> None:
         """0013 adds the work-unit tables; existing tables and indexes keep their exact definition.
 
@@ -257,7 +276,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertEqual(set(re.findall(r"(?i)\bINSERT\s+INTO\s+([a-z_]+)", recovery.sql)),
                          {"finding_obligations", "finding_obligation_events"})
         previous = schema_contract(migrations[:12])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:13])
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})

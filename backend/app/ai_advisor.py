@@ -5,9 +5,10 @@ import json
 import math
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from ipaddress import ip_address
+from pathlib import Path
 from typing import Annotated, Any, Literal, Mapping, Protocol, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
@@ -87,6 +88,7 @@ class StrictModel(BaseModel):
 
 
 class AdvisorQueryRequest(StrictModel):
+    previous_question: str | None = Field(default=None, min_length=3, max_length=500)
     question: str = Field(..., min_length=3, max_length=500)
     site_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
     asset_id: str | None = Field(default=None, min_length=1, max_length=160)
@@ -3594,11 +3596,17 @@ def run_advisor(
     deterministic local provider whatever the environment configures.
     """
 
+    # Earlier text is untrusted context only. Rebuild all evidence under the current site grant.
+    question = request.question
+    if request.previous_question and re.search(
+        r"(?i)\b(it|its|they|them|those|that|these|this|their|why|what else|tell me more)\b", question
+    ):
+        question = f"{question}\nPrevious question: {request.previous_question}"
     resolved_asset_id = request.asset_id
     # An explicit finding is authoritative: its own asset (or none, for a sensor or
     # site finding) is the scope, and no asset is inferred from the question text.
     if not resolved_asset_id and not request.finding_id:
-        question_text = request.question.lower()
+        question_text = question.lower()
         inferred: list[tuple[str, str]] = []
         for asset in tools.assets:
             authority = asset.get("source_authority")
@@ -3629,13 +3637,13 @@ def run_advisor(
             resolved_asset_id = next(iter(unique_inferred))[1]
     context, tool_names, evidence = build_tool_context(
         tools,
-        question=request.question,
+        question=question,
         site_id=request.site_id,
         asset_id=resolved_asset_id,
         finding_id=request.finding_id,
     )
     provider = provider or configured_provider(config)
-    generated = provider.generate(question=request.question, context=context)
+    generated = provider.generate(question=question, context=context)
     evidence_by_id = {item.evidence_id: item for item in evidence}
     unknown_evidence_ids = [item_id for item_id in generated.evidence_ids if item_id not in evidence_by_id]
     if unknown_evidence_ids:
@@ -3667,3 +3675,27 @@ def run_advisor(
         warnings=warnings,
         limitations=limitations,
     )
+
+
+def deployment_advisor(provider: str, model: str | None) -> AdvisorProvider:
+    """Resolve only the server-approved local runtime. Never reuse a hosted key."""
+    if provider == "demo" and model is None:
+        return DeterministicDemoProvider()
+    if provider != "openai-compatible" or not model:
+        raise ProviderUnavailableError("Invalid Advisor configuration")
+
+    config = replace(load_provider_config(), provider=provider, model=model, external_enabled=False, api_key=None)
+    if not config.base_url or _provider_mode(config.base_url, local_provider_hosts=config.local_provider_hosts) != "local":
+        raise ProviderUnavailableError("A local endpoint is required")
+    if _local_model_trust(config).qualification_state != "approved":
+        raise ProviderUnavailableError("A matching local qualification is required")
+    # A dedicated deployment secret mount is the only credential source for this path.
+    try:
+        key = Path("/run/secrets/advisor_local_api_key").read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        key = None
+    except (OSError, UnicodeError):
+        raise ProviderUnavailableError("Local credential unavailable") from None
+    if key is not None and (not key or len(key) > 512 or not key.isascii() or not key.isprintable()):
+        raise ProviderUnavailableError("Invalid local credential")
+    return configured_provider(replace(config, api_key=key))

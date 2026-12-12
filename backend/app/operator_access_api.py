@@ -24,6 +24,7 @@ from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
+from .ai_advisor import ProviderUnavailableError, deployment_advisor
 from .operator_access import (
     ABSOLUTE_TIMEOUT,
     CSRF_HEADER,
@@ -48,6 +49,7 @@ from .operator_access import (
 )
 from .operator_access_contracts import (
     AdministratorChangeRequest,
+    AdvisorConfiguration,
     AuthEventPage,
     CreateOperatorRequest,
     LoginChallengeResponse,
@@ -664,3 +666,31 @@ def operator_audit(
 
 
 __all__ = ["router", "operator_access_error_response", "OperatorAccessError", "PasswordPolicyError"]
+
+
+@router.get("/auth/advisor-configuration", response_model=AdvisorConfiguration)
+def advisor_configuration(request: Request, response: Response):
+    mark_protected_request(request)
+    context = _admin_read(request)
+    response.headers.update(_NO_STORE)
+    return _done(context, _call(_store().advisor_configuration))
+
+
+@router.post("/auth/advisor-configuration", response_model=AdvisorConfiguration)
+def configure_advisor(request: Request, response: Response, payload: AdvisorConfiguration):
+    mark_protected_request(request)
+    context = _admin_write(request)
+    response.headers.update(_NO_STORE)
+    try:
+        deployment_advisor(payload.provider, payload.model)
+    except (ProviderUnavailableError, ValueError):
+        raise OperatorAccessError(400, "invalid_configuration", "select an approved local configuration") from None
+    result = _call(lambda: _store().configure_advisor(
+        context["operator_id"], _client(request), **payload.model_dump()
+    ))
+    return _done(context, result)
+
+
+def operator_advisor_provider():
+    settings = _call(_store().advisor_configuration)
+    return deployment_advisor(settings["provider"], settings["model"])

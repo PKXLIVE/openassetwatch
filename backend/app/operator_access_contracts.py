@@ -166,3 +166,10 @@ class SiteGrantRevokeRequest(BaseModel):
 class SessionsRevokeRequest(BaseModel):
     model_config = _STRICT
     reason: str = Field(max_length=1000)
+
+
+class AdvisorConfiguration(BaseModel):
+    model_config = _STRICT
+    provider: Literal["demo", "openai-compatible"]
+    model: str | None = Field(max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+    revision: int = _Revision
