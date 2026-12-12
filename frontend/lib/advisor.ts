@@ -130,7 +130,7 @@ export function advisorEvidenceHref(scope: Scope, item: AdvisorEvidenceItem) {
   const site = selectedAdvisorSite(scope);
   if (!site || item.site_id !== site) return undefined;
   if (item.finding_id) return dashboardUrl(scope, { view: "findings", finding: item.finding_id });
-  if (item.asset_id) return workspaceViewHref(workspaceHref(scope, "inventory", "assets"), new URLSearchParams({ asset: item.asset_id }).toString());
+  if (item.asset_id) return workspaceViewHref(workspaceHref(scope, "inventory", "assets"), new URLSearchParams({ asset: `${site}:${item.asset_id}` }).toString());
   return undefined;
 }
 

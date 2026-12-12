@@ -216,7 +216,7 @@ test("evidence links require the selected site and never change it", () => {
   const assetHref = new URL(advisorEvidenceHref(scope, observation), "http://x");
   assert.equal(assetHref.pathname, "/workspaces/inventory");
   assert.equal(assetHref.searchParams.get("tab"), "assets");
-  assert.equal(assetHref.searchParams.get("asset"), "fixture-asset-alpha");
+  assert.equal(assetHref.searchParams.get("asset"), "site-a:fixture-asset-alpha");
   assert.equal(assetHref.searchParams.get("site"), "site-a");
   assert.equal(advisorEvidenceHref(scope, freshness), undefined);
   const siteB = readScope(new URLSearchParams("site=site-b&range=7d"));
@@ -264,7 +264,7 @@ test("the answer separates deterministic facts, interpretation and human recomme
   assert.match(facts, /Deterministic engine/);
   assert.match(facts, /Normalized evidence · authenticated endpoint/);
   assert.match(facts, /href="\/\?view=findings&amp;site=site-a&amp;range=7d&amp;asOf=2026-11-27T12%3A00%3A00.000Z&amp;finding=fixture-alpha"/);
-  assert.match(facts, /href="\/workspaces\/inventory\?[^"]*tab=assets[^"]*asset=fixture-asset-alpha"/);
+  assert.match(facts, /href="\/workspaces\/inventory\?[^"]*tab=assets[^"]*asset=site-a%3Afixture-asset-alpha"/);
   assert.doesNotMatch(facts, /most likely remediation priority/);
   assert.match(interpretation, /most likely remediation priority/);
   assert.match(interpretation, /Advisory only/);
