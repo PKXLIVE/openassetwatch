@@ -587,6 +587,12 @@ func runServiceRun(args []string, stdout io.Writer, stderr io.Writer) int {
 	var outputDir string
 
 	flags := flag.NewFlagSet("oaw-agent service run", flag.ContinueOnError)
+	var scheduledHeartbeat bool
+	var softwareAsset string
+	if runtime.GOOS == "windows" {
+		flags.BoolVar(&scheduledHeartbeat, "scheduled-heartbeat", false, "enable authenticated heartbeat without inventory")
+		flags.StringVar(&softwareAsset, "scheduled-software-asset", "", "also enable daily machine software inventory for this assigned asset pseudonym")
+	}
 	flags.SetOutput(stderr)
 	flags.StringVar(&configPath, "config", "", "non-secret local agent config JSON file")
 	flags.StringVar(&identityPath, "identity-file", "", "non-secret local agent identity JSON file")
@@ -607,7 +613,18 @@ func runServiceRun(args []string, stdout io.Writer, stderr io.Writer) int {
 		outputDir = defaultRunOnceOutputDir()
 	}
 
+	var scheduleRequested bool
+	flags.Visit(func(f *flag.Flag) {
+		if f.Name == "scheduled-heartbeat" || f.Name == "scheduled-software-asset" {
+			scheduleRequested = true
+		}
+	})
+	if scheduleRequested && !scheduledHeartbeat {
+		fmt.Fprintln(stderr, "scheduled mode requires explicit heartbeat opt-in")
+		return 2
+	}
 	options := agentsupervisor.Options{
+		ScheduledHeartbeat: scheduledHeartbeat, SoftwareAsset: softwareAsset,
 		ConfigPath:      resolvedConfigPath,
 		IdentityPath:    resolvedIdentityPath,
 		OutputDir:       outputDir,
@@ -1653,6 +1670,13 @@ func buildAgentCheckInPayload(identity agentidentity.Identity) map[string]any {
 }
 
 func buildBoundAgentCheckInPayload(identity agentidentity.Identity) map[string]any {
+	payload := boundHeartbeat(identity)
+	if hostname, err := os.Hostname(); err == nil && strings.TrimSpace(hostname) != "" {
+		payload["hostname"] = strings.TrimSpace(hostname)
+	}
+	return payload
+}
+func boundHeartbeat(identity agentidentity.Identity) map[string]any {
 	payload := map[string]any{
 		"site_id": identity.SiteID, "agent_id": identity.AgentID,
 		"agent_type": "endpoint-agent", "agent_version": version.Number,
@@ -1663,9 +1687,6 @@ func buildBoundAgentCheckInPayload(identity agentidentity.Identity) map[string]a
 	}
 	if identity.DeploymentID != "" {
 		payload["deployment_id"] = identity.DeploymentID
-	}
-	if hostname, err := os.Hostname(); err == nil && strings.TrimSpace(hostname) != "" {
-		payload["hostname"] = strings.TrimSpace(hostname)
 	}
 	return payload
 }

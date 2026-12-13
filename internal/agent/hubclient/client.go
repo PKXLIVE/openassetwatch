@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +57,7 @@ type EnrollmentResponse struct {
 }
 
 type ResponseError struct {
+	RetryAfter time.Duration
 	StatusCode int
 }
 
@@ -151,15 +153,15 @@ func (client *Client) postStatus(ctx context.Context, path string, payload any, 
 	if !agentcredential.ValidAgentCredential(credential) {
 		return 0, errors.New("agent credential is invalid")
 	}
-	return client.doPost(ctx, path, payload, credential, nil)
+	return client.doPost(ctx, path, payload, credential, nil, nil)
 }
 
 func (client *Client) post(ctx context.Context, path string, payload any, credential string, destination any) error {
-	_, err := client.doPost(ctx, path, payload, credential, destination)
+	_, err := client.doPost(ctx, path, payload, credential, destination, nil)
 	return err
 }
 
-func (client *Client) doPost(ctx context.Context, path string, payload any, credential string, destination any) (int, error) {
+func (client *Client) doPost(ctx context.Context, path string, payload any, credential string, destination any, classify func(error) error) (int, error) {
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return 0, errors.New("encode hub request")
@@ -174,25 +176,38 @@ func (client *Client) doPost(ctx context.Context, path string, payload any, cred
 	}
 	response, err := client.httpClient.Do(request)
 	if err != nil {
+		if classify != nil && ctx.Err() == nil {
+			return 0, classify(err)
+		}
 		return 0, errors.New("hub request failed")
 	}
 	defer response.Body.Close()
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1024))
-		return response.StatusCode, &ResponseError{StatusCode: response.StatusCode}
+		failure := &ResponseError{StatusCode: response.StatusCode}
+		if raw := response.Header.Get("Retry-After"); raw != "" {
+			if seconds, err := strconv.ParseUint(raw, 10, 32); err == nil {
+				failure.RetryAfter = time.Duration(seconds) * time.Second
+			} else if when, err := http.ParseTime(raw); err == nil {
+				failure.RetryAfter = max(0, time.Until(when))
+			} else {
+				failure.RetryAfter = -1
+			}
+		}
+		return response.StatusCode, failure
 	}
 	if destination == nil {
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxResponseBytes+1))
 		return response.StatusCode, nil
 	}
-	limited := io.LimitReader(response.Body, maxResponseBytes+1)
+	limited := &io.LimitedReader{R: response.Body, N: maxResponseBytes + 1}
 	decoder := json.NewDecoder(limited)
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(destination); err != nil {
 		return response.StatusCode, errors.New("decode hub response")
 	}
 	var trailing any
-	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) {
+	if err := decoder.Decode(&trailing); !errors.Is(err, io.EOF) || limited.N == 0 {
 		return response.StatusCode, errors.New("hub response contains trailing data")
 	}
 	return response.StatusCode, nil
