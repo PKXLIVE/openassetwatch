@@ -65,6 +65,12 @@ class FindingResponse(StrictFindingContract):
     last_evaluation_run_id: str
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    # Whether the evidence behind the finding is current (verified) or kept
+    # from a revision that is no longer verified. None: last written before
+    # evidence states were recorded.
+    evidence_state: Literal[
+        "verified", "advisory-pending-reevaluation", "advisory-unavailable", "exploitation-unavailable"
+    ] | None = None
     evidence: list[FindingEvidenceResponse] = Field(default_factory=list, max_length=8)
 
 

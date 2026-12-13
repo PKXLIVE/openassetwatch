@@ -172,10 +172,9 @@ history rather than implying assets disappeared.
 
 ## Read-only API
 
-Both routes require the explicitly configured
-`OPENASSETWATCH_ADMIN_TOKEN`, supplied in
-`X-OpenAssetWatch-Admin-Token`. If the secret is not configured, the capability
-fails closed with `503`.
+Both routes are held: they need an operator session and are refused for
+every session until a permission mapping is accepted. See
+[Protected reads](OPERATOR_ACCESS.md#protected-reads).
 
 ```text
 GET /api/v1/temporal/metrics

@@ -35,10 +35,19 @@ from app.main import (
     admin_advisory_feed_runs,
     admin_advisory_feeds,
 )
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import held_route_body, held_route_refusal, operator_request, operator_session
 
 
 NOW = datetime(2026, 7, 31, 12, 0, tzinfo=timezone.utc)
 SOURCE_ID = "openassetwatch-synthetic-signed"
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+    # Held reads refuse every session; these tests exercise their retained bodies.
+    unittest.enterModuleContext(held_route_body())
 
 
 class MemoryLifecycleStore:
@@ -191,7 +200,12 @@ class MemoryLifecycleStore:
 
 
 class _AdvisoryRows:
-    def list_advisories_for_matching(self, *, advisory_ids, limit):
+    def __init__(self):
+        self.reads = []
+
+    def list_advisories_for_matching(self, *, advisory_ids, revision_heads_for, limit):
+        # Activation reads each chunk's revision heads with its entries.
+        self.reads.append((list(advisory_ids), list(revision_heads_for)))
         return [{"advisory_id": value} for value in advisory_ids]
 
 
@@ -334,7 +348,8 @@ class AdvisoryLifecycleTests(unittest.TestCase):
         )
         service = AdvisorySyncService.__new__(AdvisorySyncService)
         service.store = store
-        service.advisory_store = _AdvisoryRows()
+        rows = _AdvisoryRows()
+        service.advisory_store = rows
         service.evaluator = evaluator
         with (
             patch("app.advisory_sync_service._parse_retained_catalog", side_effect=[(current, "current"), (previous, "previous")]),
@@ -359,7 +374,66 @@ class AdvisoryLifecycleTests(unittest.TestCase):
         self.assertFalse(first["raise_finding_errors"])
         self.assertTrue(second["update_findings"])
         self.assertTrue(second["raise_finding_errors"])
+        # The final chunk settles the finding obligations of every chunk.
+        self.assertNotIn("finding_obligation_run_ids", first)
+        self.assertEqual(second.get("finding_obligation_run_ids"), (result["run_ids"][0],))
         self.assertEqual(result["details"]["chunk_count"], 2)
+        # Every activated advisory is read with its revision, even one left without entries.
+        self.assertEqual([heads for _, heads in rows.reads], [ids for ids, _ in rows.reads])
+        self.assertEqual([ids for ids, _ in rows.reads],
+                         [first["reconcile_advisory_ids"], second["reconcile_advisory_ids"]])
+
+
+    def test_a_failed_activation_records_the_obligations_of_its_applied_chunks(self) -> None:
+        """Pairs an earlier chunk applied are not decided again by a retry: their findings are owed."""
+
+        source = SimpleNamespace(name="OpenAssetWatch Synthetic Security Advisories")
+        current = SimpleNamespace(
+            source=source,
+            advisories=[SimpleNamespace(id=f"NEW-{index:05d}") for index in range(MAX_TARGETED_ADVISORIES)],
+        )
+        previous = SimpleNamespace(
+            source=source,
+            advisories=[SimpleNamespace(id=f"OLD-{index:05d}") for index in range(MAX_TARGETED_ADVISORIES)],
+        )
+        record_ids = sorted(
+            [item.id for item in current.advisories] + [item.id for item in previous.advisories]
+        )
+        store = Mock()
+        store.get_catalog.side_effect = [
+            {"catalog_bytes": b"current", "catalog_checksum": "current"},
+            {"catalog_bytes": b"previous", "catalog_checksum": "previous"},
+        ]
+
+        def evaluator(**kwargs):
+            if kwargs["update_findings"]:
+                raise RuntimeError("synthetic final chunk failure")
+            return SimpleNamespace(run_id="vrun_first", as_dict=lambda: {})
+
+        service = AdvisorySyncService.__new__(AdvisorySyncService)
+        service.store = store
+        service.advisory_store = _AdvisoryRows()
+        service.evaluator = evaluator
+        service.finding_obligations = Mock()
+        with (
+            patch("app.advisory_sync_service._parse_retained_catalog",
+                  side_effect=[(current, "current"), (previous, "previous")]),
+            patch("app.advisory_sync_service.changed_record_ids", return_value=record_ids),
+        ):
+            result = service._reevaluate_activation(
+                {
+                    "activation_id": "afact_" + "a" * 32,
+                    "action": "activate",
+                    "catalog_id": "afcat_" + "a" * 32,
+                    "previous_catalog_id": "afcat_" + "b" * 32,
+                },
+                actor="unit-test",
+            )
+
+        self.assertEqual((result["status"], result["run_ids"]), ("failed", ["vrun_first"]))
+        service.finding_obligations.assert_called_once_with(
+            ["vrun_first"], status="failed", error_code=result["error_code"]
+        )
 
 
 class AdvisorySyncApiTests(unittest.TestCase):
@@ -385,16 +459,18 @@ class AdvisorySyncApiTests(unittest.TestCase):
             actor=ADVISORY_API_ACTOR,
         )
 
-    def test_admin_authentication_fails_closed(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
-            with self.assertRaises(HTTPException) as raised:
-                admin_advisory_feeds(admin_token=None)
-        self.assertEqual(raised.exception.status_code, 503)
-
-        with patch.dict(os.environ, {ADMIN_TOKEN_ENV: "configured-secret"}, clear=True):
-            with self.assertRaises(HTTPException) as raised:
-                admin_advisory_feeds(admin_token="wrong")
-        self.assertEqual(raised.exception.status_code, 401)
+    def test_feed_read_is_held_for_every_session(self) -> None:
+        with patch.dict(os.environ, {ADMIN_TOKEN_ENV: "configured-secret"}, clear=True), held_route_refusal():
+            for request, refusal in ((operator_request(session=False), (401, "authentication_required")),
+                                     (operator_request(session=False, admin_token="configured-secret"),
+                                      (401, "authentication_required")),
+                                     (operator_request(admin_token="configured-secret"),
+                                      (400, "ambiguous_principal")),
+                                     (operator_request(), (403, "permission_denied"))):
+                with self.subTest(refusal=refusal):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        admin_advisory_feeds(request=request)
+                    self.assertEqual((raised.exception.status, raised.exception.code), refusal)
 
     def test_source_and_run_responses_are_bounded_and_filtered(self) -> None:
         service = Mock()
@@ -406,13 +482,13 @@ class AdvisorySyncApiTests(unittest.TestCase):
             patch("app.main._advisory_sync_service", return_value=service),
             patch("app.main._advisory_sync_store", return_value=store),
         ):
-            feeds = admin_advisory_feeds(admin_token="configured-secret")
+            feeds = admin_advisory_feeds(request=operator_request())
             runs = admin_advisory_feed_runs(
                 source_id=SOURCE_ID,
                 state="pending_approval",
                 limit=10,
                 offset=0,
-                admin_token="configured-secret",
+                request=operator_request(),
             )
         self.assertEqual(feeds["items"][0]["source_id"], SOURCE_ID)
         self.assertEqual(runs["limit"], 10)

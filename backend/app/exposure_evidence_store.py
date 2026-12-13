@@ -256,6 +256,22 @@ class SqlExposureEvidenceStore:
         ).mappings()]
         return (dict(subject) if subject is not None else None), records, events
 
+    def asset_service_keys(self, site_id: str, *, asset_id: str, limit: int = 64) -> list[str]:
+        """Service keys of one asset that have exposure evidence, in key order."""
+
+        self.ensure_schema()
+        with self._engine().connect() as connection:
+            return [
+                str(value)
+                for value in connection.execute(
+                    text(
+                        "SELECT service_key FROM exposure_evidence_subjects "
+                        "WHERE site_id = :site_id AND asset_id = :asset_id ORDER BY service_key LIMIT :limit"
+                    ),
+                    {"site_id": site_id, "asset_id": asset_id, "limit": max(1, min(limit, 256))},
+                ).scalars()
+            ]
+
     def service_exposure(
         self, site_id: str, *, asset_id: str, protocol: str, port: int, as_of: datetime | None = None
     ) -> dict[str, Any] | None:

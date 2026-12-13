@@ -19,10 +19,17 @@ from app.main import (
 )
 from app.verification import ruleset_public
 from app.verification_contracts import VerificationRulesetResponse
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import operator_request, operator_session, session_refusals
 
 
 TOKEN = "test-admin-token"
 FINDING_ID = "fnd_" + "a" * 32
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
 
 
 class VerificationApiTests(unittest.TestCase):
@@ -37,31 +44,31 @@ class VerificationApiTests(unittest.TestCase):
 
     def _calls(self):
         return (
-            lambda token: api_verification_rules(admin_token=token),
-            lambda token: api_unverified_work(admin_token=token),
-            lambda token: api_finding_verification(FINDING_ID, admin_token=token),
-            lambda token: api_finding_verification_history(FINDING_ID, admin_token=token),
+            lambda request: api_verification_rules(request=request),
+            lambda request: api_unverified_work(request=request),
+            lambda request: api_finding_verification(FINDING_ID, request=request),
+            lambda request: api_finding_verification_history(FINDING_ID, request=request),
         )
 
     def test_every_route_fails_closed(self) -> None:
         for call in self._calls():
-            for token in (None, "wrong"):
-                with self.assertRaises(HTTPException) as raised:
-                    call(token)
-                self.assertEqual(raised.exception.status_code, 401)
-        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": ""}):
-            for call in self._calls():
-                with self.assertRaises(HTTPException) as raised:
-                    call(TOKEN)
-                self.assertEqual(raised.exception.status_code, 503)
+            for request, refusal in session_refusals(TOKEN):
+                with self.subTest(call=call, refusal=refusal):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        call(request)
+                    self.assertEqual((raised.exception.status, raised.exception.code), refusal)
+        # The routes no longer depend on the administrative secret.
+        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": ""}), self.assertRaises(OperatorAccessError) as held:
+            api_verification_rules(request=operator_request())
+        self.assertEqual((held.exception.status, held.exception.code), (403, "permission_denied"))
         self.assertEqual(self.store.method_calls, [])
 
     def test_missing_finding_is_not_found(self) -> None:
         self.store.get_verification.return_value = None
         self.store.list_history.return_value = None
         for call in (
-            lambda: api_finding_verification(FINDING_ID, admin_token=TOKEN),
-            lambda: api_finding_verification_history(FINDING_ID, admin_token=TOKEN),
+            lambda: api_finding_verification(FINDING_ID, request=operator_request()),
+            lambda: api_finding_verification_history(FINDING_ID, request=operator_request()),
         ):
             with self.assertRaises(HTTPException) as raised:
                 call()
@@ -70,20 +77,21 @@ class VerificationApiTests(unittest.TestCase):
     def test_invalid_filter_is_a_bad_request_and_filters_are_forwarded(self) -> None:
         self.store.list_unverified.side_effect = ValueError("invalid unverified verification state")
         with self.assertRaises(HTTPException) as raised:
-            api_unverified_work(verification_state="verified", admin_token=TOKEN)
+            api_unverified_work(verification_state="verified", request=operator_request())
         self.assertEqual(raised.exception.status_code, 400)
         self.store.list_unverified.side_effect = None
         self.store.list_unverified.return_value = {"items": [], "total": 0, "limit": 5, "offset": 0, "truncated": False}
-        api_unverified_work(site_id="site-a", verification_state="still-present", limit=5, offset=0, admin_token=TOKEN)
+        api_unverified_work(site_id="site-a", verification_state="still-present", limit=5, offset=0, request=operator_request())
         self.assertEqual(
             self.store.list_unverified.call_args.kwargs,
-            {"site_id": "site-a", "verification_state": "still-present", "limit": 5, "offset": 0},
+            {"site_id": "site-a", "verification_state": "still-present", "limit": 5, "offset": 0,
+             "authorized_sites": None},
         )
 
     def test_database_errors_do_not_leak(self) -> None:
         self.store.get_verification.side_effect = OperationalError("SELECT secret", {}, Exception("password=x"))
         with self.assertRaises(HTTPException) as raised:
-            api_finding_verification(FINDING_ID, admin_token=TOKEN)
+            api_finding_verification(FINDING_ID, request=operator_request())
         self.assertEqual(raised.exception.status_code, 500)
         self.assertEqual(raised.exception.detail, "failed to load finding verification")
 

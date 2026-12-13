@@ -870,6 +870,7 @@ class SqlVerificationStore:
         verification_state: str | None = None,
         limit: int = 50,
         offset: int = 0,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Work marked done whose finding is not verified."""
 
@@ -886,12 +887,18 @@ class SqlVerificationStore:
                         SELECT finding_id FROM finding_work_items
                         WHERE work_status = 'done'
                           AND (:site_id IS NULL OR site_id = :site_id)
+                          AND (CAST(:sites AS text[]) IS NULL OR site_id = ANY(CAST(:sites AS text[])))
                     )
                     ORDER BY finding_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": MAX_VERIFICATION_RECORDS + 1},
+                {
+                    "site_id": site_id,
+                    # Operator grants: applied before the record cap, filters and page.
+                    "sites": list(authorized_sites) if authorized_sites is not None else None,
+                    "limit": MAX_VERIFICATION_RECORDS + 1,
+                },
             ).mappings().all()
             if len(rows) > MAX_VERIFICATION_RECORDS:
                 raise ValueError("verification record limit exceeded")

@@ -64,6 +64,12 @@ from app.main import (
     default_collector_policy_payload,
     latest_collector_inventory,
 )
+from tests.operator_reads import operator_request, operator_session
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
 
 
 class CollectorInventoryTests(unittest.TestCase):
@@ -696,7 +702,9 @@ class CollectorInventoryTests(unittest.TestCase):
                 "payload": {"mode": "hybrid", "device": {"hostname": "test-host"}},
             },
         ):
-            response = latest_collector_inventory()
+            with patch("app.main.operator_read_sites") as scope:
+                scope.return_value.__enter__.return_value = ("site-local",)
+                response = latest_collector_inventory(Mock())
 
         self.assertEqual(response["submission_id"], 7)
         self.assertEqual(response["collector_id"], "latest-collector")
@@ -705,16 +713,25 @@ class CollectorInventoryTests(unittest.TestCase):
     def test_latest_endpoint_database_error_returns_500(self) -> None:
         with patch("app.main.latest_inventory_submission", side_effect=SQLAlchemyError("db down")):
             with self.assertRaises(HTTPException) as raised:
-                latest_collector_inventory()
+                with patch("app.main.operator_read_sites"):
+                    latest_collector_inventory(Mock())
 
         self.assertEqual(raised.exception.status_code, 500)
         self.assertIn("failed to load latest inventory submission", raised.exception.detail)
 
     def test_assets_endpoint_returns_assets(self) -> None:
         with patch("app.main.list_assets", return_value=[{"id": 1, "hostname": "test-host"}]):
-            response = assets()
+            response = assets(request=operator_request())
 
         self.assertEqual(response["assets"][0]["hostname"], "test-host")
+
+    def test_assets_endpoint_returns_no_legacy_rows_without_global_access(self) -> None:
+        # Legacy asset rows are merged across sites, so only an administrator may read them.
+        with operator_session(administrator=False, sites={"site-a": "viewer"}),                 patch("app.main.list_assets") as list_assets:
+            response = assets(request=operator_request())
+
+        self.assertEqual(response, {"assets": []})
+        list_assets.assert_not_called()
 
     def test_collectors_endpoint_returns_collectors(self) -> None:
         with patch(
@@ -727,8 +744,10 @@ class CollectorInventoryTests(unittest.TestCase):
                     "enabled_capabilities": ["device_inventory"],
                 }
             ],
-        ):
-            response = collectors()
+        ) as list_collectors:
+            response = collectors(request=operator_request())
+
+        list_collectors.assert_called_once_with(authorized_sites=None)
 
         self.assertEqual(response["collectors"][0]["collector_id"], "collector-1")
         self.assertEqual(response["collectors"][0]["supported_capabilities"], ["device_inventory"])

@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, Mapping, Sequence
 from urllib.parse import quote, unquote, urlsplit
@@ -20,6 +20,11 @@ MAX_COMPONENT_EVIDENCE_IDS = 16
 MAX_COMPONENT_FUTURE_SKEW = timedelta(minutes=5)
 DEFAULT_COMPONENT_FRESH_HOURS = 72
 DEFAULT_COMPONENT_STALE_HOURS = 24 * 30
+# Registry views report what is installed, not separate installations: the same
+# product and version seen in both views is one component present in both.
+WINDOWS_REGISTRY_COLLECTION_SOURCES = frozenset(
+    {"windows-uninstall-32", "windows-uninstall-64"}
+)
 
 ComponentType = Literal[
     "application",
@@ -200,9 +205,30 @@ class NormalizedComponent:
     source_record_id: str | None = None
     evidence_method: str | None = None
     model_version: str = COMPONENT_MODEL_VERSION
+    # Every native source record this component accounts for, as
+    # (collection_source_id, source_record_id, evidence_method, record_count).
+    # Projection-only: persisted rows and history snapshots are unchanged.
+    source_records: tuple[tuple[str, str, str, int], ...] = ()
+    # Windows registry installs only: the base component ID of the product, and
+    # the same install under its other candidate identity (base or
+    # version-qualified). The store picks one against persisted identities so
+    # an existing component never moves to a different installed version.
+    # Projection-only, like source_records.
+    identity_family: str | None = None
+    identity_alternate: NormalizedComponent | None = None
+    # Windows registry sources this batch reports completely for the asset.
+    complete_sources: frozenset[str] = frozenset()
 
     def as_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        for projection_only in (
+            "source_records",
+            "identity_family",
+            "identity_alternate",
+            "complete_sources",
+        ):
+            data.pop(projection_only)
+        return data
 
 
 @dataclass(frozen=True)
@@ -527,6 +553,7 @@ def _evidence_ids(
     source_id: str,
     identity: str,
     observed_at: datetime,
+    prefix: str = "cpe_",
 ) -> tuple[str, ...]:
     supplied = entry.get("evidence_ids")
     values: list[str] = []
@@ -547,7 +574,7 @@ def _evidence_ids(
             )
         )
         values.append(
-            "cpe_"
+            prefix
             + hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
         )
     return tuple(dict.fromkeys(values))
@@ -585,6 +612,7 @@ def _normalized_component(
     default_observed_at: Any,
     default_confidence: float,
     inventory_complete: bool,
+    identity_variant: str | None = None,
 ) -> NormalizedComponent | None:
     raw_purl = entry.get("purl") or entry.get("package_url")
     parsed_purl = parse_purl(raw_purl)
@@ -693,6 +721,8 @@ def _normalized_component(
             normalized_name,
         )
     )
+    if identity_variant is not None:
+        identity = "\x1f".join((identity, "installed-version", identity_variant))
     evidence_ids = _evidence_ids(
         entry,
         site_id=site_id,
@@ -723,6 +753,10 @@ def _normalized_component(
     if not all((collection_source_id, source_record_id, evidence_method)):
         collection_source_id = source_record_id = evidence_method = None
     else:
+        # A Windows registry key can survive an in-place upgrade, so its
+        # observations are cited per installed version (cpv_). Existing cpe_
+        # citations keep their meaning; other platforms are unchanged.
+        version_specific = collection_source_id in WINDOWS_REGISTRY_COLLECTION_SOURCES
         evidence_ids = _evidence_ids(
             entry,
             site_id=site_id,
@@ -734,9 +768,11 @@ def _normalized_component(
                     collection_source_id,
                     source_record_id,
                     evidence_method,
+                    *(("installed-version", version or "") if version_specific else ()),
                 )
             ),
             observed_at=observed_at,
+            prefix="cpv_" if version_specific else "cpe_",
         )
     if ecosystem not in SUPPORTED_ECOSYSTEMS:
         status: NormalizationStatus = "unsupported-ecosystem"
@@ -918,9 +954,11 @@ def normalize_components_for_asset(
     )
     inventory_complete = complete_requested and direct_source
     default_confidence = _confidence(payload.get("confidence"), default=0.8)
-    components: dict[str, NormalizedComponent] = {}
-    for entry in _component_entries(asset):
-        component = _normalized_component(
+
+    def normalize(
+        entry: Mapping[str, Any], identity_variant: str | None = None
+    ) -> NormalizedComponent | None:
+        return _normalized_component(
             entry,
             site_id=site_id,
             asset_id=asset_id,
@@ -935,21 +973,296 @@ def normalize_components_for_asset(
             ),
             default_confidence=default_confidence,
             inventory_complete=inventory_complete,
+            identity_variant=identity_variant,
         )
+
+    components: dict[str, NormalizedComponent] = {}
+    native_groups: dict[str, list[tuple[Mapping[str, Any], NormalizedComponent]]] = {}
+    for entry in _component_entries(asset):
+        component = normalize(entry)
         if component is None:
             continue
-        existing = components.get(component.component_id)
-        if existing is None or (
-            component.observed_at,
-            component.confidence,
-            component.evidence_ids,
-        ) > (
-            existing.observed_at,
-            existing.confidence,
-            existing.evidence_ids,
-        ):
-            components[component.component_id] = component
+        if component.collection_source_id:
+            native_groups.setdefault(component.component_id, []).append(
+                (entry, component)
+            )
+            continue
+        _keep_preferred(components, component)
+    complete_sources = _complete_windows_sources(payload) if direct_source else frozenset()
+    for group in native_groups.values():
+        for component in _resolve_native_group(group, normalize=normalize):
+            if component.identity_alternate is not None:
+                component = replace(
+                    component,
+                    complete_sources=complete_sources,
+                    identity_alternate=replace(
+                        component.identity_alternate, complete_sources=complete_sources
+                    ),
+                )
+            _keep_preferred(components, component)
     return tuple(components.values())
+
+
+def _complete_windows_sources(payload: Mapping[str, Any]) -> frozenset[str]:
+    """Windows registry views this batch declares complete, untruncated and error-free."""
+
+    raw_sources = payload.get("software_sources")
+    if not isinstance(raw_sources, Sequence) or isinstance(
+        raw_sources, (str, bytes, bytearray)
+    ):
+        return frozenset()
+    return frozenset(
+        str(raw.get("source_id"))
+        for raw in raw_sources[:8]
+        if isinstance(raw, Mapping)
+        and raw.get("source_id") in WINDOWS_REGISTRY_COLLECTION_SOURCES
+        and raw.get("status") == "complete"
+        and not raw.get("truncated")
+        and not raw.get("error_code")
+    )
+
+
+def _keep_preferred(
+    components: dict[str, NormalizedComponent],
+    component: NormalizedComponent,
+) -> None:
+    existing = components.get(component.component_id)
+    if existing is None or _preference(component) > _preference(existing):
+        components[component.component_id] = component
+
+
+def _preference(component: NormalizedComponent) -> tuple[Any, ...]:
+    return (component.observed_at, component.confidence, component.evidence_ids)
+
+
+def _resolve_native_group(
+    group: Sequence[tuple[Mapping[str, Any], NormalizedComponent]],
+    *,
+    normalize: Any,
+) -> list[NormalizedComponent]:
+    """Resolve native records that share one base component identity.
+
+    Records with the same version are one observation, present in every source
+    that reported it. Concurrent Windows registry installs of different
+    versions stay distinct: without persisted state the highest version takes
+    the base identity and each other version an additive version-qualified
+    identity. Every Windows install carries both candidate identities so the
+    store can keep already persisted assignments (resolve_native_identities).
+    Other platforms keep their established single-component behavior, so a
+    multi-version collision there still fails closed at source accounting.
+    """
+
+    by_version: dict[str, list[tuple[Mapping[str, Any], NormalizedComponent]]] = {}
+    for entry, component in group:
+        by_version.setdefault((component.version or "").casefold(), []).append(
+            (entry, component)
+        )
+    windows = all(
+        component.collection_source_id in WINDOWS_REGISTRY_COLLECTION_SOURCES
+        for _, component in group
+    )
+    if not windows:
+        return [_merge_equivalent([c for _, c in members]) for members in by_version.values()]
+    base_version = _highest_version(group[0][1].ecosystem, by_version)
+    resolved: list[NormalizedComponent] = []
+    for version, members in by_version.items():
+        base_form = _merge_equivalent([c for _, c in members])
+        variants = [normalize(entry, version) for entry, _ in members]
+        variant_form = _merge_equivalent([c for c in variants if c is not None])
+        chosen, other = (
+            (base_form, variant_form)
+            if version == base_version
+            else (variant_form, base_form)
+        )
+        family = base_form.component_id
+        resolved.append(
+            replace(
+                chosen,
+                identity_family=family,
+                identity_alternate=replace(other, identity_family=family),
+            )
+        )
+    return resolved
+
+
+def _merge_equivalent(members: Sequence[NormalizedComponent]) -> NormalizedComponent:
+    winner = max(members, key=_preference)
+    by_source: dict[str, list[NormalizedComponent]] = {}
+    for member in members:
+        by_source.setdefault(str(member.collection_source_id), []).append(member)
+    records = []
+    for collection_source_id in sorted(by_source):
+        representative = min(
+            by_source[collection_source_id], key=lambda item: str(item.source_record_id)
+        )
+        records.append(
+            (
+                collection_source_id,
+                str(representative.source_record_id),
+                str(representative.evidence_method),
+                len(by_source[collection_source_id]),
+            )
+        )
+    return replace(winner, source_records=tuple(records))
+
+
+def _highest_version(ecosystem: str, versions: Mapping[str, Any]) -> str:
+    from .version_intelligence import compare_versions
+
+    candidates = sorted(versions)
+    best = candidates[0]
+    for candidate in candidates[1:]:
+        comparison = compare_versions(ecosystem, candidate, best)
+        if comparison.status != "supported" or comparison.order is None:
+            return candidates[-1]
+        if comparison.order > 0:
+            best = candidate
+    return best
+
+
+def native_source_records(
+    component: NormalizedComponent,
+) -> tuple[tuple[str, str, str, int], ...]:
+    """Return the native source records a component accounts for."""
+
+    if component.source_records:
+        return component.source_records
+    if not component.collection_source_id:
+        return ()
+    return (
+        (
+            component.collection_source_id,
+            str(component.source_record_id),
+            str(component.evidence_method),
+            1,
+        ),
+    )
+
+
+def native_source_record_accounting(
+    components: Sequence[NormalizedComponent],
+) -> dict[tuple[str, str, str, str], int]:
+    """Count source records represented per (site, asset, agent, source) scope."""
+
+    accounting: dict[tuple[str, str, str, str], int] = {}
+    for component in components:
+        for collection_source_id, _, _, count in native_source_records(component):
+            scope = (
+                component.site_id,
+                component.asset_id,
+                component.source_id,
+                collection_source_id,
+            )
+            accounting[scope] = accounting.get(scope, 0) + count
+    return accounting
+
+
+def _identity_forms(
+    component: NormalizedComponent,
+) -> tuple[NormalizedComponent, NormalizedComponent]:
+    alternate = component.identity_alternate
+    if alternate is None:
+        return component, component
+    if component.component_id == component.identity_family:
+        return component, alternate
+    return alternate, component
+
+
+def native_identity_candidates(
+    components: Sequence[NormalizedComponent],
+) -> frozenset[str]:
+    """Return every component ID a Windows install could be persisted under."""
+
+    candidates: set[str] = set()
+    for component in components:
+        if component.identity_family and component.identity_alternate is not None:
+            candidates.update(
+                form.component_id for form in _identity_forms(component)
+            )
+    return frozenset(candidates)
+
+
+def resolve_native_identities(
+    components: Sequence[NormalizedComponent],
+    persisted_versions: Mapping[str, str | None],
+    source_presence: Mapping[str, frozenset[tuple[str, str, bool]]] | None = None,
+) -> tuple[NormalizedComponent, ...]:
+    """Keep persisted Windows install identities stable.
+
+    ``persisted_versions`` maps already persisted component IDs among
+    ``native_identity_candidates`` to their stored version, and
+    ``source_presence`` maps them to their stored presence as
+    ``(agent_source_id, collection_source_id, active)``. An install that
+    already has a version-qualified component keeps it, and the base component
+    stays with the version it already describes, so findings and evidence
+    never move to a different installed version. A version without a
+    persisted identity takes a persisted base component only as an in-place
+    change reported by the same authenticated agent that holds all of its
+    presence: every view where that agent still has it present must report
+    this version in a complete snapshot. Partial, failed or omitted coverage,
+    or another agent's presence, cannot transfer it. Otherwise the version
+    takes its version-qualified identity. The result is a fixpoint: resolving
+    again after persisting it returns the same identities.
+    """
+
+    source_presence = source_presence or {}
+
+    families: dict[str, list[tuple[int, NormalizedComponent]]] = {}
+    resolved = list(components)
+    for index, component in enumerate(components):
+        if component.identity_family and component.identity_alternate is not None:
+            families.setdefault(component.identity_family, []).append(
+                (index, component)
+            )
+    for family, members in families.items():
+        forms = {
+            (component.version or "").casefold(): (index, *_identity_forms(component))
+            for index, component in members
+        }
+        variant_versions = {
+            version
+            for version, (_, _, variant_form) in forms.items()
+            if variant_form.component_id in persisted_versions
+        }
+        open_versions = [version for version in forms if version not in variant_versions]
+        held = (
+            (persisted_versions[family] or "").casefold()
+            if family in persisted_versions
+            else None
+        )
+        if held is not None and held in open_versions:
+            base_version: str | None = held
+        elif open_versions:
+            base_version = _highest_version(
+                members[0][1].ecosystem, dict.fromkeys(open_versions)
+            )
+            if held is not None:
+                _, candidate, _ = forms[base_version]
+                agent = candidate.source_id
+                presence = source_presence.get(family, frozenset())
+                covered = {
+                    (agent, record[0])
+                    for record in native_source_records(candidate)
+                    if record[0] in candidate.complete_sources
+                }
+                if any(holder != agent for holder, _, _ in presence) or not {
+                    (holder, view) for holder, view, active in presence if active
+                } <= covered:
+                    base_version = None
+        else:
+            base_version = None
+        for version, (index, base_form, variant_form) in forms.items():
+            chosen, other = (
+                (base_form, variant_form)
+                if version == base_version
+                else (variant_form, base_form)
+            )
+            resolved[index] = replace(
+                chosen,
+                identity_family=family,
+                identity_alternate=replace(other, identity_alternate=None),
+            )
+    return tuple(resolved)
 
 
 def complete_component_inventory_scope(

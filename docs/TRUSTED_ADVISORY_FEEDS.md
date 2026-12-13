@@ -244,8 +244,11 @@ are obsolete.
 
 ## Administrative API and UI
 
-All feed endpoints require `X-OpenAssetWatch-Admin-Token`; they return 503 when
-the admin credential is not configured and 401 when it is invalid.
+Feed reads are held: they need an operator session and are refused for
+every session until a permission mapping is accepted. See
+[Protected reads](OPERATOR_ACCESS.md#protected-reads). Feed changes require
+`X-OpenAssetWatch-Admin-Token`; they return 503 when the admin credential is not
+configured and 401 when it is invalid.
 
 - `GET /api/v1/admin/advisory-feeds`
 - `GET /api/v1/admin/advisory-feeds/{source_id}`

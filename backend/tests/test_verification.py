@@ -565,6 +565,8 @@ class ResolutionEvidenceDerivationTests(unittest.TestCase):
             "component_active": True,
             "component_normalized_version": "1.4.2",
             "evaluated_at": AFTER,
+            # Only an outcome verified for the current revision resolves.
+            "advisory_evidence_state": "verified",
         }
         match.update(match_overrides)
         asset = {

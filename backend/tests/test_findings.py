@@ -537,7 +537,7 @@ class FindingLifecycleTests(unittest.TestCase):
     def test_vulnerability_open_update_resolve_and_reopen_are_idempotent(
         self,
     ) -> None:
-        def match(status: str, evaluated_at: datetime) -> dict:
+        def match(status: str, evaluated_at: datetime, state: str = "verified") -> dict:
             return {
                 "match_id": "vmt_" + "a" * 32,
                 "component_id": "cmp_" + "b" * 32,
@@ -552,14 +552,15 @@ class FindingLifecycleTests(unittest.TestCase):
                 "component_freshness": "fresh",
                 "component_last_seen_at": evaluated_at,
                 "evaluated_at": evaluated_at,
+                "advisory_evidence_state": state,
             }
 
-        def evaluate(status: str, evaluated_at: datetime):
+        def evaluate(status: str, evaluated_at: datetime, state: str = "verified"):
             record = asset("asset-vulnerability")
             record["observed_at"] = evaluated_at
             record["last_seen_at"] = evaluated_at
             record["vulnerability_matches"] = [
-                match(status, evaluated_at)
+                match(status, evaluated_at, state)
             ]
             return evaluate_findings(
                 trigger_type="test-vulnerability",
@@ -584,6 +585,10 @@ class FindingLifecycleTests(unittest.TestCase):
         finding = next(iter(self.store.findings.values()))
         self.assertEqual(finding["status"], "active")
         self.assertEqual(finding["reopen_count"], 1)
+        # A fixed outcome not verified for the current revision resolves nothing.
+        pending_fix = evaluate("fixed", NOW + timedelta(minutes=4), "pending-reevaluation")
+        self.assertEqual(pending_fix.resolved_count, 0)
+        self.assertEqual(next(iter(self.store.findings.values()))["status"], "active")
 
     def test_rule_version_change_remains_visible_on_logical_finding(self) -> None:
         initial = evaluate_rules(
