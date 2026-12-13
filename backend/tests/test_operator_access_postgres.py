@@ -863,6 +863,66 @@ class OperatorAccessPostgresTests(unittest.TestCase):
 
     VISIBLE = {"admin": {"site-a", "site-b"}, "alice": {"site-a"}, "bob": {"site-b"}, "carol": set()}
 
+    def test_scoped_work_updates_require_session_revision_and_evidence(self):
+        ids = self.seed_findings()
+        users = self.principals()
+        writer = users["bob"]
+        path = "/sites/site-b/findings/" + ids["site-b"] + "/work-item"
+        own = "/sites/site-a/findings/" + ids["site-a"] + "/work-item"
+        self.assertEqual(self.browser().call("POST", path, {}).status, 401)
+        self.assertEqual(users["alice"].call("POST", own, {}).status, 403)
+        self.assertEqual(writer.call("POST", own, {}).status, 404)
+        self.assertEqual(writer.call("POST", path.replace(ids["site-b"], ids["site-a"]), {}).status, 404)
+        self.assertEqual(writer.call("POST", path, {}, csrf=False).status, 403)
+        self.assertEqual(writer.call("POST", path, {}, origin=False).status, 403)
+        self.assertEqual(writer.call("POST", path, {"actor":"admin"}).status, 422)
+        created = writer.call("POST", path, {})
+        self.assertEqual(created.status, 201, created.body)
+        principal = self.rows("SELECT operator_id FROM operator_accounts WHERE username='bob'")[0]["operator_id"]
+        self.assertEqual(created.body["created_principal"], principal)
+        self.assertEqual(writer.call("POST", path, {}).status, 409)
+        owner = {"owner_kind":"team", "owner_label":"Operations", "expected_revision":1}
+        self.assertEqual(writer.call("POST", path+"/owner", owner).status, 200)
+        self.assertEqual(writer.call("POST", path+"/owner", owner).status, 409)
+        for rev, status in [(2, "in_progress"), (3, "done")]:
+            reply = writer.call("POST", path+"/status", {"status":status,"expected_revision":rev})
+            self.assertEqual(reply.status, 200, reply.body)
+        events = self.rows("SELECT principal,revision FROM finding_work_events WHERE finding_id=:f ORDER BY revision",
+                           f=ids["site-b"])
+        self.assertEqual([(e["principal"], e["revision"]) for e in events], [(principal,n) for n in range(1,5)])
+        check = writer.call("GET", "/findings/"+ids["site-b"]+"/verification")
+        self.assertEqual(check.status, 200)
+        self.assertFalse(check.body["verified"])
+        self.assertEqual(check.body["finding_status"], "active")
+
+    def test_connector_scope_replay_and_revocation(self):
+        from app.connector_contracts import ConnectorScope
+        from app.connector_store import issue, revoke
+
+        scope = ConnectorScope(site_id="site-a", connector_id="alpha", tool="zap")
+        with self.database_engine.begin() as conn:
+            material = issue(conn, scope, lifetime=timedelta(minutes=5))
+        payload = dict(scope.model_dump(), receipt_id="a"*64, subject_sha256="b"*64,
+                       artifact_sha256="c"*64, observed_at="2025-01-01T00:00:00Z", rule="10038")
+        def post(body, token=material.raw):
+            return self.browser().call("POST", "/connectors/evidence", body,
+                                       headers={"X-OpenAssetWatch-Connector-Token":token})
+        mixed = self.browser().call("POST", "/connectors/evidence", payload, headers={
+            "X-OpenAssetWatch-Connector-Token": material.raw, "X-OpenAssetWatch-Agent-Credential": "mixed"})
+        self.assertEqual(mixed.status, 401)
+        self.assertEqual(post(payload, "invalid").status, 401)
+        for key,value in [("site_id","site-b"),("connector_id","other")]:
+            self.assertEqual(post(dict(payload, **{key:value})).status, 401)
+        self.assertEqual(post(dict(payload,tool="nuclei",count=1)).status, 401)
+        self.assertEqual(post(dict(payload,component_inventory_complete=True)).status, 422)
+        self.assertTrue(post(payload).body["stored"])
+        self.assertFalse(post(payload).body["stored"])
+        self.assertEqual(post(dict(payload,rule="10020")).status, 409)
+        with self.database_engine.begin() as conn:
+            self.assertTrue(revoke(conn, scope, material.lookup_id))
+        self.assertEqual(post(payload).status, 401)
+        self.assertEqual(len(self.rows("SELECT receipt_id FROM connector_evidence")), 1)
+
     def seed_findings(self) -> dict[str, str]:
         """One open finding in each site; returns the finding ID by site."""
 

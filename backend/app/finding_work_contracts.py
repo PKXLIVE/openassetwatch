@@ -62,8 +62,7 @@ def _require_owner_pair(owner_kind: str | None, owner_label: str | None) -> None
         raise ValueError("owner_kind and owner_label must be supplied together")
 
 
-class FindingWorkItemCreateRequest(StrictWorkContract):
-    actor: str = Field(..., pattern=LABEL_PATTERN)
+class OperatorWorkCreate(StrictWorkContract):
     owner_kind: OwnerKind | None = None
     owner_label: str | None = Field(default=None, pattern=LABEL_PATTERN)
     note: str | None = Field(default=None, pattern=NOTE_PATTERN)
@@ -74,23 +73,35 @@ class FindingWorkItemCreateRequest(StrictWorkContract):
         return self
 
 
-class FindingWorkStatusRequest(StrictWorkContract):
+class FindingWorkItemCreateRequest(OperatorWorkCreate):
     actor: str = Field(..., pattern=LABEL_PATTERN)
+
+
+class OperatorWorkStatus(StrictWorkContract):
     status: WorkStatus
-    expected_revision: int = Field(..., ge=1, le=2_000_000_000)
+    expected_revision: int = Field(..., strict=True, ge=1, le=2_000_000_000)
     note: str | None = Field(default=None, pattern=NOTE_PATTERN)
 
 
-class FindingWorkOwnerRequest(StrictWorkContract):
+class FindingWorkStatusRequest(OperatorWorkStatus):
+    expected_revision: int = Field(..., ge=1, le=2_000_000_000)
     actor: str = Field(..., pattern=LABEL_PATTERN)
+
+
+class OperatorWorkOwner(StrictWorkContract):
     owner_kind: OwnerKind | None = None
     owner_label: str | None = Field(default=None, pattern=LABEL_PATTERN)
-    expected_revision: int = Field(..., ge=1, le=2_000_000_000)
+    expected_revision: int = Field(..., strict=True, ge=1, le=2_000_000_000)
 
     @model_validator(mode="after")
     def require_owner_pair(self) -> "FindingWorkOwnerRequest":
         _require_owner_pair(self.owner_kind, self.owner_label)
         return self
+
+
+class FindingWorkOwnerRequest(OperatorWorkOwner):
+    expected_revision: int = Field(..., ge=1, le=2_000_000_000)
+    actor: str = Field(..., pattern=LABEL_PATTERN)
 
 
 class FindingWorkReferenceRequest(StrictWorkContract):
@@ -139,7 +150,7 @@ class FindingWorkItemResponse(StrictWorkContract):
         ...,
         description="Read-only; owned by deterministic evidence evaluation.",
     )
-    created_principal: Literal["api-admin-token"]
+    created_principal: str = Field(..., pattern=r"^(api-admin-token|opr_[0-9a-f]{32})$")
     created_actor_label: str = Field(..., max_length=120)
     actor_verification: Literal["unverified"]
     created_at: datetime
@@ -172,7 +183,7 @@ class FindingWorkEventResponse(StrictWorkContract):
     reference_id: str | None = Field(default=None, pattern=WORK_REFERENCE_ID_PATTERN)
     note: str | None = Field(default=None, max_length=1000)
     finding_status: FindingStatus
-    principal: Literal["api-admin-token"]
+    principal: str = Field(..., pattern=r"^(api-admin-token|opr_[0-9a-f]{32})$")
     actor_label: str = Field(..., max_length=120)
     actor_verification: Literal["unverified"]
     occurred_at: datetime

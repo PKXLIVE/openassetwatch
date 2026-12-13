@@ -579,7 +579,9 @@ def _expected_indexes(
     return indexes
 
 
-def schema_contract(migrations: Sequence[Migration]) -> SchemaContract:
+def schema_contract(
+    migrations: Sequence[Migration], *, before_operator_work: bool = False
+) -> SchemaContract:
     sql = "\n".join(item.sql for item in migrations)
     columns: dict[str, dict[str, ExpectedColumn]] = {}
     primary_keys: dict[str, tuple[str, ...]] = {}
@@ -645,6 +647,19 @@ def schema_contract(migrations: Sequence[Migration]) -> SchemaContract:
             )
             if expected_foreign_key is not None:
                 foreign_key_set.add(expected_foreign_key)
+    # 0015 replaces exactly two old token-only constraints. Continue to check
+    # historical schemas against the rules in force at their own revision.
+    if not before_operator_work and any(m.identifier == "0015_operator_work" for m in migrations):
+        for table, principal, label in (
+            ("finding_work_items", "created_principal", "created_actor_label"),
+            ("finding_work_events", "principal", "actor_label"),
+        ):
+            checks = check_constraints[table]
+            checks.remove(_normalize_sql_fragment(f"{principal} = 'api-admin-token'"))
+            checks.add(_normalize_sql_fragment(
+                f"{principal} = 'api-admin-token' OR "
+                f"{principal} ~ '^opr_[0-9a-f]{{32}}$' AND {label} = {principal}"
+            ))
     addable: set[tuple[str, str]] = set()
     for match in _ALTER_COLUMN_PATTERN.finditer(sql):
         table_name = match.group("table").lower()
@@ -1262,8 +1277,14 @@ def migrate_database_schema(
                 )
                 applied = _load_applied(connection)
                 _validate_applied_history(applied, available)
+                # 0015 replaces two existing CHECKs. Validate the old checks until
+                # the replacement runs. All other preflight checks still apply.
+                current = int(applied[-1]["version"]) if applied else 0
+                preflight = full_contract
+                if current < 15 and any(m.identifier == "0015_operator_work" for m in available):
+                    preflight = schema_contract(available, before_operator_work=True)
                 verify_schema_compatibility(
-                    connection, full_contract, allow_missing_objects=True
+                    connection, preflight, allow_missing_objects=True
                 )
             applied_versions = {int(row["version"]) for row in applied}
             for migration in available:

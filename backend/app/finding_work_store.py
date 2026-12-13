@@ -57,6 +57,40 @@ def _bounded_page(limit: int, offset: int) -> tuple[int, int]:
 
 
 class SqlFindingWorkStore:
+    def __init__(self, *, operator_context: dict[str, Any] | None = None):
+        self._operator = None if operator_context is None else {
+            key: operator_context[key] for key in ("operator_id", "session_id", "site_id", "administrator")
+        }
+
+    def _principal(self) -> str:
+        return WORK_ACTOR_PRINCIPAL if self._operator is None else self._operator["operator_id"]
+
+    def _authorize_work(self, connection: Any) -> None:
+        if self._operator is None:
+            return
+        from .operator_access import SITE_ROLES, site_permissions
+
+        # Recheck and hold the account, session and grant until the write and event commit.
+        params = self._operator
+        active = connection.execute(text("""
+            SELECT a.operator_id FROM operator_accounts a
+            JOIN operator_sessions s ON a.operator_id = s.operator_id
+            WHERE a.operator_id = :operator_id AND s.session_id = :session_id
+              AND a.administrator = :administrator AND a.status = 'active'
+              AND NOT a.must_change_password AND s.revoked_at IS NULL
+              AND LEAST(s.expires_at, s.idle_expires_at) > clock_timestamp()
+            FOR SHARE OF a, s
+        """), params).scalar_one_or_none()
+        if active is None:
+            raise FindingWorkError("finding_not_found", "finding not found")
+        if not params["administrator"]:
+            role = connection.execute(text("""
+                SELECT role FROM operator_site_grants
+                WHERE operator_id = :operator_id AND site_id = :site_id FOR SHARE
+            """), params).scalar_one_or_none()
+            if role not in SITE_ROLES or "work.update" not in site_permissions(role):
+                raise FindingWorkError("finding_not_found", "finding not found")
+
     def _engine(self):
         from .database import get_engine
 
@@ -260,8 +294,17 @@ class SqlFindingWorkStore:
 
     # --------------------------------------------------------------- mutations
 
-    @staticmethod
-    def _finding_for_work(connection: Any, finding_id: str) -> dict[str, Any]:
+    def _finding_for_work(self, connection: Any, finding_id: str) -> dict[str, Any]:
+        if self._operator is not None:
+            self._authorize_work(connection)
+            row = connection.execute(text("""
+                SELECT finding_id, site_id, status FROM findings
+                WHERE finding_id = :finding_id AND site_id = :site_id FOR SHARE
+            """), {"finding_id": finding_id, "site_id": self._operator["site_id"]}).mappings().first()
+            if row is None:
+                raise FindingWorkError("finding_not_found", "finding not found")
+            return dict(row)
+
         # FOR KEY SHARE keeps the finding's identity stable for this
         # transaction without blocking evidence reconciliation's
         # non-key updates of finding status.
@@ -280,8 +323,8 @@ class SqlFindingWorkStore:
             raise FindingWorkError("finding_not_found", "finding not found")
         return dict(row)
 
-    @staticmethod
     def _lock_item(
+        self,
         connection: Any,
         finding_id: str,
         expected_revision: int,
@@ -300,6 +343,8 @@ class SqlFindingWorkStore:
         if row is None:
             raise FindingWorkError("not_found", "work item not found")
         item = dict(row)
+        if self._operator is not None and item["site_id"] != self._operator["site_id"]:
+            raise FindingWorkError("finding_not_found", "finding not found")
         if int(item["revision"]) != expected_revision:
             raise FindingWorkError(
                 "conflict",
@@ -307,8 +352,8 @@ class SqlFindingWorkStore:
             )
         return item
 
-    @staticmethod
     def _append_event(
+        self,
         connection: Any,
         *,
         item: dict[str, Any],
@@ -353,7 +398,7 @@ class SqlFindingWorkStore:
                 "reference_id": reference_id,
                 "note": note,
                 "finding_status": finding_status,
-                "principal": WORK_ACTOR_PRINCIPAL,
+                "principal": self._principal(),
                 "actor_label": actor,
                 "occurred_at": at,
             },
@@ -444,7 +489,7 @@ class SqlFindingWorkStore:
                     "site_id": finding["site_id"],
                     "owner_kind": owner_kind,
                     "owner_label": owner_label,
-                    "principal": WORK_ACTOR_PRINCIPAL,
+                    "principal": self._principal(),
                     "actor": actor,
                     "at": at,
                 },

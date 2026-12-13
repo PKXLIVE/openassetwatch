@@ -131,7 +131,12 @@ from .finding_contracts import (
 )
 from .finding_service import evaluate_findings, evaluate_site_best_effort
 from .finding_store import SqlFindingStore
+from .connector_contracts import ConnectorReceipt
+from .connector_store import CredentialRejected, ReceiptConflict, admit
 from .finding_work_contracts import (
+    OperatorWorkCreate,
+    OperatorWorkOwner,
+    OperatorWorkStatus,
     FindingWorkEventListResponse,
     FindingWorkItemCreateRequest,
     FindingWorkItemListResponse,
@@ -412,6 +417,7 @@ class BoundedRequestBodyMiddleware:
     """Enforce sensitive ingestion limits even for chunked request bodies."""
 
     LIMITS = {
+        "/api/v1/connectors/evidence": 8 << 10,
         "/api/v1/agents/enroll": 8 << 10,
         "/api/v1/agents/check-in": 16 << 10,
         "/api/v1/agents/inventory": 4 << 20,
@@ -426,6 +432,7 @@ class BoundedRequestBodyMiddleware:
         "/api/v1/admin/kev/evaluate": 8 << 10,
     }
     PREFIX_LIMITS = {
+        "/api/v1/sites/": 16 << 10,
         "/api/v1/admin/advisory-feed": 16 << 10,
         "/api/v1/admin/advisory-catalog": 16 << 10,
         "/api/v1/auth/": 16 << 10,
@@ -3465,6 +3472,61 @@ ASSET_IMPORTANCE_ERROR_STATUS = {"asset_not_found": 404, "not_found": 404, "conf
 SITE_ID_PATH_PATTERN = r"^[A-Za-z0-9._-]{1,128}$"
 
 
+def _operator_work(request: Request, site_id: str, finding_id: str, payload):
+    context = operator_site_post(request, "work.update", site_id)
+    store = SqlFindingWorkStore(operator_context=context)
+    operation = {
+        OperatorWorkCreate: store.create_work_item,
+        OperatorWorkOwner: store.change_owner,
+        OperatorWorkStatus: store.change_status,
+    }[type(payload)]
+    result = _finding_work_call(
+        lambda: operation(finding_id, actor=context["operator_id"],
+                          at=datetime.now(timezone.utc), **payload.model_dump()),
+        "failed to update work item",
+    )
+    operator_site_reconfirm(request, context, "work.update")
+    operator_site_done(context)
+    return result
+
+
+@app.post("/api/v1/sites/{site_id}/findings/{finding_id}/work-item",
+          response_model=FindingWorkItemResponse, status_code=201,
+          dependencies=[Depends(mark_protected_request)])
+def operator_work_create(
+    request: Request,
+    payload: OperatorWorkCreate,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    finding_id: str = ApiPath(..., pattern=FINDING_ID_PATH_PATTERN),
+):
+    return _operator_work(request, site_id, finding_id, payload)
+
+
+@app.post("/api/v1/sites/{site_id}/findings/{finding_id}/work-item/owner",
+          response_model=FindingWorkItemResponse, status_code=200,
+          dependencies=[Depends(mark_protected_request)])
+def operator_work_owner(
+    request: Request,
+    payload: OperatorWorkOwner,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    finding_id: str = ApiPath(..., pattern=FINDING_ID_PATH_PATTERN),
+):
+    return _operator_work(request, site_id, finding_id, payload)
+
+
+@app.post("/api/v1/sites/{site_id}/findings/{finding_id}/work-item/status",
+          response_model=FindingWorkItemResponse, status_code=200,
+          dependencies=[Depends(mark_protected_request)])
+def operator_work_status(
+    request: Request,
+    payload: OperatorWorkStatus,
+    site_id: str = ApiPath(..., pattern=SITE_ID_PATH_PATTERN),
+    finding_id: str = ApiPath(..., pattern=FINDING_ID_PATH_PATTERN),
+):
+    return _operator_work(request, site_id, finding_id, payload)
+
+
+
 def _require_asset_importance_token(admin_token: str | None) -> None:
     # Actor labels and reasons may name people, so importance fails closed for
     # reads as well as writes when no admin secret is configured.
@@ -5213,6 +5275,26 @@ def local_inventory_collection(
             else "transitional local inventory accepted as untrusted compatibility input"
         ),
     )
+
+
+@app.post("/api/v1/connectors/evidence", dependencies=[Depends(mark_protected_request)])
+def connector_evidence(payload: ConnectorReceipt, request: Request):
+    tokens = request.headers.getlist("X-OpenAssetWatch-Connector-Token")
+    if len(tokens) != 1 or any(key in request.headers for key in (
+        ADMIN_TOKEN_HEADER, COLLECTOR_TOKEN_HEADER, AGENT_CREDENTIAL_HEADER, "Authorization", "Cookie"
+    )):
+        raise HTTPException(status_code=401, detail="connector credential required")
+    try:
+        from . import database
+        with database.get_engine().begin() as connection:
+            inserted = admit(connection, tokens[0], payload)
+    except CredentialRejected as exc:
+        raise HTTPException(status_code=401, detail="connector credential required") from exc
+    except ReceiptConflict as exc:
+        raise HTTPException(status_code=409, detail="receipt conflict") from exc
+    except SQLAlchemyError as exc:
+        raise HTTPException(status_code=503, detail="connector evidence unavailable") from exc
+    return {"receipt_id": payload.receipt_id, "stored": inserted}
 
 
 @app.post("/api/v1/observations/batches", response_model=ObservationBatchResponse)
