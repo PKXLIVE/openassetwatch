@@ -13,6 +13,14 @@ import (
 )
 
 func runServiceRuntime(options agentsupervisor.Options, cycle agentsupervisor.CycleFunc, _ io.Writer, stderr io.Writer) int {
+	if options.ScheduledHeartbeat {
+		var err error
+		cycle, err = newScheduledService(options)
+		if err != nil {
+			stderr.Write([]byte("scheduled service configuration rejected\n"))
+			return 1
+		}
+	}
 	isService, err := svc.IsWindowsService()
 	if err != nil || !isService {
 		return runForegroundServiceRuntime(options, cycle, stderr)

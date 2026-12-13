@@ -31,10 +31,16 @@ var sensitivePattern = regexp.MustCompile(`(?i)(authorization|credential|passwor
 type CycleFunc func(context.Context) CycleResult
 
 type CycleResult struct {
-	OK                bool
-	ErrorCategory     string
-	ErrorMessage      string
-	LastInventoryPath string
+	// NoWork reports a schedule inspection, not a delivery attempt.
+	NoWork                     bool
+	PriorAttempt, PriorSuccess time.Time
+	PriorFailures              int
+	NextRun                    time.Time
+	Halt                       bool
+	OK                         bool
+	ErrorCategory              string
+	ErrorMessage               string
+	LastInventoryPath          string
 }
 
 type Logger interface {
@@ -44,23 +50,25 @@ type Logger interface {
 }
 
 type Options struct {
-	ConfigPath       string
-	IdentityPath     string
-	OutputDir        string
-	StatusPath       string
-	InitialDelay     time.Duration
-	SuccessInterval  time.Duration
-	RetryBase        time.Duration
-	MaxRetryDelay    time.Duration
-	Jitter           time.Duration
-	ShutdownTimeout  time.Duration
-	Now              func() time.Time
-	NewTimer         func(time.Duration) Timer
-	RandomInt63n     func(int64) int64
-	ProcessID        int
-	AgentVersion     string
-	ServiceName      string
-	ServiceStartTime time.Time
+	ScheduledHeartbeat bool
+	SoftwareAsset      string
+	ConfigPath         string
+	IdentityPath       string
+	OutputDir          string
+	StatusPath         string
+	InitialDelay       time.Duration
+	SuccessInterval    time.Duration
+	RetryBase          time.Duration
+	MaxRetryDelay      time.Duration
+	Jitter             time.Duration
+	ShutdownTimeout    time.Duration
+	Now                func() time.Time
+	NewTimer           func(time.Duration) Timer
+	RandomInt63n       func(int64) int64
+	ProcessID          int
+	AgentVersion       string
+	ServiceName        string
+	ServiceStartTime   time.Time
 }
 
 type Timer interface {
@@ -208,7 +216,12 @@ func (supervisor *Supervisor) Run(ctx context.Context) error {
 
 		errorCategory := ""
 		errorMessage := ""
-		if result.OK {
+		if result.NoWork {
+			lastAttempt, lastSuccess = result.PriorAttempt, result.PriorSuccess
+			consecutiveFailures = result.PriorFailures
+			errorCategory = sanitize(result.ErrorCategory)
+			lastErrorCategory, lastErrorMessage = errorCategory, ""
+		} else if result.OK {
 			consecutiveFailures = 0
 			lastErrorCategory = ""
 			lastErrorMessage = ""
@@ -226,7 +239,16 @@ func (supervisor *Supervisor) Run(ctx context.Context) error {
 			supervisor.logWarn("agent cycle degraded: " + errorCategory)
 		}
 
+		if result.Halt {
+			if err := supervisor.stop(ctx, consecutiveFailures, lastAttempt, lastSuccess, lastInventoryPath, errorCategory, errorMessage); err != nil {
+				return err
+			}
+			return errors.New("scheduled operation requires operator recovery")
+		}
 		delay = NextDelay(result.OK, consecutiveFailures, supervisor.options)
+		if !result.NextRun.IsZero() {
+			delay = max(0, result.NextRun.Sub(supervisor.options.Now().UTC()))
+		}
 		next := supervisor.options.Now().UTC().Add(delay)
 		_ = supervisor.writeStatus(Status{
 			ServiceState:            StateRunning,
@@ -364,6 +386,9 @@ func WriteStatusAtomic(path string, status Status) error {
 	}
 	status.ErrorCategory = sanitize(status.ErrorCategory)
 	status.ErrorMessage = sanitize(status.ErrorMessage)
+	return writeAtomicJSON(path, status)
+}
+func writeAtomicJSON(path string, status any) error {
 	data, err := json.MarshalIndent(status, "", "  ")
 	if err != nil {
 		return err
