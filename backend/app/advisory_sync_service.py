@@ -206,6 +206,8 @@ class AdvisorySyncService:
 
     def request_sync(self, *, source_id: str, requested_by: str) -> dict[str, Any]:
         source = self.registry.source(source_id)
+        if source.retrieval_mode == "local-only":
+            raise AdvisorySyncError("local-only", "this source accepts signed local bundles only")
         return self.store.create_run(
             source_id=source.source_id,
             requested_by=requested_by,
@@ -239,6 +241,8 @@ class AdvisorySyncService:
         if run["request_mode"] != "remote-sync":
             raise AdvisorySyncError("request-mode-invalid", "run is not a remote synchronization request")
         source = self.registry.source(str(run["source_id"]))
+        if source.retrieval_mode == "local-only":
+            raise AdvisorySyncError("local-only", "this source accepts signed local bundles only")
         started = self.clock()
         run_directory: Path | None = None
         try:

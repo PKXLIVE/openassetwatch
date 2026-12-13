@@ -174,7 +174,7 @@ class FeedSource(_StrictModel):
         pattern=r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.-]+)?$",
         max_length=80,
     )
-    retrieval_mode: Literal["direct-bundle", "signed-mirror-index"] = "direct-bundle"
+    retrieval_mode: Literal["direct-bundle", "signed-mirror-index", "local-only"] = "direct-bundle"
     endpoint: FeedEndpoint | None = None
     mirror: MirrorEndpoint | None = None
     expected_manifest_schema: Literal["oaw.advisory-bundle.manifest.v1"]
@@ -239,7 +239,14 @@ class FeedSource(_StrictModel):
         if self.expected_payload_schema != expected_schema:
             raise ValueError("adapter type and expected payload schema disagree")
         required_types = {"manifest", "signature", "payload"}
-        if self.retrieval_mode == "direct-bundle":
+        if self.retrieval_mode == "local-only":
+            if self.endpoint is not None or self.mirror is not None:
+                raise ValueError("local bundles cannot declare a network endpoint")
+            if self.expected_index_schema is not None or self.minimum_supported_openassetwatch_version is not None:
+                raise ValueError("local bundles cannot declare mirror metadata")
+            if set(self.expected_content_types) != required_types:
+                raise ValueError("local content types must cover manifest, signature, and payload")
+        elif self.retrieval_mode == "direct-bundle":
             if self.endpoint is None or self.mirror is not None:
                 raise ValueError("direct bundle sources require only an exact bundle endpoint")
             if self.expected_index_schema is not None or self.minimum_supported_openassetwatch_version is not None:

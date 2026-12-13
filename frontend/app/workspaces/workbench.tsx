@@ -1,5 +1,6 @@
 "use client";
 
+import { SoftwareEvidence } from "./software-evidence";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useState } from "react";
@@ -314,6 +315,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
     </>}
     {available && assetSelection !== undefined && !detail && unavailableAsset}
     {available && <>
+      {page.id === "software" && <p className="muted">{visible.filter(row => row.cells.freshness === "fresh").length} of {visible.length} shown observations are fresh. Open a component to check advisory coverage.</p>}
       <div className="workspace-controls workspace-actions">
         <p className="muted" role="status">
           {total.toLocaleString()} {total === 1 ? "record" : "records"}{read.paged ? " in scope" : ""} · {visible.length.toLocaleString()} shown
@@ -367,6 +369,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
           ? <Link className="text-link" href={assetLink} scroll={false}>Open shareable details</Link>
           : "Copy the asset URL from the address bar."}</p>}
       </div>}
+      {page.id === "software" && <SoftwareEvidence key={JSON.stringify([requestKey, detail.id])} scope={scope} rows={visible} selected={detail} />}
       {detail.review && <EvidenceReview review={detail.review} />}
       {page.id === "metrics" && <MetricReading row={detail} scope={scope} />}
       {["findings", "prioritization", "work-items", "verification"].includes(page.id) &&
