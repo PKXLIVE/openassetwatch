@@ -77,6 +77,7 @@ SITE_SCOPED = {
     "/api/v1/risk/sites/{site_id}": "findings.read",
     "/api/v1/vulnerabilities": "findings.read",
     "/api/v1/vulnerabilities/advisories/{advisory_id}": "findings.read",
+    "/api/v1/vulnerabilities/coverage": "findings.read",
     "/api/v1/vulnerabilities/evaluation-obligations": "findings.read",
     "/api/v1/decisions/findings": "decisions.read",
     "/api/v1/critical-exposures": "decisions.read",
@@ -218,6 +219,7 @@ def sample(path: str, name: str) -> str:
 # caller is refused before validation): their sample names it explicitly.
 AUTHORIZED_REQUIRED_QUERY = {
     "/api/v1/hub/sensors": ("site_id",),
+    "/api/v1/vulnerabilities/coverage": ("site_id",),
     "/api/v1/vulnerabilities/evaluation-obligations": ("site_id",),
 }
 

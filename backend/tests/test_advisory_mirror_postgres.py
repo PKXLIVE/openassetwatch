@@ -48,7 +48,6 @@ from demo_osv_pypi_publisher import (  # noqa: E402
     KEY_ENV,
     KEY_ID,
     SYNTHETIC_DEMO_POLICY,
-    _Evaluation,
     _write_fixture,
     build_local_verification_registry,
 )
@@ -127,21 +126,11 @@ class AdvisoryMirrorPostgresIntegrationTests(unittest.TestCase):
             server.mirror_root = mirror  # type: ignore[attr-defined]
             thread = threading.Thread(target=server.serve_forever, daemon=True)
             thread.start()
-            counter = {"value": 0}
-
-            def evaluator(**kwargs):
-                counter["value"] += 1
-                return _Evaluation(
-                    "vrun_" + f"{counter['value']:032d}",
-                    len(kwargs.get("advisory_rows", [])),
-                )
-
             service = AdvisorySyncService(
                 registry=registry,
                 store=SqlAdvisorySyncStore(),
                 downloader=_LoopbackMirrorDownloader(server.server_address[1]),
                 staging=PrivateStagingArea((root / "private-staging").absolute()),
-                evaluator=evaluator,
                 advisory_store=SqlAdvisoryStore(),
                 now=lambda: NOW,
             )
@@ -154,6 +143,11 @@ class AdvisoryMirrorPostgresIntegrationTests(unittest.TestCase):
                 activated = service.activate(requested["run_id"], actor="postgres-test")
                 self.assertEqual(activated["reevaluation"]["status"], "completed")
 
+                from app.database import get_engine
+                from app.source_attempts import active_sources
+                with get_engine().connect() as connection:
+                    self.assertIn(source.source_id, active_sources(connection))
+                self.assertIn("coverage_run_id", activated["reevaluation"]["details"])
                 restarted_store = SqlAdvisorySyncStore()
                 status = restarted_store.source_status(source.source_id)
                 self.assertEqual(status["active_catalog"]["catalog_sequence"], 1)

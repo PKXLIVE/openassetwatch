@@ -73,7 +73,8 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
+        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+        self.assertEqual(migrations[16].name, "vulnerability_source_attempts")
         self.assertEqual(migrations[11].name, "revision_coherence")
         self.assertEqual(
             migrations[11].checksum,
@@ -597,6 +598,17 @@ class MigrationDiscoveryTests(unittest.TestCase):
             self.assertFalse(_unsafe_posix_write_permissions(Path("migration.sql"), 0o666))
 
         self.assertFalse(_unsafe_posix_write_permissions(Path("migration.sql"), 0o644))
+
+    def test_source_attempt_reason_check_matches_flat_postgres_rendering(self) -> None:
+        checks = schema_contract(discover_migrations()[:17]).check_constraints["vulnerability_source_attempts"]
+        rendered = (
+            "outcome = 'evaluated'::text AND reason_code = 'compared'::text OR "
+            "outcome = 'evaluated'::text AND reason_code = 'no-candidate'::text OR "
+            "outcome = 'inconclusive'::text AND reason_code = 'insufficient-evidence'::text OR "
+            "outcome = 'failed'::text AND reason_code = 'evaluation-failed'::text"
+        )
+        self.assertIn(_normalize_sql_fragment(rendered), checks)
+        self.assertNotIn(_normalize_sql_fragment(rendered.replace(" AND ", " OR ", 1)), checks)
 
     def test_check_normalization_preserves_boolean_grouping(self) -> None:
         expected = _normalize_sql_fragment("a OR (b AND c)")

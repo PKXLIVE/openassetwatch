@@ -45,6 +45,226 @@ class EvaluationRecoveryPostgresTests(OperatorAccessPostgresTests):
 
         self.clock_offset += timedelta(seconds=seconds)
 
+    def _coverage_catalog(self, *, other=False):
+        # Disposable fixture mirrors the retained metadata after signed import.
+        advisory = self.lifecycle_advisory(self.LIFECYCLE_A, name="other-package" if other else None)
+        self.lifecycle_sites("site-a", "site-b", advisories=(
+            self.lifecycle_advisory(self.LIFECYCLE_B, name="unrelated-control"),))
+        self.import_lifecycle_catalog(advisory)
+        with self.database_engine.begin() as db:
+            db.exec_driver_sql("""
+                INSERT INTO advisory_feed_runs (run_id,source_id,request_mode,state,requested_by,created_at)
+                VALUES ('feed','fixture','local-reviewed-bundle','activated','fixture',now());
+                INSERT INTO advisory_feed_catalogs
+                  (catalog_id,run_id,source_id,catalog_version,catalog_sequence,manifest_digest,
+                   payload_digest,catalog_checksum,publisher_key_id,license_identifier,attribution,
+                   provenance_json,manifest_created_at,manifest_expires_at,manifest_bytes,
+                   signature_bytes,payload_bytes,catalog_bytes,preview_json,active,activation_count,
+                   first_activated_at,last_activated_at,retained_at)
+                SELECT 'catalog','feed','fixture',catalog_version,1,repeat('a',64),repeat('b',64),
+                       checksum,'fixture','fixture','fixture','{}',now()-interval '1 hour',
+                       now()+interval '1 day','','','','','{}',true,1,now(),now(),now()
+                FROM advisory_catalog_imports WHERE source='OpenAssetWatch Controlled Fixture'
+                AND import_id IN (SELECT catalog_import_id FROM advisories WHERE current);
+                INSERT INTO advisory_catalog_activations
+                  (activation_id,action,source_id,catalog_id,requested_by,created_at)
+                VALUES ('activation','activate','fixture','catalog','fixture',now());
+            """)
+
+    def test_coverage_no_candidate_is_accounted_and_isolated(self):
+        from app.vulnerability_service import evaluate_vulnerabilities
+        self._coverage_catalog(other=True)
+        admin = self.admin()
+        _, viewer = self.ready_operator(admin, "coverage-reader", site="site-a", role="viewer")
+        route = "/vulnerabilities/coverage?site_id="
+        self.assertRefused(viewer.call("GET", route + "site-b"), 404, None)
+        self.assertEqual(admin.call("GET", route + "site-a").body["fully_assessed_components"], 0)
+        run = evaluate_vulnerabilities(trigger_type="fixture", site_id="site-a")
+        self.assertEqual(run.candidate_count, 0)
+        page = viewer.call("GET", route + "site-a")
+        self.assertEqual(page.status, 200, page.body)
+        self.assertEqual(page.body["fully_assessed_components"], 1)
+        self.assertEqual(page.body["details"][0]["attempt_reason"], "no-candidate")
+        self.assertEqual(admin.call("GET", route + "site-b").body["fully_assessed_components"], 0)
+        from sqlalchemy.exc import IntegrityError
+        with self.database_engine.begin() as db:
+            with self.assertRaises(IntegrityError), db.begin_nested():
+                db.exec_driver_sql("INSERT INTO vulnerability_source_attempts SELECT * FROM vulnerability_source_attempts")
+            with self.assertRaises(IntegrityError), db.begin_nested():
+                db.exec_driver_sql("UPDATE vulnerability_source_attempts SET run_id='absent'")
+            db.exec_driver_sql("UPDATE asset_components SET normalized_version='2.0' WHERE site_id='site-a'")
+        self.assertEqual(viewer.call("GET", route + "site-a").body["fully_assessed_components"], 0)
+
+    def test_coverage_empty_replacement_preserves_source(self):
+        from app.vulnerability_service import evaluate_vulnerabilities
+        self._coverage_catalog()
+        self.import_lifecycle_catalog()
+        with self.database_engine.begin() as db:
+            db.exec_driver_sql("""
+                UPDATE advisory_feed_catalogs SET active=false;
+                INSERT INTO advisory_feed_runs (run_id,source_id,request_mode,state,requested_by,created_at)
+                VALUES ('empty','fixture','local-reviewed-bundle','activated','fixture',now());
+                INSERT INTO advisory_feed_catalogs
+                  (catalog_id,run_id,source_id,catalog_version,catalog_sequence,manifest_digest,
+                   payload_digest,catalog_checksum,publisher_key_id,license_identifier,attribution,
+                   provenance_json,manifest_created_at,manifest_expires_at,manifest_bytes,
+                   signature_bytes,payload_bytes,catalog_bytes,preview_json,active,activation_count,
+                   first_activated_at,last_activated_at,retained_at)
+                SELECT 'empty','empty','fixture',catalog_version,2,repeat('c',64),repeat('d',64),
+                       checksum,'fixture','fixture','fixture','{}',now()-interval '1 hour',
+                       now()+interval '1 day','','','','','{}',true,1,now(),now(),now()
+                FROM advisory_catalog_imports WHERE advisory_count=0 AND source='OpenAssetWatch Controlled Fixture';
+                INSERT INTO advisory_catalog_activations
+                  (activation_id,action,source_id,catalog_id,requested_by,created_at)
+                VALUES ('empty','activate','fixture','empty','fixture',now());
+            """)
+        evaluate_vulnerabilities(trigger_type="source-coverage", coverage_activation="empty")
+        report = self.admin().call("GET", "/vulnerabilities/coverage?site_id=site-a").body
+        self.assertEqual(report["by_source"][0]["activation_id"], "empty")
+        self.assertEqual(report["by_source"][0]["scope"], "no-current-advisories")
+        self.assertEqual(report["totals"]["assessed"], 0)
+
+    def test_coverage_activation_does_not_mutate_findings(self):
+        from app.vulnerability_service import evaluate_vulnerabilities
+        self._coverage_catalog()
+        before = self.rows("SELECT * FROM findings ORDER BY finding_id")
+        evaluate_vulnerabilities(trigger_type="source-coverage", coverage_activation="activation")
+        self.assertEqual(before, self.rows("SELECT * FROM findings ORDER BY finding_id"))
+        self.assertEqual(len(self.rows("SELECT * FROM vulnerability_source_attempts")), 2)
+        with self.database_engine.begin() as db:
+            db.exec_driver_sql("""
+                UPDATE advisory_feed_catalogs SET last_activated_at=now(), activation_count=2;
+                INSERT INTO advisory_catalog_activations
+                  (activation_id, action, source_id, catalog_id, requested_by, created_at)
+                VALUES ('second', 'rollback','fixture','catalog','fixture',now());
+            """)
+        admin = self.admin()
+        response = admin.call("GET", "/vulnerabilities/coverage?site_id=site-a")
+        self.assertEqual(response.body["fully_assessed_components"], 0)
+
+    def test_retry_is_bound_to_one_catalog_and_does_not_starve_other_sites(self):
+        from datetime import datetime, timezone
+
+        from app import vulnerability_service as service
+        from app.source_attempts import recover_source_attempts
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        from app.advisory_catalog import parse_catalog_bytes
+        from app.advisory_store import SqlAdvisoryStore
+
+        self._coverage_catalog()
+        catalog, checksum = parse_catalog_bytes(json.dumps({
+            "schema_version": "oaw.advisory-catalog.v1", "catalog_version": "controlled-second-1",
+            "source": {"name": "OpenAssetWatch Second Fixture", "version": "2026.1", "license": "Apache-2.0",
+                       "provenance": "Controlled synthetic records for lifecycle tests; not real advisories."},
+            "generated_at": "2026-12-01T00:00:00Z", "advisories": [self.lifecycle_advisory("OAW-SYNTHETIC-2099-0103")]}).encode("utf-8"))
+        SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=datetime.now(timezone.utc))
+        with self.database_engine.begin() as db:
+            db.exec_driver_sql("""
+                INSERT INTO advisory_feed_runs (run_id,source_id,request_mode,state,requested_by,created_at)
+                VALUES ('extra','second','local-reviewed-bundle','activated','fixture',now());
+                INSERT INTO advisory_feed_catalogs
+                  (catalog_id,run_id,source_id,catalog_version,catalog_sequence,manifest_digest,
+                   payload_digest,catalog_checksum,publisher_key_id,license_identifier,attribution,
+                   provenance_json,manifest_created_at,manifest_expires_at,manifest_bytes,
+                   signature_bytes,payload_bytes,catalog_bytes,preview_json,active,activation_count,
+                   first_activated_at,last_activated_at,retained_at)
+                SELECT 'extra','extra','second',catalog_version,1,repeat('c',64),repeat('d',64),
+                       checksum,'fixture','fixture','fixture','{}',now()-interval '1 hour',
+                       now()+interval '1 day','','','','','{}',true,1,now(),now(),now()
+                FROM advisory_catalog_imports WHERE source='OpenAssetWatch Second Fixture';
+                INSERT INTO advisory_catalog_activations
+                  (activation_id,action,source_id,catalog_id,requested_by,created_at)
+                VALUES ('extra','activate','second','extra','fixture',now());
+            """)
+        # Seed both prior matches without attesting source coverage.
+        service.evaluate_vulnerabilities(trigger_type="fixture", site_id="site-a", product_mappings=None)
+        self.assertEqual(len(self.rows("SELECT DISTINCT advisory_id FROM vulnerability_matches "
+                                       "WHERE site_id='site-a'")), 2)
+        with patch.object(service, "match_component", side_effect=RuntimeError("controlled")):
+            for site, activation in (("site-a", "extra"), ("site-a", "activation"), ("site-b", "activation")):
+                with self.assertRaises(RuntimeError):
+                    service.evaluate_vulnerabilities(
+                        trigger_type="fixture", site_id=site, coverage_activation=activation)
+        self.advance(3600)
+        match = service.match_component
+
+        calls = []
+
+        def fail_first(row, entry, **kwargs):
+            calls.append((row["site_id"], entry["source_record_id"]))
+            if entry["source_record_id"] == "OAW-SYNTHETIC-2099-0103":
+                raise RuntimeError("controlled")
+            return match(row, entry, **kwargs)
+
+        with (patch.object(service, "match_component", side_effect=fail_first),
+              patch.object(service, "MAX_RECONCILIATION_ADVISORIES", 1),
+              patch.object(service, "MAX_EVALUATION_ADVISORY_ROWS", 1)):
+            with self.assertRaises(RuntimeError):
+                recover_source_attempts(SqlVulnerabilityStore())
+        self.assertEqual(calls, [("site-a", "OAW-SYNTHETIC-2099-0103"),
+                                 ("site-a", self.LIFECYCLE_A), ("site-b", self.LIFECYCLE_A)])
+        rows = self.rows("SELECT site_id, activation_id, outcome FROM vulnerability_source_attempts")
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(sum(r["activation_id"] == "extra" and r["outcome"] == "failed" for r in rows), 2)
+        self.assertIn({"site_id": "site-a", "activation_id": "activation", "outcome": "evaluated"}, rows)
+        self.assertIn({"site_id": "site-b", "activation_id": "activation", "outcome": "evaluated"}, rows)
+
+    def test_coverage_retries_serialize_and_exhaust(self):
+        from app.finding_obligations import MAX_AUTOMATIC_ATTEMPTS
+        from app.source_attempts import recover_source_attempts
+        from app.vulnerability_service import evaluate_vulnerabilities
+        from app.vulnerability_store import SqlVulnerabilityStore
+        self._coverage_catalog()
+        store = SqlVulnerabilityStore()
+        with patch("app.vulnerability_service.match_component", side_effect=RuntimeError("controlled")):
+            with self.assertRaises(RuntimeError):
+                evaluate_vulnerabilities(trigger_type="fixture", site_id="site-a")
+            self.advance(3600)
+            with self.database_engine.begin() as db:
+                db.exec_driver_sql("SELECT pg_advisory_xact_lock(hashtext('openassetwatch-source-retry')::bigint)")
+                self.assertEqual(recover_source_attempts(store), 0)
+            for _ in range(MAX_AUTOMATIC_ATTEMPTS - 1):
+                with self.assertRaises(RuntimeError):
+                    recover_source_attempts(store)
+            self.assertEqual(recover_source_attempts(store), 0)
+        report = self.admin().call("GET", "/vulnerabilities/coverage?site_id=site-a").body
+        self.assertEqual(report["source_recovery"], {"pending": 0, "exhausted": 1})
+        evaluate_vulnerabilities(trigger_type="admin-request", site_id="site-a")
+        report = self.admin().call("GET", "/vulnerabilities/coverage?site_id=site-a").body
+        self.assertEqual(report["source_recovery"]["exhausted"], 0)
+
+    def test_coverage_failure_recovery_and_withdrawal(self):
+        from app.vulnerability_service import evaluate_vulnerabilities
+        self._coverage_catalog()
+        admin = self.admin()
+        route = "/vulnerabilities/coverage?site_id=site-a"
+        with patch("app.vulnerability_service.match_component", side_effect=RuntimeError("private fixture")):
+            with self.assertRaises(RuntimeError):
+                evaluate_vulnerabilities(trigger_type="fixture", site_id="site-a")
+        page = admin.call("GET", route)
+        self.assertEqual(page.body["totals"]["failed"], 1)
+        self.assertNotIn("private fixture", str(page.body))
+        from app.source_attempts import recover_source_attempts
+        from app.vulnerability_store import SqlVulnerabilityStore
+        self.assertEqual(page.body["source_recovery"]["pending"], 1)
+        self.assertFalse(self.rows("SELECT * FROM vulnerability_matches WHERE site_id='site-a'"))
+        store = SqlVulnerabilityStore()
+        self.assertEqual(recover_source_attempts(store), 0)
+        self.advance(3600)
+        self.assertEqual(recover_source_attempts(store), 1)
+        recovered = self.pair_state("site-a", self.LIFECYCLE_A)
+        self.assertTrue(recovered["finding"])
+        self.assertTrue(recovered["evidence"])
+        self.assertEqual(recover_source_attempts(store), 0)
+        self.assertEqual(admin.call("GET", route).body["fully_assessed_components"], 1)
+        with self.database_engine.begin() as db:
+            db.exec_driver_sql("UPDATE advisories SET withdrawn_at=now()")
+        withdrawn = admin.call("GET", route).body
+        self.assertEqual(withdrawn["by_source"][0]["scope"], "no-current-advisories")
+        self.assertEqual(withdrawn["totals"]["assessed"], 0)
+        self.assertEqual(withdrawn["totals"]["unsupported"], 0)
+
     def failing_obligation(self) -> Any:
         """A completed run whose pair changed and whose finding evaluation failed once."""
 
@@ -931,7 +1151,7 @@ class EvaluationRecoveryPostgresTests(OperatorAccessPostgresTests):
                 connection.execute(text("DROP TABLE finding_obligation_events"))
             # Restart: the upgrade completes and a rerun changes nothing.
             upgraded = migrate_database_schema(engine, migrations=migrations)
-            self.assertEqual(upgraded.current_version, 16)
+            self.assertEqual(upgraded.current_version, 17)
             self.assertEqual(migrate_database_schema(engine, migrations=migrations), upgraded)
             with engine.connect() as connection:
                 units = [dict(row) for row in connection.execute(text(

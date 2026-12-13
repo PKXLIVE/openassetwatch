@@ -737,6 +737,13 @@ class AdvisorySyncService:
                     "affected_count": 0,
                     "changed_count": 0,
                 }
+            if self.evaluator is evaluate_vulnerabilities and type(self.advisory_store) is SqlAdvisoryStore:
+                # Partial change lists cannot prove a full source search.
+                coverage = self.evaluator(
+                    trigger_type="source-coverage", requested_by=actor,
+                    coverage_activation=activation_id, update_findings=False,
+                )
+                details["coverage_run_id"] = coverage.run_id
             self.store.mark_reevaluation(
                 activation_id,
                 status="completed",
