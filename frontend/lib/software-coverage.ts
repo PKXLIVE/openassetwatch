@@ -4,6 +4,24 @@ type Item = Record<string, unknown>;
 const object = (x: unknown): x is Item => !!x && typeof x === "object" && !Array.isArray(x);
 const text = (x: unknown): x is string => typeof x === "string" && x.trim().length > 0;
 
+export function evaluationSummary(data: unknown, site: string) {
+  if (!site || !object(data) || data.site_id !== site || !object(data.coverage) || !object(data.outstanding))
+    throw Error("Invalid site evaluation summary");
+  const total = data.outstanding_total;
+  const counts = data.outstanding;
+  const states = ["pending", "running", "failed", "stopped", "exhausted"];
+  const values = states.map(k => counts[k]);
+  if (typeof total !== "number" || !Number.isSafeInteger(total) || total < 0 ||
+      !values.every((n): n is number => typeof n === "number" && Number.isSafeInteger(n) && n >= 0) ||
+      values.reduce((n, value) => n + value, 0) !== total) throw Error("Invalid outstanding counts");
+  const { state, reason } = data.coverage;
+  if (state === "complete" && reason === "newest-obligation-settled" && total === 0)
+    return { site, label: "Latest finding evaluation settled. This does not establish advisory coverage for every product." };
+  if (state === "incomplete" && total > 0)
+    return { site, label: `Finding evaluation incomplete. Outstanding units ${total}. Failed, stopped or exhausted ${values[2]+values[3]+values[4]}.` };
+  return { site, label: "Finding evaluation status unknown." };
+}
+
 export function scopedPage(body: unknown, site: string, id: "match_id" | "finding_id" | "work_item_id") {
   if (!site || !object(body) || !Array.isArray(body.items) || body.items.length > workspaceLimit ||
       !Number.isSafeInteger(body.total) || Number(body.total) < body.items.length ||

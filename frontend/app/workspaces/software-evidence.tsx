@@ -10,6 +10,7 @@ import { AdvisorLauncher } from "../advisor-launcher";
 type Page = ReturnType<typeof scopedPage>;
 export function SoftwareEvidence({ scope, rows, selected }: { scope: Scope; rows: WorkspaceRow[]; selected?: WorkspaceRow }) {
   const { site } = scope;
+  const [evaluation, setEvaluation] = useState<{site: string; label: string}>();
   const [matches, setMatches] = useState<Page | null>();
   const [findings, setFindings] = useState<Page | null>();
   const [decisions, setDecisions] = useState<Page | null>();
@@ -17,6 +18,16 @@ export function SoftwareEvidence({ scope, rows, selected }: { scope: Scope; rows
   useEffect(() => {
     if (!site) return;
     const controller = new AbortController();
+    void fetch("/api/dashboard/evaluation-summary?" + new URLSearchParams({ site }), {
+      cache: "no-store", signal: controller.signal,
+    }).then(async res => {
+      if (!res.ok) throw Error("Unavailable");
+      const summary = await res.json();
+      if (summary?.site !== site || typeof summary.label !== "string") throw Error("Invalid scope");
+      if (!controller.signal.aborted) setEvaluation(summary);
+    }).catch(() => {
+      if (!controller.signal.aborted) setEvaluation({ site, label: "Finding evaluation status unavailable." });
+    });
     async function read(source: string, id: "match_id" | "finding_id" | "work_item_id") {
       const res = await fetch("/api/dashboard/" + source + "?" + new URLSearchParams({ site, offset: "0" }),
         { cache: "no-store", signal: controller.signal });
@@ -46,6 +57,7 @@ export function SoftwareEvidence({ scope, rows, selected }: { scope: Scope; rows
   const covered = rows.filter(row => assessments(row, matches.items).length).length;
   const linked = selected ? assessments(selected, matches.items) : [];
   return <section aria-label="Advisory coverage">
+    <p>Site {site} · {evaluation?.site === site ? evaluation.label : "Checking finding evaluation status…"}</p>
     <p role="status">{covered} of {rows.length} shown components have recorded decisions in the loaded matches.{" "}
       {matches.partial && "Only the first page of matches is included. "}Missing decisions do not establish safety.</p>
     {selected && <h3>{selected.title} · {selected.cells.version || "Version unknown"}</h3>}
@@ -68,6 +80,7 @@ export function SoftwareEvidence({ scope, rows, selected }: { scope: Scope; rows
             progress.action ?? "No current decision on this page"}</p>
           <p>Remediation · {work === undefined ? "Loading" : work === null ? "Unavailable" :
             progress.remediation.join(", ") || "No linked work on this page"}</p>
+          <Verification key={JSON.stringify([site, link.id])} site={site} finding={link.id} />
           {(decisions?.partial || work?.partial) && <p>Only the first page of each workflow is included.</p>}
         </div>; })}
       </article>;
@@ -76,4 +89,39 @@ export function SoftwareEvidence({ scope, rows, selected }: { scope: Scope; rows
     <Link prefetch={false} href={workspaceHref(scope, "exposure", "prioritization")}>Site priorities</Link>{" · "}
     <Link prefetch={false} href={workspaceHref(scope, "work", "work-items")}>Site remediation</Link>
   </section>;
+}
+
+function Verification({ site, finding }: { site: string; finding: string }) {
+  const [revision, setRevision] = useState(0);
+  const [result, setResult] = useState<{
+    state: string; freshness: string; completeness: string; recommendation: string; evidence: string;
+  } | null>();
+  useEffect(() => {
+    if (!revision) return;
+    const controller = new AbortController();
+    void fetch("/api/dashboard/finding-verification?" + new URLSearchParams({ site, finding }), {
+      cache: "no-store", signal: controller.signal,
+    }).then(async response => {
+      if (!response.ok) throw Error("Unavailable");
+      const data = await response.json();
+      if (data?.site !== site || data.finding !== finding) throw Error("Invalid scope");
+      if (!controller.signal.aborted) setResult(data);
+    }).catch(() => { if (!controller.signal.aborted) setResult(null); });
+    return () => controller.abort();
+  }, [site, finding, revision]);
+  const loading = revision > 0 && result === undefined;
+  return <>
+    <button type="button" disabled={loading} onClick={() => {
+      setResult(undefined);
+      setRevision(n => n + 1);
+    }}>{loading ? "Checking evidence…" : "Check remediation evidence"}</button>
+    <div role="status">
+      {result === null && <p>Verification unavailable for this finding.</p>}
+      {result && <>
+        <p>Verification · {result.state} · Evidence {result.freshness} · Collection {result.completeness}</p>
+        <p>{result.recommendation}</p>
+        <p>Evidence needed · {result.evidence}</p>
+      </>}
+    </div>
+  </>;
 }
