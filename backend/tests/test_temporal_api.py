@@ -17,10 +17,19 @@ from app.main import (
     api_temporal_signals,
 )
 from app.temporal_projection import TemporalProjectionError, TemporalSiteNotFound
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import held_route_body, held_route_refusal, operator_request, operator_session
 
 
 START = datetime(2026, 8, 1, tzinfo=timezone.utc)
 END = datetime(2026, 8, 31, tzinfo=timezone.utc)
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
+    # Held reads refuse every session; these tests exercise their retained bodies.
+    unittest.enterModuleContext(held_route_body())
 
 
 class TemporalApiTests(unittest.TestCase):
@@ -32,48 +41,52 @@ class TemporalApiTests(unittest.TestCase):
         environment.start()
         self.addCleanup(environment.stop)
 
-    def test_registry_and_series_require_configured_admin_authentication(self) -> None:
+    def test_registry_and_series_are_held_for_every_session(self) -> None:
         calls = (
-            lambda: api_temporal_metrics(admin_token=None),
-            lambda: api_temporal_signals(
+            lambda request: api_temporal_metrics(request=request),
+            lambda request: api_temporal_signals(
                 metric_key="site.assets.new.count",
                 site_id="site-a",
                 start=START,
                 end=END,
                 granularity="daily",
                 asset_id=None,
-                admin_token=None,
+                request=request,
             ),
-            lambda: api_temporal_expectation(
+            lambda request: api_temporal_expectation(
                 metric_key="site.assets.new.count",
                 site_id="site-a",
                 target_start=END,
                 granularity="daily",
                 asset_id=None,
-                admin_token=None,
+                request=request,
             ),
-            lambda: api_temporal_deviation_assessment(
+            lambda request: api_temporal_deviation_assessment(
                 metric_key="site.assets.new.count",
                 site_id="site-a",
                 target_start=END,
                 granularity="daily",
                 asset_id=None,
-                admin_token=None,
+                request=request,
             ),
         )
-        for call in calls:
-            with self.subTest(call=call):
-                with self.assertRaises(HTTPException) as raised:
-                    call()
-                self.assertEqual(raised.exception.status_code, 401)
-
-        with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": ""}):
-            with self.assertRaises(HTTPException) as raised:
-                api_temporal_metrics(admin_token=None)
-        self.assertEqual(raised.exception.status_code, 503)
+        refusals = (
+            (operator_request(session=False), (401, "authentication_required")),
+            (operator_request(session=False, admin_token="test-admin-token"), (401, "authentication_required")),
+            (operator_request(admin_token="test-admin-token"), (400, "ambiguous_principal")),
+            (operator_request(), (403, "permission_denied")),
+        )
+        with held_route_refusal():
+            for call in calls:
+                for request, refusal in refusals:
+                    with self.subTest(call=call, refusal=refusal):
+                        with self.assertRaises(OperatorAccessError) as raised:
+                            call(request)
+                        self.assertEqual((raised.exception.status, raised.exception.code), refusal)
+                        self.assertNotIn("private", raised.exception.detail)
 
     def test_registry_exposes_only_the_governed_metrics(self) -> None:
-        response = api_temporal_metrics(admin_token="test-admin-token")
+        response = api_temporal_metrics(request=operator_request())
         self.assertEqual(response["schema_version"], "oaw.temporal-metric-registry.v1")
         self.assertEqual(len(response["metrics"]), 6)
         self.assertEqual(
@@ -92,7 +105,7 @@ class TemporalApiTests(unittest.TestCase):
                 end=END,
                 granularity="daily",
                 asset_id=None,
-                admin_token="test-admin-token",
+                request=operator_request(),
             )
 
         self.assertEqual(response["schema_version"], "oaw.temporal-series.v1")
@@ -121,7 +134,7 @@ class TemporalApiTests(unittest.TestCase):
                             end=END,
                             granularity="daily",
                             asset_id=None,
-                            admin_token="test-admin-token",
+                            request=operator_request(),
                         )
                 self.assertEqual(raised.exception.status_code, status)
 
@@ -137,7 +150,7 @@ class TemporalApiTests(unittest.TestCase):
                 target_start=END,
                 granularity="daily",
                 asset_id=None,
-                admin_token="test-admin-token",
+                request=operator_request(),
             )
 
         self.assertEqual(response["schema_version"], "oaw.temporal-expectation.v1")
@@ -161,7 +174,7 @@ class TemporalApiTests(unittest.TestCase):
                 target_start=END,
                 granularity="daily",
                 asset_id=None,
-                admin_token="test-admin-token",
+                request=operator_request(),
             )
 
         self.assertEqual(
@@ -206,7 +219,7 @@ class TemporalApiTests(unittest.TestCase):
                             target_start=END,
                             granularity="daily",
                             asset_id=None,
-                            admin_token="test-admin-token",
+                            request=operator_request(),
                         )
                 self.assertEqual(raised.exception.status_code, status)
                 if status == 500:
@@ -234,7 +247,7 @@ class TemporalApiTests(unittest.TestCase):
                             target_start=END,
                             granularity="daily",
                             asset_id=None,
-                            admin_token="test-admin-token",
+                            request=operator_request(),
                         )
                 self.assertEqual(raised.exception.status_code, status)
                 if status == 500:
@@ -253,7 +266,7 @@ class TemporalApiTests(unittest.TestCase):
                     end=END,
                     granularity="daily",
                     asset_id=None,
-                    admin_token="test-admin-token",
+                    request=operator_request(),
                 )
         self.assertEqual(raised.exception.status_code, 500)
         self.assertNotIn("secret", str(raised.exception.detail))
@@ -299,7 +312,7 @@ class TemporalApiTests(unittest.TestCase):
                 "target_start",
                 "granularity",
                 "asset_id",
-                "admin_token",
+                "request",
             },
         )
 

@@ -5,29 +5,33 @@ from __future__ import annotations
 import os
 import unittest
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from fastapi import HTTPException
 from sqlalchemy.exc import OperationalError
 
 from app.main import api_metric, api_metric_catalog
+from app.operator_access import OperatorAccessError
 from app.outcome_metrics import METRICS_BY_ID, MetricFilters, MetricInputs, compute_metric, resolve_window
 from app.outcome_metrics_contracts import MetricCatalogResponse, MetricResultResponse
 from app.outcome_metrics_store import MetricNotFound
+from tests.operator_reads import operator_request, operator_session
 
 TOKEN = "test-admin-token"
 NOW = datetime(2026, 11, 20, tzinfo=timezone.utc)
 
 
-def request(**params: str) -> SimpleNamespace:
-    return SimpleNamespace(query_params=params)
-
-
-def call(metric_id: str = "remediation.reports", token: str | None = TOKEN, query: dict | None = None, **kwargs):
+def call(metric_id: str = "remediation.reports", query: dict | None = None, *, session: bool = True,
+         admin_token: str | None = None, **kwargs):
     # Called directly, so every parameter is passed as FastAPI would.
     params = {"site_id": None, "start": None, "end": None, "action_band": None, "verification_state": None, **kwargs}
-    return api_metric(request(**(query or {})), metric_id, admin_token=token, **params)
+    request = operator_request(session=session, admin_token=admin_token, query=query)
+    return api_metric(request, metric_id, **params)
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
 
 
 class OutcomeMetricsApiTests(unittest.TestCase):
@@ -41,19 +45,40 @@ class OutcomeMetricsApiTests(unittest.TestCase):
         self.addCleanup(store_patch.stop)
 
     def test_every_route_fails_closed(self) -> None:
-        for route in (lambda token: api_metric_catalog(admin_token=token), lambda token: call(token=token)):
-            for token in (None, "wrong"):
-                with self.assertRaises(HTTPException) as raised:
-                    route(token)
-                self.assertEqual(raised.exception.status_code, 401)
-            with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": ""}):
-                with self.assertRaises(HTTPException) as raised:
-                    route(TOKEN)
-                self.assertEqual(raised.exception.status_code, 503)
+        catalog = lambda **kwargs: api_metric_catalog(  # noqa: E731
+            site_id=None, request=operator_request(session=kwargs.get("session", True),
+                                                   admin_token=kwargs.get("admin_token")))
+        for route in (catalog, call):
+            for kwargs, refusal in (({"session": False}, (401, "authentication_required")),
+                                    ({"session": False, "admin_token": TOKEN}, (401, "authentication_required")),
+                                    ({"admin_token": TOKEN}, (400, "ambiguous_principal"))):
+                with self.subTest(route=route, kwargs=kwargs):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        route(**kwargs)
+                    self.assertEqual((raised.exception.status, raised.exception.code), refusal)
         self.assertEqual(self.store.method_calls, [])
 
+    def test_operators_without_global_access_name_one_of_their_sites(self) -> None:
+        self.store.compute.return_value = {"ok": True}
+        with operator_session(administrator=False, sites={"site-a": "viewer"}):
+            for route in (lambda site_id: api_metric_catalog(site_id=site_id, request=operator_request()),
+                          lambda site_id: call(site_id=site_id, query={"site_id": site_id} if site_id else None)):
+                with self.subTest(route=route):
+                    with self.assertRaises(HTTPException) as missing:
+                        route(None)
+                    self.assertEqual((missing.exception.status_code, missing.exception.detail),
+                                     (400, "site_id is required"))
+                    for foreign in ("site-b", "site-unknown"):
+                        with self.assertRaises(HTTPException) as hidden:
+                            route(foreign)
+                        self.assertEqual((hidden.exception.status_code, hidden.exception.detail),
+                                         (404, "site not found"))
+                    self.assertIsNotNone(route("site-a"))
+        self.store.compute.assert_called_once_with(
+            "remediation.reports", site_id="site-a", start=None, end=None, action_band=None, verification_state=None)
+
     def test_catalog_matches_its_contract(self) -> None:
-        catalog = MetricCatalogResponse.model_validate(api_metric_catalog(admin_token=TOKEN))
+        catalog = MetricCatalogResponse.model_validate(api_metric_catalog(site_id=None, request=operator_request()))
         self.assertEqual(len(catalog.metrics), len(METRICS_BY_ID))
 
     def test_filters_are_typed_and_forwarded(self) -> None:

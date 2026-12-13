@@ -4,3 +4,24 @@
 
 # False positive: Python signing-key parameter type annotation, not key material.
 9127929064274197fd8e298f7b3eb9ce871c1446:backend/app/kev_publisher.py:generic-api-key:346
+
+# False positive: placeholder idempotency keys ("key-000N-abcdefghij") in the
+# evaluation recovery retry tests; they authorize nothing and are not secrets.
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:336
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:349
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:353
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:379
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:381
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:383
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:386
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:409
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:418
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:431
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:450
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:453
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:455
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:456
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:459
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:466
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:470
+1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:684

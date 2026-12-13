@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
+from .evaluation_limits import EvaluationLimitExceeded
+
 
 Severity = Literal["critical", "high", "medium", "low", "informational"]
 Freshness = Literal["fresh", "aging", "stale", "unknown"]
@@ -131,6 +133,23 @@ class FindingCandidate:
     evidence_observed_at: datetime | None
     evidence_freshness: Freshness
     evidence: tuple[EvidenceReference, ...]
+    # The candidate was derived from advisory evidence that is not verified
+    # for the revision its match evaluated: an existing finding keeps its
+    # committed title, description, recommendation, severity and citations.
+    preserve_committed: bool = False
+    # Whether the condition itself (the pair's applicability) is verified for
+    # the current revision. An unverified condition never opens or reopens a
+    # finding; it only keeps an open one as it was committed.
+    applicability_verified: bool = True
+    # The evidence state the finding records: ``verified``, or why its
+    # evidence is not current (``advisory-pending-reevaluation``,
+    # ``advisory-unavailable``, ``exploitation-unavailable``).
+    current_evidence_state: str = "verified"
+    # Applicability verified, exploitation unknown (no active KEV catalog):
+    # the advisory content updates, but an existing finding keeps the KEV
+    # citations it committed (presented with unknown freshness) and the
+    # KEV-derived title and recommendation that go with them.
+    keep_committed_exploitation: bool = False
 
     @property
     def subject_id(self) -> str:
@@ -420,6 +439,10 @@ def _candidate(
     freshness: Freshness,
     evidence: Sequence[EvidenceReference],
     dedupe_subject_id: str | None = None,
+    preserve_committed: bool = False,
+    applicability_verified: bool = True,
+    current_evidence_state: str = "verified",
+    keep_committed_exploitation: bool = False,
 ) -> FindingCandidate:
     subject_id = asset_id if subject_type == "asset" else sensor_id if subject_type == "sensor" else site_id
     if not subject_id:
@@ -446,7 +469,41 @@ def _candidate(
         evidence_observed_at=observed_at,
         evidence_freshness=freshness,
         evidence=tuple(evidence[:MAX_EVIDENCE_REFERENCES]),
+        preserve_committed=preserve_committed,
+        applicability_verified=applicability_verified,
+        current_evidence_state=current_evidence_state,
+        keep_committed_exploitation=keep_committed_exploitation,
     )
+
+
+def advisory_evidence_verified(match: Mapping[str, Any]) -> bool:
+    """Whether a match's advisory evidence is verified for its current revision.
+
+    Only the store's shared evidence rule can say so; a match without the
+    state is not verified.
+    """
+
+    return match.get("advisory_evidence_state") == "verified"
+
+
+def _unverified_evidence_state(match: Mapping[str, Any]) -> str:
+    state = match.get("advisory_evidence_state")
+    return "advisory-pending-reevaluation" if state == "pending-reevaluation" else "advisory-unavailable"
+
+
+# KEV statuses that state a determinate answer (the statuses
+# kev_store.project_current_kev gives). A KEV projection with any other
+# status (unavailable, unverified advisory evidence) leaves exploitation
+# unknown.
+_DETERMINATE_KEV_STATUSES = frozenset(
+    {"known_exploited", "known_exploited_ransomware", "not_in_active_kev", "alias missing",
+     "not-currently-affected"}
+)
+
+
+def _kev_determinate(match: Mapping[str, Any]) -> bool:
+    kev = match.get("kev")
+    return not isinstance(kev, dict) or kev.get("status") in _DETERMINATE_KEV_STATUSES
 
 
 _VULNERABILITY_SEVERITY_ORDER: tuple[Severity, ...] = (
@@ -602,6 +659,19 @@ def _confirmed_vulnerable_components(
                 f"version {_text(match.get('installed_version'), limit=160) or 'unknown'} "
                 f"is affected by advisory {advisory_id}."
             )
+            # The store withholds advisory content the match did not evaluate
+            # (severity, exploitation, KEV, fixed version are absent then).
+            evidence_state = match.get("advisory_evidence_state")
+            unverified = not advisory_evidence_verified(match)
+            # Applicability verified but exploitation evidence unknown (no
+            # active KEV catalog): the advisory content updates, but neither
+            # a committed KEV positive nor a negative is written.
+            exploitation_unknown = not unverified and not _kev_determinate(match)
+            if unverified:
+                description += (
+                    f" Advisory evidence for the evaluated revision is {_text(evidence_state, limit=32)}; "
+                    "advisory severity, exploitation and remediation details are withheld until reevaluation."
+                )
             if kev_prioritized:
                 exact_cves = sorted(
                     {
@@ -650,7 +720,38 @@ def _confirmed_vulnerable_components(
                     confidence=confidence,
                 ),
                 dedupe_subject_id=match_id,
+                preserve_committed=unverified,
+                keep_committed_exploitation=exploitation_unknown,
+                applicability_verified=not unverified,
+                current_evidence_state=(
+                    _unverified_evidence_state(match)
+                    if unverified
+                    else "exploitation-unavailable"
+                    if exploitation_unknown
+                    else "verified"
+                ),
             )
+
+
+def _held_condition_state(asset: Mapping[str, Any], component_id: str, status: str) -> dict[str, Any]:
+    """Whether a verified match of the component holds the condition.
+
+    A component condition held only by unverified matches never opens or
+    reopens a finding; it keeps an open one as committed.
+    """
+
+    held = [
+        match
+        for match in _vulnerability_matches(asset)
+        if match.get("match_status") == status and _text(match.get("component_id"), limit=80) == component_id
+    ]
+    if any(advisory_evidence_verified(match) for match in held):
+        return {}
+    return {
+        "preserve_committed": True,
+        "applicability_verified": False,
+        "current_evidence_state": _unverified_evidence_state(held[0]) if held else "advisory-unavailable",
+    }
 
 
 def _component_version_unavailable(
@@ -695,6 +796,7 @@ def _component_version_unavailable(
                     f"Normalized component {component_id} has no usable version, "
                     "so it has not been classified as vulnerable."
                 ),
+                **_held_condition_state(asset, component_id, "version-unknown"),
                 recommendation="Collect a current authoritative version for deterministic evaluation.",
                 severity="informational",
                 confidence=confidence,
@@ -750,6 +852,7 @@ def _advisory_identity_uncertain(
                 site_id=site_id,
                 asset_id=asset_id,
                 title="Advisory identity requires review",
+                **_held_condition_state(asset, component_id, "identity-uncertain"),
                 description=(
                     f"Component {component_id} resembles a reviewed advisory identity "
                     "but lacks a precise canonical identifier; no vulnerability is confirmed."
@@ -1469,11 +1572,15 @@ def _resolution_eligible_vulnerability_dedupe_keys(
                 by_component.setdefault(component_id, []).append(match)
             match_id = _text(match.get("match_id"), limit=80)
             status = _text(match.get("match_status"), limit=40)
+            # Only an outcome verified for the advisory's current revision
+            # and activation resolves; pending or unavailable evidence keeps
+            # the finding as it is.
             if (
                 "vulnerable-component" in rule_ids
                 and match_id
                 and status
                 in {"fixed", "not-affected", "advisory-withdrawn"}
+                and advisory_evidence_verified(match)
             ):
                 keys.add(
                     _dedupe_key(
@@ -1484,6 +1591,10 @@ def _resolution_eligible_vulnerability_dedupe_keys(
                     )
                 )
         for component_id, matches in by_component.items():
+            # A pending match may still hold the condition under the current
+            # revision: component findings resolve only on fully verified evidence.
+            if not all(advisory_evidence_verified(match) for match in matches):
+                continue
             statuses = {
                 _text(match.get("match_status"), limit=40)
                 for match in matches
@@ -1794,7 +1905,7 @@ def evaluate_rules(
     for rule in selected_rules:
         candidates.extend(rule.evaluator(context))
         if len(candidates) > resolved_config.max_candidates:
-            raise ValueError("deterministic finding candidate limit exceeded")
+            raise EvaluationLimitExceeded("deterministic finding candidate limit exceeded")
     if asset_id:
         candidates = [
             candidate

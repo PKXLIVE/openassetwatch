@@ -9,6 +9,7 @@ Metrics are read through `SqlOutcomeMetricsStore`, the same path the API uses.
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from datetime import timedelta
@@ -82,6 +83,19 @@ class OutcomeMetricsPostgresTests(unittest.TestCase):
                       :t, '["installed-version-in-affected-range"]', 'test', 'vrun_1')
             """,
             m="vmt_" + "9" * 32, c="cmp_" + "9" * 32, a=gap06.ADVISORY_ID, t=at(0),
+        )
+        # The evaluation record the vulnerability store writes with that match.
+        (component,) = self.h._rows("SELECT * FROM asset_components WHERE component_id = :c", c="cmp_" + "9" * 32)
+        self.h._exec(
+            """
+            INSERT INTO vulnerability_match_history (
+                match_id, site_id, asset_id, component_id, advisory_id, current_status, current_version,
+                current_advisory_checksum, snapshot_json, evaluated_at, evaluation_run_id
+            ) VALUES (:m, 'site-b', 'asset-b', :c, :a, 'affected', '1.2.0',
+                      (SELECT checksum FROM advisories WHERE advisory_id = :a), CAST(:snapshot AS JSONB), :t, 'vrun_1')
+            """,
+            m="vmt_" + "9" * 32, c="cmp_" + "9" * 32, a=gap06.ADVISORY_ID,
+            snapshot=json.dumps({"component_identity": gap06.identity_basis(component)}), t=at(0),
         )
         evaluate_findings(trigger_type="test", requested_by="unit-test", now=at(0.5), store=self.h.findings,
                           decision_store=self.h.decisions, verification_store=self.h.verification,

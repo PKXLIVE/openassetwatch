@@ -34,6 +34,8 @@ from app.main import (
     api_finding_work_items,
     app,
 )
+from app.operator_access import OperatorAccessError
+from tests.operator_reads import operator_request, operator_session, session_refusals
 
 
 NOW = datetime(2026, 11, 23, 12, 0, tzinfo=timezone.utc)
@@ -62,6 +64,11 @@ def work_item(**overrides: object) -> dict:
     }
     item.update(overrides)
     return item
+
+
+def setUpModule() -> None:
+    # Protected reads take the operator session (checkpoint 2).
+    unittest.enterModuleContext(operator_session())
 
 
 class FindingWorkContractTests(unittest.TestCase):
@@ -251,12 +258,8 @@ class FindingWorkApiTests(unittest.TestCase):
         self.addCleanup(store_patch.stop)
 
     def _calls(self, token: str | None):
+        # Mutations only; the reads take the operator session (test_every_work_read_requires_an_operator_session).
         return (
-            lambda: api_finding_work_items(
-                site_id=None, work_status=None, limit=50, offset=0, admin_token=token
-            ),
-            lambda: api_finding_work_item(FINDING_ID, admin_token=token),
-            lambda: api_finding_work_events(FINDING_ID, limit=50, offset=0, admin_token=token),
             lambda: admin_create_finding_work_item(
                 FindingWorkItemCreateRequest(actor="alex"), FINDING_ID, admin_token=token
             ),
@@ -296,7 +299,21 @@ class FindingWorkApiTests(unittest.TestCase):
             ),
         )
 
-    def test_every_work_route_requires_the_admin_token(self) -> None:
+    def test_every_work_read_requires_an_operator_session(self) -> None:
+        reads = (
+            lambda request: api_finding_work_items(site_id=None, work_status=None, limit=50, offset=0, request=request),
+            lambda request: api_finding_work_item(FINDING_ID, request=request),
+            lambda request: api_finding_work_events(FINDING_ID, limit=50, offset=0, request=request),
+        )
+        for call in reads:
+            for request, refusal in session_refusals(TOKEN):
+                with self.subTest(call=call, refusal=refusal):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        call(request)
+                    self.assertEqual((raised.exception.status, raised.exception.code), refusal)
+        self.assertEqual(self.store.method_calls, [])
+
+    def test_every_work_mutation_requires_the_admin_token(self) -> None:
         for token in (None, "wrong-token"):
             for call in self._calls(token):
                 with self.subTest(token=token, call=call):
@@ -305,7 +322,7 @@ class FindingWorkApiTests(unittest.TestCase):
                     self.assertEqual(raised.exception.status_code, 401)
         self.assertEqual(self.store.method_calls, [])
 
-    def test_work_routes_fail_closed_when_admin_secret_is_unconfigured(self) -> None:
+    def test_work_mutations_fail_closed_when_admin_secret_is_unconfigured(self) -> None:
         with patch.dict(os.environ, {"OPENASSETWATCH_ADMIN_TOKEN": ""}):
             for call in self._calls(TOKEN):
                 with self.subTest(call=call):
@@ -389,9 +406,9 @@ class FindingWorkApiTests(unittest.TestCase):
         self.store.get_work_item.return_value = None
         self.store.list_events.return_value = None
         with self.assertRaises(HTTPException) as item:
-            api_finding_work_item(FINDING_ID, admin_token=TOKEN)
+            api_finding_work_item(FINDING_ID, request=operator_request())
         with self.assertRaises(HTTPException) as events:
-            api_finding_work_events(FINDING_ID, limit=50, offset=0, admin_token=TOKEN)
+            api_finding_work_events(FINDING_ID, limit=50, offset=0, request=operator_request())
         self.assertEqual(item.exception.status_code, 404)
         self.assertEqual(events.exception.status_code, 404)
 

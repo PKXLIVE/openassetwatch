@@ -13,7 +13,7 @@ from __future__ import annotations
 import json
 import secrets
 from datetime import datetime
-from typing import Any, Literal
+from typing import Any, Literal, Sequence
 
 from sqlalchemy import text
 
@@ -182,6 +182,7 @@ class SqlExternalScopeStore:
         limit: int = 50,
         offset: int = 0,
         now: datetime,
+        authorized_sites: Sequence[str] | None = None,
     ) -> dict[str, Any]:
         """Scope records of one site, optionally for one effective status.
 
@@ -204,6 +205,10 @@ class SqlExternalScopeStore:
         elif status is not None:
             clauses.append("s.status = :status")
             params["status"] = status
+        if authorized_sites is not None:
+            # Operator grants: a site outside them lists like a site with no records.
+            clauses.append("s.site_id = ANY(CAST(:authorized_sites AS text[]))")
+            params["authorized_sites"] = list(authorized_sites)
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._engine().begin() as connection:
             total = int(connection.execute(text("SELECT COUNT(*) FROM external_scopes AS s" + where),

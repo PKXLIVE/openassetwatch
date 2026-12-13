@@ -193,6 +193,7 @@ func runCollect(args []string, stdout io.Writer, stderr io.Writer) int {
 }
 
 func runCheckIn(args []string, stdout io.Writer, stderr io.Writer) int {
+	var caFile string
 	var configPath string
 	var credentialPath string
 	var identityPath string
@@ -200,6 +201,7 @@ func runCheckIn(args []string, stdout io.Writer, stderr io.Writer) int {
 
 	flags := flag.NewFlagSet("oaw-agent check-in", flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	flags.StringVar(&caFile, "ca-file", "", "optional PEM CA file trusted for this process's HTTPS hub connection only")
 	flags.StringVar(&configPath, "config", "", "optional non-secret local agent config JSON file")
 	flags.StringVar(&credentialPath, "credential-file", "", "protected endpoint-agent credential record")
 	flags.StringVar(&identityPath, "identity-file", "", "non-secret local agent identity JSON file")
@@ -244,7 +246,7 @@ func runCheckIn(args []string, stdout io.Writer, stderr io.Writer) int {
 			fmt.Fprintln(stderr, err)
 			return 1
 		}
-		client, clientErr := agenthubclient.New(serverURL)
+		client, clientErr := newAgentHubClient(serverURL, caFile)
 		if clientErr != nil {
 			fmt.Fprintln(stderr, clientErr)
 			return 2
@@ -255,6 +257,10 @@ func runCheckIn(args []string, stdout io.Writer, stderr io.Writer) int {
 			buildBoundAgentCheckInPayload(identity),
 		)
 	} else {
+		if caFile != "" {
+			fmt.Fprintln(stderr, errCAFileNeedsCredential)
+			return 2
+		}
 		statusCode, err = postJSON(context.Background(), submitHTTPClient(), serverURL, agentCheckInPath, body)
 	}
 	if err != nil {
@@ -267,6 +273,7 @@ func runCheckIn(args []string, stdout io.Writer, stderr io.Writer) int {
 }
 
 func runEnroll(args []string, stdin io.Reader, stdout io.Writer, stderr io.Writer) int {
+	var caFile string
 	var configPath string
 	var credentialPath string
 	var displayName string
@@ -278,6 +285,7 @@ func runEnroll(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 
 	flags := flag.NewFlagSet("oaw-agent enroll", flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	flags.StringVar(&caFile, "ca-file", "", "optional PEM CA file trusted for this process's HTTPS hub connection only")
 	flags.StringVar(&configPath, "config", "", "optional non-secret local agent config JSON file")
 	flags.StringVar(&credentialPath, "credential-file", "", "protected endpoint-agent credential output")
 	flags.StringVar(&displayName, "display-name", "", "optional bounded agent display name")
@@ -338,7 +346,7 @@ func runEnroll(args []string, stdin io.Reader, stdout io.Writer, stderr io.Write
 		fmt.Fprintln(stderr, "failed to read a valid enrollment token")
 		return 1
 	}
-	client, err := agenthubclient.New(serverURL)
+	client, err := newAgentHubClient(serverURL, caFile)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
 		return 2
@@ -721,7 +729,19 @@ func runConfigInit(args []string, stdout io.Writer, stderr io.Writer) int {
 	return 0
 }
 
+// newAgentHubClient uses platform trust unless the operator names a CA file,
+// which is then trusted for this process's hub connection only.
+func newAgentHubClient(serverURL, caFile string) (*agenthubclient.Client, error) {
+	if strings.TrimSpace(caFile) == "" {
+		return agenthubclient.New(serverURL)
+	}
+	return agenthubclient.NewWithCAFile(serverURL, caFile)
+}
+
+const errCAFileNeedsCredential = "--ca-file applies only to credential-bound endpoint-agent requests"
+
 func runSubmit(args []string, stdout io.Writer, stderr io.Writer) int {
+	var caFile string
 	var configPath string
 	var credentialPath string
 	var filePath string
@@ -729,6 +749,7 @@ func runSubmit(args []string, stdout io.Writer, stderr io.Writer) int {
 
 	flags := flag.NewFlagSet("oaw-agent submit", flag.ContinueOnError)
 	flags.SetOutput(stderr)
+	flags.StringVar(&caFile, "ca-file", "", "optional PEM CA file trusted for this process's HTTPS hub connection only")
 	flags.StringVar(&configPath, "config", "", "optional non-secret local agent config JSON file")
 	flags.StringVar(&credentialPath, "credential-file", "", "protected endpoint-agent credential record")
 	flags.StringVar(&filePath, "file", "", "local inventory JSON file to submit")
@@ -777,7 +798,7 @@ func runSubmit(args []string, stdout io.Writer, stderr io.Writer) int {
 			fmt.Fprintln(stderr, "collection site conflicts with endpoint-agent credential")
 			return 2
 		}
-		client, clientErr := agenthubclient.New(serverURL)
+		client, clientErr := newAgentHubClient(serverURL, caFile)
 		if clientErr != nil {
 			fmt.Fprintln(stderr, clientErr)
 			return 2
@@ -788,6 +809,10 @@ func runSubmit(args []string, stdout io.Writer, stderr io.Writer) int {
 			buildEndpointInventoryPayload(inventory, credentialRecord),
 		)
 	} else {
+		if caFile != "" {
+			fmt.Fprintln(stderr, errCAFileNeedsCredential)
+			return 2
+		}
 		statusCode, err = postJSON(context.Background(), submitHTTPClient(), serverURL, localInventorySubmitPath, data)
 	}
 	if err != nil {

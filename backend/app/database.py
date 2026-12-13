@@ -481,7 +481,15 @@ def save_inventory_submission(
     return int(submission_id)
 
 
-def latest_inventory_submission() -> dict[str, Any] | None:
+def latest_inventory_submission(*, authorized_sites: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+    """The newest legacy collector submission. With ``authorized_sites``, only a verified one.
+
+    A legacy submission's site comes from the reporter's own deployment claim,
+    so a mapping to a site does not prove the site sent it. A site reader sees
+    a submission only when its source holds a bound credential for that site;
+    otherwise the result is the published empty one.
+    """
+
     ensure_database_schema()
     statement = text(
         """
@@ -511,12 +519,15 @@ def latest_inventory_submission() -> dict[str, Any] | None:
           ON c.canonical_collection_id = m.canonical_collection_id
         LEFT JOIN canonical_ingestion_sources src
           ON src.source_id = c.source_id
+        WHERE CAST(:sites AS text[]) IS NULL
+           OR (m.mapping_status = 'mapped-on-ingest' AND c.site_id = ANY(CAST(:sites AS text[]))
+               AND src.authentication_class = 'bound-credential' AND src.site_id = c.site_id)
         ORDER BY s.received_at DESC, s.id DESC
         LIMIT 1
         """
     )
     with get_engine().begin() as connection:
-        row = connection.execute(statement).mappings().first()
+        row = connection.execute(statement, {"sites": list(authorized_sites) if authorized_sites is not None else None}).mappings().first()
 
     if row is None:
         return None
@@ -1137,7 +1148,17 @@ def upsert_collector_metadata(
         )
 
 
-def list_collectors() -> list[dict[str, Any]]:
+def list_collectors(*, authorized_sites: Sequence[str] | None = None) -> list[dict[str, Any]]:
+    """Legacy collector rows, for an administrator only.
+
+    A collector row is one global record that check-ins and GUID updates
+    change without any site provenance, and a submission's site is only the
+    reporter's own claim. No field of a row is therefore proven to come from
+    one site, so with ``authorized_sites`` (a site reader) no row is returned.
+    """
+
+    if authorized_sites is not None:
+        return []
     ensure_database_schema()
     statement = text(
         """
@@ -1618,19 +1639,29 @@ def list_sites(
     limit: int | None = None,
     *,
     site_id: str | None = None,
+    authorized_sites: tuple[str, ...] | None = None,
 ) -> list[dict[str, Any]]:
+    if authorized_sites == ():
+        return []
     ensure_database_schema()
+    grant_clause = "" if authorized_sites is None else " AND site_id IN :authorized_sites"
     limit_clause = "\n        LIMIT :limit" if limit is not None else ""
     statement = text(
         """
         SELECT site_id, name, description, created_at, updated_at
         FROM sites
-        WHERE (:site_id IS NULL OR site_id = :site_id)
+        WHERE (CAST(:site_id AS TEXT) IS NULL OR site_id = :site_id)
+        """
+        + grant_clause
+        + """
         ORDER BY updated_at DESC, site_id ASC
         """
         + limit_clause
     )
     params: dict[str, Any] = {"site_id": site_id}
+    if authorized_sites is not None:
+        statement = statement.bindparams(bindparam("authorized_sites", expanding=True))
+        params["authorized_sites"] = authorized_sites
     if limit is not None:
         params["limit"] = max(1, int(limit))
     with get_engine().begin() as connection:
@@ -1730,16 +1761,83 @@ def create_agent_enrollment(
     return dict(row)
 
 
-def list_agent_enrollments(
-    limit: int | None = None,
-    *,
-    site_id: str | None = None,
-) -> list[dict[str, Any]]:
-    ensure_database_schema()
-    limit_clause = "\n        LIMIT :limit" if limit is not None else ""
-    statement = text(
-        """
-        SELECT
+# Site readers see agents and check-ins only where the server proved the site.
+# An agent is proven when it is a bound identity, active or since revoked, that
+# completed enrollment in its own site. A check-in is proven by the audit record
+# written when the server accepted it with a bound endpoint credential, so it
+# stays visible after that credential is rotated or the agent revoked. Legacy
+# check-ins, and sensor check-ins (the shared development token can also write
+# them for any site and sensor), carry no such record and are withheld.
+PROVEN_AGENT_SITE = """(
+                a.identity_status IN ('active', 'revoked')
+                AND (
+                    (a.agent_type = 'endpoint-agent' AND EXISTS (
+                        SELECT 1 FROM endpoint_agent_identity_audit_events pe
+                        WHERE pe.event_type = 'enrollment_completed' AND pe.outcome = 'success'
+                          AND pe.agent_id = a.agent_id AND pe.site_id = a.site_id))
+                    OR (a.agent_type = 'network-sensor' AND EXISTS (
+                        SELECT 1 FROM sensor_identity_audit_events pe
+                        WHERE pe.event_type = 'enrollment_completed' AND pe.outcome = 'success'
+                          AND pe.sensor_id = a.agent_id AND pe.site_id = a.site_id))))"""
+
+PROVEN_CHECKIN_SITE = """EXISTS (
+                SELECT 1 FROM endpoint_agent_identity_audit_events pc
+                WHERE pc.event_type = 'check_in_accepted' AND pc.outcome = 'success'
+                  AND pc.agent_id = ck.agent_id AND pc.site_id = ck.site_id
+                  AND pc.created_at = ck.received_at)"""
+
+
+# A site reader's view of an agent's descriptive fields. Stored enrollment
+# fields can be rewritten by a shared-development sensor check-in, and an old
+# stored row can hold anything, so for a site reader every displayed value
+# comes from server-proven evidence instead: the agent's latest proven
+# check-in, the mode its agent type fixes, and freshness from proven
+# check-ins or the bound sensor credential's last use. A value with no proven
+# source is withheld (NULL); the name falls back to the agent identifier.
+# Ordering uses the same values.
+PROVEN_AGENT_FIELDS = """
+            a.agent_id,
+            a.site_id,
+            COALESCE(proven.hostname, a.agent_id) AS display_name,
+            a.agent_type,
+            proven.platform,
+            proven.architecture,
+            proven.version,
+            proven.hostname,
+            CASE a.agent_type
+                WHEN 'endpoint-agent' THEN 'endpoint-inventory'
+                WHEN 'network-sensor' THEN 'passive-network'
+            END AS mode,
+            a.created_at,
+            GREATEST(a.created_at, proven.received_at, seen.sensor_last_used_at,
+                     life.credential_changed_at) AS updated_at,
+            GREATEST(proven.received_at, seen.sensor_last_used_at) AS last_seen_at,"""
+
+PROVEN_AGENT_FIELD_JOINS = """
+          LEFT JOIN LATERAL (
+              SELECT ck.version, ck.platform, ck.architecture, ck.hostname, ck.received_at
+              FROM agent_checkins ck
+              WHERE ck.agent_id = a.agent_id AND ck.site_id = a.site_id AND """ + PROVEN_CHECKIN_SITE + """
+              ORDER BY ck.received_at DESC, ck.id DESC
+              LIMIT 1
+          ) proven ON TRUE
+          LEFT JOIN LATERAL (
+              SELECT MAX(sc.last_used_at) AS sensor_last_used_at
+              FROM sensor_credentials sc
+              WHERE a.agent_type = 'network-sensor' AND sc.sensor_id = a.agent_id AND sc.site_id = a.site_id
+          ) seen ON TRUE
+          LEFT JOIN LATERAL (
+              SELECT MAX(GREATEST(lc.created_at, lc.rotated_at, lc.revoked_at)) AS credential_changed_at
+              FROM (
+                  SELECT created_at, rotated_at, revoked_at FROM endpoint_agent_credentials
+                  WHERE agent_id = a.agent_id AND site_id = a.site_id
+                  UNION ALL
+                  SELECT created_at, rotated_at, revoked_at FROM sensor_credentials
+                  WHERE sensor_id = a.agent_id AND site_id = a.site_id
+              ) lc
+          ) life ON TRUE"""
+
+STORED_AGENT_FIELDS = """
             a.agent_id,
             a.site_id,
             a.display_name,
@@ -1751,7 +1849,27 @@ def list_agent_enrollments(
             a.mode,
             a.created_at,
             a.updated_at,
-            a.last_seen_at,
+            a.last_seen_at,"""
+
+
+def list_agent_enrollments(
+    limit: int | None = None,
+    *,
+    site_id: str | None = None,
+    authorized_sites: tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    if authorized_sites == ():
+        return []
+    ensure_database_schema()
+    scoped = authorized_sites is not None
+    grant_clause = "" if not scoped else " AND a.site_id IN :authorized_sites AND " + PROVEN_AGENT_SITE
+    limit_clause = "\n        LIMIT :limit" if limit is not None else ""
+    statement = text(
+        """
+        SELECT * FROM (
+        SELECT"""
+        + (PROVEN_AGENT_FIELDS if scoped else STORED_AGENT_FIELDS)
+        + """
             a.identity_status,
             c.credential_id,
             c.credential_status,
@@ -1818,13 +1936,22 @@ def list_agent_enrollments(
                            ccs.collection_source_id
                   LIMIT 32
               ) bounded
-          ) ss ON TRUE
-          WHERE (:site_id IS NULL OR a.site_id = :site_id)
-          ORDER BY a.last_seen_at DESC NULLS LAST, a.updated_at DESC, a.agent_id ASC
+          ) ss ON TRUE"""
+        + (PROVEN_AGENT_FIELD_JOINS if scoped else "")
+        + """
+          WHERE (CAST(:site_id AS TEXT) IS NULL OR a.site_id = :site_id)
+        """
+        + grant_clause
+        + """
+        ) listed
+          ORDER BY listed.last_seen_at DESC NULLS LAST, listed.updated_at DESC, listed.agent_id ASC
         """
         + limit_clause
     )
     params: dict[str, Any] = {"site_id": site_id}
+    if authorized_sites is not None:
+        statement = statement.bindparams(bindparam("authorized_sites", expanding=True))
+        params["authorized_sites"] = authorized_sites
     if limit is not None:
         params["limit"] = max(1, int(limit))
     with get_engine().begin() as connection:
@@ -2843,36 +2970,50 @@ def _refresh_authenticated_observation_agent(
             )
 
 
-def list_agent_checkins(limit: int = 25) -> list[dict[str, Any]]:
+def list_agent_checkins(limit: int = 25, *, authorized_sites: tuple[str, ...] | None = None) -> list[dict[str, Any]]:
     ensure_database_schema()
     statement = text(
         """
         SELECT
-            id,
-            site_id,
-            agent_id,
-            version,
-            platform,
-            architecture,
-            hostname,
-            mode,
-            checked_in_at,
-            received_at,
-            created_at
-        FROM agent_checkins
-        ORDER BY received_at DESC, id DESC
+            ck.id,
+            ck.site_id,
+            ck.agent_id,
+            ck.version,
+            ck.platform,
+            ck.architecture,
+            ck.hostname,
+            ck.mode,
+            ck.checked_in_at,
+            ck.received_at,
+            ck.created_at
+        FROM agent_checkins ck
+        WHERE CAST(:sites AS text[]) IS NULL OR (
+            ck.site_id = ANY(CAST(:sites AS text[])) AND """ + PROVEN_CHECKIN_SITE + """)
+        ORDER BY ck.received_at DESC, ck.id DESC
         LIMIT :limit
         """
     )
     with get_engine().begin() as connection:
-        rows = connection.execute(statement, {"limit": limit}).mappings().all()
+        rows = connection.execute(statement, {"limit": limit, "sites": list(authorized_sites) if authorized_sites is not None else None}).mappings().all()
     return _row_dicts(rows)
+
+
+# A legacy or unauthenticated observation names its own site. For a site
+# reader, an asset counts only when its current authority came from a source
+# bound by credential to the asset's site.
+VERIFIED_ASSET_SITE = """EXISTS (
+                    SELECT 1 FROM canonical_asset_authority vaa
+                    JOIN canonical_ingestion_sources vsrc ON vsrc.source_id = vaa.source_id
+                    WHERE vaa.asset_key = cta.asset_key
+                      AND vsrc.authentication_class = 'bound-credential'
+                      AND vsrc.site_id = cta.site_id)"""
 
 
 def list_control_tower_assets(
     limit: int | None = None,
     *,
     site_id: str | None = None,
+    authorized_sites: tuple[str, ...] | None = None,
     asset_ids: Sequence[str] | None = None,
 ) -> list[dict[str, Any]]:
     ensure_database_schema()
@@ -2947,7 +3088,10 @@ def list_control_tower_assets(
             ON caa.asset_key = cta.asset_key
           LEFT JOIN asset_classifications ac
             ON ac.site_id = cta.site_id AND ac.asset_id = cta.asset_id
-          WHERE (:site_id IS NULL OR cta.site_id = :site_id)
+          WHERE (CAST(:site_id AS TEXT) IS NULL OR cta.site_id = :site_id)
+            AND (CAST(:sites AS text[]) IS NULL OR (
+                cta.site_id = ANY(CAST(:sites AS text[]))
+                AND """ + VERIFIED_ASSET_SITE + """))
         """
         + asset_filter
         + """
@@ -2955,7 +3099,10 @@ def list_control_tower_assets(
         """
         + limit_clause
     )
-    params: dict[str, Any] = {"site_id": site_id}
+    params: dict[str, Any] = {
+        "site_id": site_id,
+        "sites": list(authorized_sites) if authorized_sites is not None else None,
+    }
     if asset_ids is not None:
         statement = statement.bindparams(bindparam("asset_ids", expanding=True))
         params["asset_ids"] = bounded_asset_ids
@@ -3094,18 +3241,42 @@ def record_ai_advisor_run(
         )
 
 
-def control_tower_summary() -> dict[str, int]:
+def control_tower_summary(*, authorized_sites: tuple[str, ...] | None = None) -> dict[str, int]:
+    """Counts for the Control Tower.
+
+    For a site reader every counter uses the same proof as its list: proven
+    agents and check-ins (see ``PROVEN_AGENT_SITE`` and ``PROVEN_CHECKIN_SITE``)
+    and assets whose current authority is a credential bound to their site.
+    Legacy claims are counted for administrators only.
+    """
+
     ensure_database_schema()
-    statement = text(
-        """
-        SELECT
-            (SELECT COUNT(*) FROM sites) AS site_count,
-            (SELECT COUNT(*) FROM agent_enrollments) AS agent_count,
-            (SELECT COUNT(*) FROM agent_checkins) AS checkin_count,
-            (SELECT COUNT(*) FROM control_tower_assets) AS asset_count,
-            (SELECT COALESCE(SUM(evidence_count), 0) FROM control_tower_assets) AS evidence_count
-        """
-    )
+    if authorized_sites is None:
+        statement = text(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM sites) AS site_count,
+                (SELECT COUNT(*) FROM agent_enrollments) AS agent_count,
+                (SELECT COUNT(*) FROM agent_checkins) AS checkin_count,
+                (SELECT COUNT(*) FROM control_tower_assets) AS asset_count,
+                (SELECT COALESCE(SUM(evidence_count), 0) FROM control_tower_assets) AS evidence_count
+            """
+        )
+    else:
+        statement = text(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM sites WHERE site_id = ANY(CAST(:sites AS text[]))) AS site_count,
+                (SELECT COUNT(*) FROM agent_enrollments a
+                  WHERE a.site_id = ANY(CAST(:sites AS text[])) AND """ + PROVEN_AGENT_SITE + """) AS agent_count,
+                (SELECT COUNT(*) FROM agent_checkins ck
+                  WHERE ck.site_id = ANY(CAST(:sites AS text[])) AND """ + PROVEN_CHECKIN_SITE + """) AS checkin_count,
+                (SELECT COUNT(*) FROM control_tower_assets cta
+                  WHERE cta.site_id = ANY(CAST(:sites AS text[])) AND """ + VERIFIED_ASSET_SITE + """) AS asset_count,
+                (SELECT COALESCE(SUM(cta.evidence_count), 0) FROM control_tower_assets cta
+                  WHERE cta.site_id = ANY(CAST(:sites AS text[])) AND """ + VERIFIED_ASSET_SITE + """) AS evidence_count
+            """
+        )
     with get_engine().begin() as connection:
-        row = connection.execute(statement).mappings().one()
+        row = connection.execute(statement, {"sites": list(authorized_sites or ())}).mappings().one()
     return {key: int(value or 0) for key, value in dict(row).items()}

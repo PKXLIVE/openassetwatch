@@ -14,6 +14,7 @@ from app.decision_store import DecisionReconcileResult, transition_cause
 from app.decisions import evaluate_decision
 from app.finding_service import evaluate_findings
 from app.finding_store import InMemoryFindingStore
+from app.operator_access import OperatorAccessError
 from app.main import (
     api_decision_rules,
     api_finding_decision,
@@ -21,6 +22,7 @@ from app.main import (
     api_finding_decisions,
     app,
 )
+from tests.operator_reads import held_route_body, operator_request, operator_session
 from tests.test_decisions import KEV, MATCH, finding
 
 
@@ -78,19 +80,22 @@ class DecisionApiTests(unittest.TestCase):
         store_patch = patch("app.main._decision_store", return_value=self.store)
         store_patch.start()
         self.addCleanup(store_patch.stop)
+        self.enterContext(operator_session())
 
-    def test_read_routes_require_admin_authentication(self) -> None:
+    def test_read_routes_require_an_operator_session(self) -> None:
         calls = (
-            lambda: api_decision_rules(admin_token=None),
-            lambda: api_finding_decisions(admin_token=None),
-            lambda: api_finding_decision(FINDING_ID, admin_token="wrong"),
-            lambda: api_finding_decision_history(FINDING_ID, admin_token=None),
+            lambda request: api_decision_rules(request=request),
+            lambda request: api_finding_decisions(request=request),
+            lambda request: api_finding_decision(FINDING_ID, request=request),
+            lambda request: api_finding_decision_history(FINDING_ID, request=request),
         )
         for call in calls:
             with self.subTest(call=call):
-                with self.assertRaises(HTTPException) as raised:
-                    call()
-                self.assertEqual(raised.exception.status_code, 401)
+                for request in (operator_request(session=False), operator_request(session=False, admin_token=TOKEN)):
+                    with self.assertRaises(OperatorAccessError) as raised:
+                        call(request)
+                    self.assertEqual((raised.exception.status, raised.exception.code),
+                                     (401, "authentication_required"))
         self.assertEqual(self.store.method_calls, [])
 
     def test_decision_routes_are_read_only(self) -> None:
@@ -111,19 +116,20 @@ class DecisionApiTests(unittest.TestCase):
             decision_state="current",
             limit=25,
             offset=5,
-            admin_token=TOKEN,
+            request=operator_request(),
         )
         self.assertEqual(response["total"], 0)
         self.assertEqual(
             self.store.list_decisions.call_args.kwargs,
-            {"site_id": "site-a", "action_band": "prioritize", "decision_state": "current", "limit": 25, "offset": 5},
+            {"site_id": "site-a", "action_band": "prioritize", "decision_state": "current", "limit": 25, "offset": 5,
+             "authorized_sites": None},
         )
 
     def test_invalid_filters_are_bad_requests(self) -> None:
         self.store.list_decisions.side_effect = ValueError("invalid action band")
         with self.assertRaises(HTTPException) as raised:
             api_finding_decisions(
-                site_id=None, action_band="urgent", decision_state="current", limit=50, offset=0, admin_token=TOKEN
+                site_id=None, action_band="urgent", decision_state="current", limit=50, offset=0, request=operator_request()
             )
         self.assertEqual(raised.exception.status_code, 400)
 
@@ -131,8 +137,8 @@ class DecisionApiTests(unittest.TestCase):
         self.store.get_decision.return_value = None
         self.store.list_history.return_value = None
         for call in (
-            lambda: api_finding_decision(FINDING_ID, admin_token=TOKEN),
-            lambda: api_finding_decision_history(FINDING_ID, limit=50, offset=0, admin_token=TOKEN),
+            lambda: api_finding_decision(FINDING_ID, request=operator_request()),
+            lambda: api_finding_decision_history(FINDING_ID, limit=50, offset=0, request=operator_request()),
         ):
             with self.assertRaises(HTTPException) as raised:
                 call()
@@ -141,14 +147,15 @@ class DecisionApiTests(unittest.TestCase):
     def test_database_errors_do_not_leak(self) -> None:
         self.store.get_decision.side_effect = OperationalError("SELECT secret", {}, Exception("password=x"))
         with self.assertRaises(HTTPException) as raised:
-            api_finding_decision(FINDING_ID, admin_token=TOKEN)
+            api_finding_decision(FINDING_ID, request=operator_request())
         self.assertEqual(raised.exception.status_code, 500)
         self.assertNotIn("password", raised.exception.detail)
 
     def test_ruleset_endpoint_validates_against_contract(self) -> None:
         from app.decision_contracts import DecisionRulesetResponse
 
-        public = DecisionRulesetResponse(**api_decision_rules(admin_token=TOKEN))
+        with held_route_body():
+            public = DecisionRulesetResponse(**api_decision_rules(request=operator_request()))
         self.assertEqual(public.schema_version, "oaw.decision.v1")
         self.assertEqual([band.band for band in public.action_bands], ["monitor", "plan", "prioritize", "act-now"])
 
