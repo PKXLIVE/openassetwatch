@@ -7,13 +7,20 @@ import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import { dashboardUrl, readScope } from "../lib/dashboard.ts";
 import { panelFindingResults } from "../lib/panel-families.ts";
+import { readAdvisorResponse } from "../lib/advisor.ts";
+import { advisorFixture } from "./advisor-fixture.ts";
 
 // Node's test runner strips types but does not transform the application's TSX.
 const frontend = new URL("../", import.meta.url).href;
 const hooks = registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.startsWith(frontend) && specifier === "next/link") {
-      return next("next/link.js", context);
+    if (context.parentURL?.startsWith(frontend) && specifier === "next/image") {
+      // The CommonJS entry exposes the component as `default` on its exports, as Next's bundler unwraps it.
+      const { url } = next("next/image.js", context);
+      return { url: `data:text/javascript,${encodeURIComponent(`import m from ${JSON.stringify(url)}; export default m.default ?? m;`)}`, shortCircuit: true };
+    }
+    if (context.parentURL?.startsWith(frontend) && /^next\/(link|navigation)$/.test(specifier)) {
+      return next(`${specifier}.js`, context);
     }
     if (context.parentURL?.startsWith(frontend) && /^\.\.?\//.test(specifier) && !/\.[a-z]+$/i.test(specifier)) {
       for (const extension of [".ts", ".tsx"]) {
@@ -32,6 +39,13 @@ const hooks = registerHooks({
   },
 });
 const panels = await import("../app/panel-families.tsx");
+const tableSkeleton = await import("../app/table-skeleton.tsx");
+const themeSelector = await import("../app/theme-toggle.tsx");
+const operatorSettings = await import("../app/workspaces/operator-settings.tsx");
+const operatorSignIn = await import("../app/operator-signin.tsx");
+const advisorAnswer = await import("../app/advisor-answer.tsx");
+export const { HeaderControls } = await import("../app/header-controls.tsx");
+export const { AdvisorLauncher } = await import("../app/advisor-launcher.tsx");
 hooks.deregister();
 
 const scope = readScope(new URLSearchParams("view=findings&site=site-a&range=7d&asOf=2026-11-27T12:00:00Z&severity=high"));
@@ -92,6 +106,18 @@ function startFixture(port = 3410) {
       response.writeHead(200, { "Content-Type": "text/css; charset=utf-8" }).end(css);
       return;
     }
+    if (url.pathname === "/advisor") {
+      // Synthetic Advisor answer review: ?theme=light|dark&state=answer|out-of-scope&site=site-a
+      const theme = url.searchParams.get("theme") === "dark" ? "dark" : "light";
+      const selection = readScope(new URLSearchParams({ site: url.searchParams.get("site") ?? "site-a", range: "7d", asOf: "2026-11-27T12:00:00Z" }));
+      const body = structuredClone(advisorFixture);
+      if (url.searchParams.get("state") === "out-of-scope") body.evidence[0].site_id = "site-b";
+      const markup = renderToStaticMarkup(h("main", { className: "fixture" }, h("h1", null, "Synthetic Advisor answer review fixture"),
+        h(advisorAnswer.AdvisorAnswer, { reading: readAdvisorResponse(body, selection), scope: selection })));
+      response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(
+        `<!doctype html><html lang="en" data-theme="${theme}" data-theme-preference="${theme}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Advisor review fixture</title><link rel="stylesheet" href="/style.css"><style>.fixture{max-width:1100px;margin:auto;padding:16px;display:grid;gap:12px}</style><body>${markup}</body></html>`);
+      return;
+    }
     if (url.pathname !== "/") { response.writeHead(404).end(); return; }
     if (!url.search) { response.writeHead(302, { Location: startQuery }).end(); return; }
 
@@ -115,4 +141,4 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   server.once("listening", () => console.log(`Synthetic fixture at http://127.0.0.1:${server.address().port}`));
 }
 
-export { findings, h, panels, renderToStaticMarkup, scope, startFixture };
+export { advisorAnswer, findings, h, operatorSettings, operatorSignIn, panels, renderToStaticMarkup, scope, startFixture, tableSkeleton, themeSelector };

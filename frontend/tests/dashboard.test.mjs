@@ -78,6 +78,8 @@ test("inventory grouping and recency use distinct API fields with site isolation
 });
 
 test("collector status distinguishes stale and missing check-ins", () => {
+  assert.equal(collectorState({ last_seen_at: iso(end + 1) }, end), "unknown");
+  assert.equal(collectorState({ last_seen_at: iso(end) }, end), "reporting");
   assert.equal(collectorState({ last_seen_at: iso(end - 15 * 60_000) }, end), "reporting");
   assert.equal(collectorState({ last_seen_at: iso(end - 15 * 60_000 - 1) }, end), "stale");
   assert.equal(collectorState({ last_seen_at: null }, end), "unknown");

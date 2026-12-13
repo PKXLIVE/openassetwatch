@@ -202,3 +202,22 @@ test("non-panel collector drawer preserves live status even with an asOf URL", (
   labeled(drawer, "Later-only check-in", "Reporting");
   assert.equal(row(render("reporting", false).drawer, "Ten-minute check-in"), undefined);
 });
+
+test("check-ins after the live snapshot do not count as reporting or as the latest check-in", () => {
+  const future = collector("After live snapshot", new Date(openedAt + 1).toISOString());
+  const unavailable = render(null, false, [future]);
+  assert.match(unavailable.html, /0 of 1 collectors reporting/);
+  assert.doesNotMatch(unavailable.html, /Latest check-in /);
+  labeled(unavailable.drawer, "After live snapshot", "After snapshot");
+
+  const available = [future, collector("At live snapshot", new Date(openedAt).toISOString()),
+    collector("No recorded check-in", null)];
+  const reporting = render("reporting", false, available);
+  assert.match(reporting.html, /1 of 3 collectors reporting/);
+  labeled(reporting.drawer, "At live snapshot", "Reporting");
+  assert.equal(row(reporting.drawer, "After live snapshot"), undefined);
+  assert.equal(row(render("stale", false, available).drawer, "After live snapshot"), undefined);
+  const unknown = render("unknown", false, available).drawer;
+  labeled(unknown, "After live snapshot", "After snapshot");
+  labeled(unknown, "No recorded check-in", "No check-in");
+});

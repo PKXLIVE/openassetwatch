@@ -77,7 +77,7 @@ export function inSite<T extends { site_id: string }>(rows: T[], site: string) {
 
 export function collectorState(collector: Collector, now: number): CollectorState {
   const seen = timestamp(collector.last_seen_at);
-  if (seen === null) return "unknown";
+  if (seen === null || seen > now) return "unknown";
   return now - seen > 15 * 60_000 ? "stale" : "reporting";
 }
 

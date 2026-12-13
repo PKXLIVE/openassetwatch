@@ -1,0 +1,7 @@
+/* Standalone operator sign-in: the existing branded sign-in panel, centred on the canvas with no workspace shell. */
+.operator-entry { container: shell / inline-size; box-sizing: border-box; display: grid; place-items: center; min-height: 100svh; padding: clamp(16px, 4vw, 48px); }
+.operator-entry > .operator-signin { width: min(100%, 1120px); }
+.operator-entry .signin-panel > h1 { margin-block: 10px 8px; font-size: clamp(26px, 3.2cqi, 36px); line-height: 1.1; letter-spacing: -.04em; }
+/* Set synchronously by the session guard on pagehide and at session expiry: no workspace pixels survive into the
+   back-forward cache or past the session's known lifetime. */
+html[data-operator-concealed] body { visibility: hidden; }
