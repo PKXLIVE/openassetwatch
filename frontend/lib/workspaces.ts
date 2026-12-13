@@ -1,4 +1,4 @@
-import { dashboardUrl, timestamp, type Scope } from "./dashboard.ts";
+import { collectorState, dashboardUrl, timestamp, type Scope } from "./dashboard.ts";
 
 type Cell = string | number | boolean | null;
 export type WorkbenchField = { key: string; label: string; format?: "date" | "status"; detail?: true };
@@ -24,6 +24,14 @@ const statusField = (key: string, label: string): WorkbenchField => ({ key, labe
 const operatorRequired = "This operation requires a signed-in operator with permission for the selected site.";
 const scoped = { envelope: "items", paged: true, site: "row" } as const;
 
+const healthFields: WorkbenchField[] = [
+  statusField("reporting", "Check-in"), lastSeen,
+  { key: "inventory_check", label: "Software sources" },
+  { key: "oldest_complete", label: "Oldest last complete inventory", format: "date", detail: true },
+  { key: "checked_at", label: "Health checked", format: "date", detail: true },
+];
+const healthDescription = "Reporting means seen within 15 minutes of refresh. Check-ins do not establish inventory freshness. Details show the oldest recorded success among up to 32 recent software sources.";
+
 export const workspaceSections = [
   {
     id: "inventory", label: "Inventory", pages: [
@@ -43,9 +51,9 @@ export const workspaceSections = [
           { key: "freshness", label: "Observation freshness", detail: true }] },
       { id: "services", label: "Services", description: "Review service inventory when scoped service observations are available.",
         fields: [], blocked: { action: "Load services", reason: "A site-scoped service inventory API is required." } },
-      { id: "collectors", label: "Collectors", description: "Collector identities and their latest check-ins.",
+      { id: "collectors", label: "Collectors", description: healthDescription,
         read: { source: "workspace-collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
-        fields: [{ key: "agent_type", label: "Type" }, siteField, statusField("identity_status", "Identity"), lastSeen] },
+        fields: [{ key: "agent_type", label: "Type" }, siteField, ...healthFields, statusField("identity_status", "Identity")] },
       { id: "sensors", label: "Sensors", description: "Sensor health and reporting provenance.",
         read: { source: "sensors", envelope: "sensors", idKey: "sensor_id", titleKey: "sensor_name", site: "required" },
         fields: [siteField, statusField("sensor_status", "Status"), lastSeen] },
@@ -112,9 +120,9 @@ export const workspaceSections = [
   },
   {
     id: "operations", label: "Operations", pages: [
-      { id: "agents", label: "Agents", description: "Review endpoint agent enrollment and check-in status.",
+      { id: "agents", label: "Agents", description: healthDescription,
         read: { source: "workspace-collectors", envelope: "agents", idKey: "agent_id", titleKey: "display_name", site: "row" },
-        fields: [siteField, statusField("identity_status", "Identity"), statusField("credential_status", "Credential"), lastSeen],
+        fields: [siteField, ...healthFields, statusField("identity_status", "Identity"), statusField("credential_status", "Credential")],
         blocked: { action: "Manage enrollment", reason: operatorRequired } },
       { id: "advisor", label: "Advisor", description: "Ask about evidence recorded for the selected site. The deterministic local Advisor cites that evidence and advises; it decides nothing.",
         fields: [] },
@@ -196,7 +204,7 @@ function recordReview(page: string, item: Record<string, unknown>): WorkspaceRev
   };
 }
 
-export function inventoryPage(body: unknown, page: WorkspacePage, site: string) {
+export function inventoryPage(body: unknown, page: WorkspacePage, site: string, now = Date.now()) {
   const def = page.read;
   if (!def || !record(body)) throw new Error("Invalid workspace response");
   const list = body[def.envelope];
@@ -220,6 +228,14 @@ export function inventoryPage(body: unknown, page: WorkspacePage, site: string) 
     const cells = Object.fromEntries(page.fields.map(({ key }) => [
       key, scalar(key === "owner_label" && record(item.owner) ? item.owner.label : item[key]),
     ]));
+    if (def.source === "workspace-collectors") {
+      const seen = metricTime(item.last_seen_at);
+      cells.reporting = collectorState({
+        agent_id: key, site_id: String(rowSite), agent_type: String(item.agent_type),
+        last_seen_at: seen === null ? null : new Date(seen).toISOString(),
+      }, now);
+      cells.checked_at = new Date(now).toISOString();
+    }
     rows.set(id, { id, key, title: typeof title === "string" && title.trim() ? title : key, cells, review: recordReview(page.id, item) });
   }
   return { rows: [...rows.values()], total: def.paged ? Number(body.total) : rows.size };
