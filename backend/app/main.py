@@ -393,6 +393,12 @@ class FindingObligationDrainer:
 
     def run_once(self) -> None:
         recover_finding_obligations_best_effort(requested_by="finding-obligation-recovery")
+        from .source_attempts import recover_source_attempts
+
+        try:
+            recover_source_attempts(_vulnerability_store())
+        except Exception as exc:  # The next bounded pass sees persistent failures.
+            LOGGER.warning("source recovery failed safely: %s", type(exc).__name__)
 
     def _run(self) -> None:
         while not self._stopping.is_set():
@@ -2249,6 +2255,32 @@ _RETRY_REFUSALS = {
     "not_found": (404, None, "obligation not found"),
     "rate_limited": (429, "rate_limited", "too many retry requests; try again later"),
 }
+
+
+@app.get(
+    "/api/v1/vulnerabilities/coverage",
+    dependencies=[Depends(mark_protected_request)],
+)
+def api_vulnerability_coverage(
+    request: Request,
+    site_id: str | None = Query(default=None, max_length=128),
+    cursor: str | None = Query(default=None, max_length=128),
+    limit: int = Query(default=50, ge=1, le=100),
+):
+    """One site's assessment evidence, independent of outstanding finding work."""
+    from .source_attempts import InvalidCursor, site_coverage
+
+    with operator_read_sites(request, "findings.read") as site_ids:
+        if not site_id:
+            raise OperatorAccessError(400, "site_required", "select exactly one site")
+        if not site_visible(site_ids, site_id) or not list_sites(limit=1, site_id=site_id):
+            raise OperatorAccessError(404, None, "site not found")
+        try:
+            return site_coverage(_vulnerability_store(), site_id, cursor=cursor, limit=limit)
+        except InvalidCursor as exc:
+            raise OperatorAccessError(400, "invalid_cursor", "reload the site coverage") from exc
+        except (SQLAlchemyError, ValueError) as exc:
+            raise HTTPException(status_code=503, detail="site coverage unavailable") from exc
 
 
 @app.get(

@@ -554,6 +554,7 @@ class SqlAdvisoryStore:
         advisory_id: str | None = None,
         advisory_ids: Sequence[str] | None = None,
         ecosystems: Sequence[str] | None = None,
+        catalog_import_id: str | None = None,
         revision_heads_for: Sequence[str] | None = None,
         limit: int = 20_000,
     ) -> list[dict[str, Any]]:
@@ -640,6 +641,7 @@ class SqlAdvisoryStore:
             + ecosystem_filter
             + """
             WHERE (:advisory_id IS NULL OR a.advisory_id = :advisory_id)
+              AND (:catalog_import_id IS NULL OR a.catalog_import_id = :catalog_import_id)
             """
             + advisory_ids_filter
             + entry_filter
@@ -650,6 +652,7 @@ class SqlAdvisoryStore:
         )
         params: dict[str, Any] = {
             "advisory_id": advisory_id,
+            "catalog_import_id": catalog_import_id,
             "limit": safe_limit,
         }
         if ecosystem_values:
