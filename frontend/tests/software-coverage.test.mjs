@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { workflowSummary, scopedPage, assessments, assessmentLabel, findingLinks } from "../lib/software-coverage.ts";
+import { coverageCounts, workflowSummary, scopedPage, assessments, assessmentLabel, findingLinks } from "../lib/software-coverage.ts";
 import { inventoryPage, workspacePages } from "../lib/workspaces.ts";
 const row = inventoryPage({ total: 1, items: [{ component_id: "c", site_id: "a", asset_id: "ws", version: "1", freshness: "aging", vendor: "Publisher" }] },
   workspacePages("inventory").find(p => p.id === "software"), "a").rows[0];
@@ -41,4 +41,19 @@ test("risk and remediation stay on this exact finding, site and status", () => {
     assert.deepEqual(summary(change),{action:undefined,remediation:[]});
   for (const change of [{asset_id:"other"},{decision_state:"historical"}])
     assert.equal(summary(change).action,undefined);
+});
+
+test("coverage separates current decisions, inconclusive results and missing evidence", () => {
+  const other = {...row, key:"other"};
+  const stale = {...row, key:"old", cells:{...row.cells,freshness:"stale"}};
+  assert.deepEqual(coverageCounts([row,other,stale],[m,{...m,component_id:"old"}]),
+    {assessed:1,inconclusive:1,missing:1,stale:1});
+  for (const patch of [{match_status:"identity-uncertain"},{match_status:"unsupported-comparison"},
+    {match_status:"version-unknown"},{match_status:"insufficient-evidence"},{advisory_current:false},
+    {advisory_evidence_state:"pending-reevaluation"},{component_freshness:"stale"}]) {
+    assert.equal(coverageCounts([row],[{...m,...patch}]).inconclusive,1);
+  }
+  assert.equal(coverageCounts([row],[m,m]).assessed,1);
+  assert.equal(coverageCounts([row],[{...m,site_id:"other"}]).missing,1);
+  assert.equal(assessmentLabel({...m,match_status:"unsupported-comparison"}),"Unsupported version comparison");
 });

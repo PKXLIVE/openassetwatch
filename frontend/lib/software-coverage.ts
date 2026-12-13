@@ -42,11 +42,32 @@ export function assessments(row: WorkspaceRow, matches: Item[]) {
     m.component_active === true && m.installed_version === version && text(m.match_id) && text(m.advisory_id));
 }
 
+function currentDecision(m: Item) {
+  return m.advisory_evidence_state === "verified" && m.advisory_current === true &&
+    (m.component_freshness === "fresh" || m.component_freshness === "aging") &&
+    (m.match_status === "affected" || m.match_status === "fixed" || m.match_status === "not-affected");
+}
+
+export function coverageCounts(rows: WorkspaceRow[], matches: Item[]) {
+  let assessed = 0, inconclusive = 0, stale = 0;
+  for (const row of rows) {
+    const linked = assessments(row, matches);
+    const freshness = row.cells.freshness;
+    if (freshness === "stale") stale++;
+    if (!linked.length) continue;
+    if ((freshness === "fresh" || freshness === "aging") && linked.some(currentDecision)) assessed++;
+    else inconclusive++;
+  }
+  return { assessed, inconclusive, missing: rows.length - assessed - inconclusive, stale };
+}
+
 export function assessmentLabel(m: Item) {
   if (m.advisory_evidence_state === "pending-reevaluation") return "Reevaluation pending";
   if (m.advisory_evidence_state !== "verified" || m.advisory_current !== true) return "Advisory evidence unavailable";
   if (m.component_freshness !== "fresh" && m.component_freshness !== "aging") return "Observation needs verification";
   switch (m.match_status) {
+    case "unsupported-comparison": return "Unsupported version comparison";
+    case "version-unknown": return "Installed version unknown";
     case "identity-uncertain": return "Ambiguous identity";
     case "affected": return "Affected";
     case "fixed": return "Fixed for this advisory";
