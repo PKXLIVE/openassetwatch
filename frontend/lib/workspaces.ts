@@ -63,7 +63,7 @@ export const workspaceSections = [
     id: "findings", label: "Findings", pages: [
       { id: "findings", label: "Findings", description: "Review stored findings, their evidence and recommended actions.",
         read: { ...scoped, source: "findings-list", idKey: "finding_id", titleKey: "title" },
-        fields: [statusField("severity", "Severity"), statusField("status", "Status"), siteField, { key: "asset_id", label: "Asset" }, { key: "description", label: "Description", detail: true }, { key: "recommendation", label: "Recommendation", detail: true }],
+        fields: [statusField("severity", "Severity"), statusField("status", "Status"), siteField, { key: "finding_id", label: "Finding ID", detail: true }, { key: "asset_id", label: "Asset" }, { key: "description", label: "Description", detail: true }, { key: "recommendation", label: "Recommendation", detail: true }],
         blocked: { action: "Update finding", reason: operatorRequired } },
       { id: "vulnerabilities", label: "Vulnerabilities", description: "Review vulnerability matches and affected components.",
         read: { ...scoped, source: "vulnerabilities", idKey: "match_id", titleKey: "advisory_id" },
@@ -100,8 +100,7 @@ export const workspaceSections = [
     id: "work", label: "Remediation & validation", pages: [
       { id: "work-items", label: "Work items", description: "Review remediation ownership and progress by finding.",
         read: { ...scoped, source: "work-items", idKey: "work_item_id", titleKey: "finding_id" },
-        fields: [statusField("work_status", "Status"), { key: "owner_label", label: "Owner" }, siteField, { key: "finding_id", label: "Finding ID", detail: true }],
-        blocked: { action: "Update work item", reason: operatorRequired } },
+        fields: [statusField("work_status", "Status"), { key: "owner_label", label: "Owner" }, siteField, { key: "finding_id", label: "Finding ID", detail: true }] },
       { id: "verification", label: "Awaiting verification", description: "Review completed work that still needs verification evidence.",
         read: { ...scoped, source: "unverified", idKey: "finding_id" },
         fields: [statusField("verification_state", "Verification"), { key: "work_item_id", label: "Work item" }, siteField,

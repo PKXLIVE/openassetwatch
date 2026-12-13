@@ -12,6 +12,7 @@ import { panelDrilldownParam, panelDrilldownUrl, panelFindingResults } from "../
 import { AssetChart, categoryLabel, FindingChart, Panel } from "./charts";
 import { useSource, type Result } from "./data";
 import { AppShell, viewLabel } from "./app-shell";
+import { FindingWork } from "./workspaces/finding-work";
 import { AdvisorLauncher } from "./advisor-launcher";
 import { DetailDrawer } from "./detail-drawer";
 
@@ -149,6 +150,7 @@ export function Dashboard() {
           <dt>Site</dt><dd>{siteName(finding.site_id)}</dd><dt>First seen</dt><dd>{formatDate(timestamp(finding.first_seen_at))}</dd>
           <dt>Evidence freshness</dt><dd className="capitalize">{finding.evidence_freshness}</dd>
         </dl><div className="recommendation"><strong>Recommendation</strong><p>{finding.recommendation}</p></div>
+          <FindingWork key={JSON.stringify(["work", finding.site_id, finding.finding_id])} site={finding.site_id} finding={finding.finding_id} />
           <AdvisorLauncher key={JSON.stringify([finding.site_id, finding.finding_id])}
             scope={{ ...scope, site: finding.site_id, finding: finding.finding_id }} /></>;
       }

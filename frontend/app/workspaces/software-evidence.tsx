@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useEffect, useState } from "react";
 import { dashboardUrl, type Scope } from "../../lib/dashboard";
 import { workspaceHref, type WorkspaceRow } from "../../lib/workspaces";
-import { assessments, assessmentLabel, findingLinks, workflowSummary, scopedPage } from "../../lib/software-coverage";
+import { coverageCounts, assessments, assessmentLabel, findingLinks, workflowSummary, scopedPage } from "../../lib/software-coverage";
 import { AdvisorLauncher } from "../advisor-launcher";
 
 type Page = ReturnType<typeof scopedPage>;
@@ -54,11 +54,13 @@ export function SoftwareEvidence({ scope, rows, selected }: { scope: Scope; rows
   }, [site, selected]);
   if (!site) return <p>Select one site to review advisory evidence.</p>;
   if (!matches) return <p role="status">{matches === null ? "Assessment coverage unavailable. Refresh to retry." : "Loading assessments…"}</p>;
-  const covered = rows.filter(row => assessments(row, matches.items).length).length;
+  const counts = coverageCounts(rows, matches.items);
   const linked = selected ? assessments(selected, matches.items) : [];
   return <section aria-label="Advisory coverage">
     <p>Site {site} · {evaluation?.site === site ? evaluation.label : "Checking finding evaluation status…"}</p>
-    <p role="status">{covered} of {rows.length} shown components have recorded decisions in the loaded matches.{" "}
+    <p role="status">{counts.assessed} of {rows.length} shown components have a current decision for at least one loaded advisory.{" "}
+      {counts.inconclusive} have matches without a conclusive current decision. {counts.missing} have no visible match.{" "}
+      {counts.stale} observations are stale.{" "}{" "}
       {matches.partial && "Only the first page of matches is included. "}Missing decisions do not establish safety.</p>
     {selected && <h3>{selected.title} · {selected.cells.version || "Version unknown"}</h3>}
     {selected && !linked.length && <p>No decision visible for this exact installation. Advisory coverage is unconfirmed.</p>}

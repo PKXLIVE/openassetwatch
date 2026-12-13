@@ -1,6 +1,8 @@
 "use client";
 
 import { SoftwareEvidence } from "./software-evidence";
+import { FindingWork } from "./finding-work";
+import { findingIdPattern, siteIdPattern } from "../../lib/finding-work";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useId, useState } from "react";
@@ -378,6 +380,10 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
           site: typeof detail.cells.site_id === "string" ? detail.cells.site_id : site,
           finding: typeof detail.cells.finding_id === "string" ? detail.cells.finding_id : detail.key,
         })} prefetch={false}>Open finding details</Link>}
+      {(page.id === "findings" || page.id === "work-items") && typeof detail.cells.site_id === "string" &&
+        typeof detail.cells.finding_id === "string" && findingIdPattern.test(detail.cells.finding_id) && siteIdPattern.test(detail.cells.site_id) &&
+        <FindingWork key={JSON.stringify([requestKey, detail.cells.site_id, detail.cells.finding_id])}
+          site={detail.cells.site_id} finding={detail.cells.finding_id} />}
       {page.id === "findings" && <AdvisorLauncher key={JSON.stringify([site, detail.key])}
           scope={{ ...scope, site: typeof detail.cells.site_id === "string" ? detail.cells.site_id : site,
             finding: typeof detail.cells.finding_id === "string" ? detail.cells.finding_id : detail.key }} />}
