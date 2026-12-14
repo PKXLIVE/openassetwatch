@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import unittest
 from datetime import datetime, timedelta, timezone
+from unittest.mock import patch
 
 from app import critical_exposure_service as service
 from app.critical_exposure_service import CriticalExposureReader
@@ -271,6 +272,31 @@ def reader(decisions, *, matches=None, exposure=None, kev=None, assets=None, adv
 
 
 class OrderingAndCompletenessTests(unittest.TestCase):
+    def test_nvd_current_detail_reads_only_requested_verified_finding(self):
+        rows = [match(i, advisory_evidence_state="verified", aliases=[cve(99)], source_record_id=cve(98))
+                for i in (1, 2)]
+        source = reader([decision(1), decision(2)], matches=Matches(rows))
+        with patch("app.nvd_snapshot.supplement", return_value={"configuration": "unknown"}) as read:
+            source.site_listing(SITE, limit=2)
+            source.finding_exposure(SITE, fid(1), as_of=NOW)
+            read.assert_not_called()
+            for i in (1, 2):
+                detail = source.finding_exposure(SITE, fid(i))
+                read.assert_called_once()
+                store, site, verified, _ = read.call_args.args
+                self.assertIs(store, source._matches)
+                self.assertEqual((site, verified["match_id"]), (SITE, mid(i)))
+                self.assertEqual(verified["aliases"], [cve(i)])
+                self.assertIsNone(verified.get("source_record_id"))
+                self.assertEqual(rows[i-1]["aliases"], [cve(99)])
+                self.assertEqual(detail["applicability"]["nvd_configuration"], read.return_value)
+                read.reset_mock()
+            rows[0]["advisory_evidence_state"] = "pending-reevaluation"
+            rows[1]["asset_id"] = "different-asset"
+            for i in (1, 2):
+                self.assertNotIn("nvd_configuration", source.finding_exposure(SITE, fid(i))["applicability"])
+            read.assert_not_called()
+
     def setUp(self) -> None:
         # 201 equal decisions; the last in store order is the only reported-in-KEV one,
         # so it is the authoritative top item.
