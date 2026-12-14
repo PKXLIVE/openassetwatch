@@ -2,6 +2,8 @@
 
 import { SoftwareEvidence } from "./software-evidence";
 import { AssessmentPanel } from "./assessment-panel";
+import { SbomPanel } from "./sbom-panel";
+import { sbomSubject } from "./sbom-subject";
 import { FindingWork } from "./finding-work";
 import { findingIdPattern, siteIdPattern } from "../../lib/finding-work";
 import Link from "next/link";
@@ -172,6 +174,7 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
   if (assetSelection !== undefined) detail = records.find(row => row.key === assetSelection && row.cells.site_id === site);
   else if (openedRecord?.requestKey === requestKey) detail = records.find(row => row.id === openedRecord.id);
   const assetSite = detail?.cells.site_id;
+  const subject = page.id === "assets" ? sbomSubject(site, detail) : undefined;
   const assetLink = page.id === "assets" && detail && typeof assetSite === "string" && assetSite
     ? assetDetailsHref(scope, assetSite, detail.key)
     : undefined;
@@ -361,6 +364,8 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
     {notice && <p className="muted" role="status">{notice}</p>}
     {detail && <DetailDrawer title={detail.title} subtitle={page.label} eyebrow={page.id === "assets" ? "Asset details" : "Record details"} close={closeRecord}>
       {page.id === "assets" && scope.asOf !== null && <p className="muted">This detail shows current inventory observations.</p>}
+      {subject && <SbomPanel key={JSON.stringify([requestKey, detail.key, subject.asset, scope.asOf])}
+        {...subject} historical={scope.asOf !== null} />}
       <dl className="details-list">
         {page.fields.map(field => <div className="workspace-detail" key={field.key}>
           <dt>{field.label}</dt><dd>{display(field, detail.cells[field.key])}</dd>
