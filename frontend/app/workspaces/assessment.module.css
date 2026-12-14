@@ -1,0 +1,11 @@
+.panel { min-width: 0; overflow-wrap: anywhere; padding-bottom: 1rem; border-bottom: 1px solid var(--line); margin-bottom: 1rem; }
+.panel header, .panel footer { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; }
+.panel h2 { font-size: 1.12rem; margin: 0; }
+.panel p { color: var(--muted); margin: .6rem 0; line-height: 1.5; }
+.metrics, .row { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,12rem),1fr)); gap: .75rem; }
+.metrics > div { padding: .85rem; background: var(--active-surface); border-radius: .7rem; }
+.metrics strong { display: block; font-size: 1.35rem; color: var(--accent); margin-bottom: .35rem; font-variant-numeric: tabular-nums; }
+.panel summary { padding: .8rem 0; cursor: pointer; font-weight: 600; }
+.panel details, .row { border-top: 1px solid var(--line); }
+.row { padding: .65rem 0; font-size: .88rem; }
+.panel footer:empty { display: none; }

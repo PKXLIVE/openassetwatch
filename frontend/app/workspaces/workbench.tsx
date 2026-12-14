@@ -1,6 +1,7 @@
 "use client";
 
 import { SoftwareEvidence } from "./software-evidence";
+import { AssessmentPanel } from "./assessment-panel";
 import { FindingWork } from "./finding-work";
 import { findingIdPattern, siteIdPattern } from "../../lib/finding-work";
 import Link from "next/link";
@@ -271,6 +272,8 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
   }
 
   return <section className="panel panel-pad workspace-records" aria-label={page.label}>
+    {page.id === "software" && (site ? <AssessmentPanel key={JSON.stringify([site,revision])} site={site} />
+      : <p>Select one site to see assessment coverage.</p>)}
     {quickViews.length > 0 && <nav className="workspace-quick-views" aria-label="Quick views">
       {quickViews.map(view => <Link key={view.label} href={workspaceViewHref(baseHref, view.query)}
         prefetch={false} scroll={false} aria-current={filterQuery === view.query ? "true" : undefined}
