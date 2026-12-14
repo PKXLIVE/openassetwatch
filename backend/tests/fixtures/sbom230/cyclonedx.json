@@ -1,0 +1,64 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "serialNumber": "urn:uuid:32ee0c20-595f-41ac-8d8f-244e19ed6dbc",
+  "version": 1,
+  "metadata": {
+    "timestamp": "2026-01-01T00:00:00Z",
+    "component": {
+      "type": "application",
+      "bom-ref": "app",
+      "name": "s1-app",
+      "version": "1.0.0",
+      "purl": "pkg:generic/s1-app@1.0.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3e8ae86cf9d5abbb90cb85412e1d7a567d9825d062b9e459852d46b47bde7f0b"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "library",
+      "bom-ref": "lib",
+      "name": "s1-lib",
+      "version": "2.0.0",
+      "purl": "pkg:generic/s1-lib@2.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT",
+            "acknowledgement": "declared"
+          }
+        }
+      ]
+    },
+    {
+      "type": "library",
+      "bom-ref": "leaf",
+      "name": "s1-leaf",
+      "version": "3.0.0",
+      "purl": "pkg:generic/s1-leaf@3.0.0"
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "app",
+      "dependsOn": [
+        "lib"
+      ]
+    },
+    {
+      "ref": "lib",
+      "dependsOn": [
+        "leaf"
+      ]
+    },
+    {
+      "ref": "leaf",
+      "dependsOn": []
+    }
+  ]
+}

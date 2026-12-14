@@ -241,6 +241,8 @@ from .sensor_identity import (
 )
 from .vendor_catalog import configured_catalog_status
 from .advisory_store import SqlAdvisoryStore
+from .sbom_api import build_sbom_router, current_imports
+from .sbom_service import configured_pins
 from .advisory_feed_registry import RegistryError
 from .advisory_sync_contracts import (
     AdvisoryApprovalRequest,
@@ -454,6 +456,12 @@ class BoundedRequestBodyMiddleware:
             return
         path = str(scope.get("path") or "")
         limit = self.LIMITS.get(path)
+        if (path.endswith("/sbom/preview") and scope.get("method") == "POST"
+                and re.fullmatch(r"/api/v1/sites/[^/]+/sbom/preview", path)):
+            limit = 2 << 20
+        if (scope.get("method") == "POST"
+                and re.fullmatch(r"/api/v1/sites/[^/]+/sbom/[^/]+/[a-f0-9]{64}/import", path)):
+            limit = 2 << 20
         if limit is None:
             limit = next(
                 (
@@ -1871,6 +1879,22 @@ def _advisory_sync_store() -> SqlAdvisorySyncStore:
 
 def _advisory_sync_service() -> AdvisorySyncService:
     return AdvisorySyncService(store=_advisory_sync_store())
+
+
+app.state.sbom_catalog_pins = configured_pins(os.getenv("OPENASSETWATCH_SBOM_CATALOG_PINS"))
+
+
+def _sbom_approved_imports(site_id: str):
+    # Deployment may supply an explicit site -> source ID -> sha256 map.
+    # No pins means declaration-only preview, never unscoped catalog access.
+    pins = getattr(app.state, "sbom_catalog_pins", {})
+    if not pins.get(site_id):
+        return frozenset()
+    return current_imports(site_id, engine=get_engine(), sync_store=_advisory_sync_store(), pins=pins)
+
+
+for _route in build_sbom_router(store=_advisory_store(), approved_imports=_sbom_approved_imports).routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name)
 
 
 def _vulnerability_store() -> SqlVulnerabilityStore:

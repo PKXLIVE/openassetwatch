@@ -73,7 +73,12 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+        self.assertEqual([item.version for item in migrations], list(range(1, 19)))
+        self.assertEqual(migrations[17].name, "sbom_declarations")
+        self.assertEqual(
+            migrations[17].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0018_sbom_declarations.sql").read_bytes()).hexdigest(),
+        )
         self.assertEqual(migrations[16].name, "vulnerability_source_attempts")
         self.assertEqual(migrations[11].name, "revision_coherence")
         self.assertEqual(
@@ -154,6 +159,10 @@ class MigrationDiscoveryTests(unittest.TestCase):
             ).hexdigest(),
         )
         contract = schema_contract(migrations)
+        previous = schema_contract(migrations[:17])
+        self.assertEqual(set(contract.columns) - set(previous.columns), {"sbom_declarations", "sbom_events"})
+        for table, columns in previous.columns.items():
+            self.assertEqual(contract.columns[table], columns, table)
         self.assertIn("oaw_schema_migrations", contract.columns)
         self.assertIn("classification_evidence", contract.columns)
         self.assertIn("vulnerability_priority_factors", contract.columns)
