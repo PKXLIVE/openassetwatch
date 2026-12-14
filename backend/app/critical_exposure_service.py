@@ -178,7 +178,8 @@ class CriticalExposureReader:
         return values, complete
 
     def _project(
-        self, site_id: str, decisions: list[Mapping[str, Any]], as_of: datetime, *, explicit: bool, complete: bool
+        self, site_id: str, decisions: list[Mapping[str, Any]], as_of: datetime, *, explicit: bool, complete: bool,
+        detail_id: str | None = None,
     ) -> list[dict[str, Any]]:
         if not decisions:
             return []
@@ -242,6 +243,20 @@ class CriticalExposureReader:
                 advisory_evidence=bound,
                 identity_basis=basis,
             )
+            if (
+                detail_id == str(decision["finding_id"]) and not explicit
+                and match is not None and asset_id and match.get("asset_id") == finding.get("asset_id") == asset_id
+                and match.get("advisory_evidence_state") == bound["state"] == "verified"
+            ):
+                from .nvd_snapshot import supplement
+
+                # Only the checksum-bound advisory revision may nominate a CVE.
+                verified = dict(
+                    match, aliases=bound["aliases"], source_record_id=bound["rows"][0].get("source_record_id")
+                )
+                evidence_row = supplement(self._matches, site_id, verified, as_of)
+                if evidence_row is not None:
+                    item["applicability"]["nvd_configuration"] = evidence_row
             temporal = item["temporal"]
             if explicit and (temporal["conflicts"] or temporal["unverifiable"]):
                 raise HistoricalSnapshotUnsupported(
@@ -298,7 +313,7 @@ class CriticalExposureReader:
             return None
         decisions, complete = self._eligible_decisions(site_id)
         if complete:
-            ranked = self._project(site_id, decisions, cutoff, explicit=explicit, complete=True)
+            ranked = self._project(site_id, decisions, cutoff, explicit=explicit, complete=True, detail_id=finding_id)
             return next((item for item in ranked if item["finding_id"] == finding_id), None)
-        items = self._project(site_id, [decision], cutoff, explicit=explicit, complete=False)
+        items = self._project(site_id, [decision], cutoff, explicit=explicit, complete=False, detail_id=finding_id)
         return items[0] if items else None
