@@ -53,9 +53,11 @@ def active_sources(connection):
 
 
 def _digest(row):
+    # Keep the persisted observation encoding stable. A changed alias decision
+    # changes identity_basis. Concurrent writes compare the raw name as well.
     fields = [row["site_id"], row["asset_id"], row["component_id"],
               row["last_seen_at"].astimezone(timezone.utc).isoformat(),
-              component_observation(row), identity_basis(row)]
+              component_observation(row, include_display_name=False), identity_basis(row)]
     return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 

@@ -3510,6 +3510,45 @@ class OperatorAccessPostgresTests(unittest.TestCase):
             self.assertEqual(item["software"]["observed_identity"]["state"], "candidate")
             self.assertEqual(item["applicability"]["declared_criteria"]["state"], "unavailable")
 
+    def test_signed_alias_assessment_snapshot(self) -> None:
+        from tests.test_signed_aliases import SignedAliases
+        from app.advisory_store import SqlAdvisoryStore
+        from app.nvd_applicability import Condition
+        from app.nvd_assessment import assess_persisted_match
+        from app.vulnerability_store import SqlVulnerabilityStore
+
+        now = datetime.now(timezone.utc).replace(microsecond=0)
+        bundle = SignedAliases()
+        self.addCleanup(bundle.doCleanups)
+        bundle.setUp()
+        bundle.mapping["observed"].update(publisher=self.GIT_PUBLISHER, name="Git",
+                                          architectures=[], architecture_independent=True,
+                                          alias_cpe="a:old:git")
+        bundle.mapping["canonical"] = dict(vendor="git-scm", product="git")
+        bundle.mapping["mapping_id"] = "pmap-git"
+        bundle.write([dict(bundle.entry, value="a:old:git", target="a:git-scm:git")])
+        cve = "CVE-2099-10001"
+        catalog, checksum = self.synthetic_git_catalog(aliases=[cve])
+        with patch.dict(os.environ, bundle.env):
+            SqlAdvisoryStore().import_catalog(catalog=catalog, checksum=checksum, imported_at=now-timedelta(minutes=6))
+            self.ingest_windows_software("site-a", now-timedelta(minutes=5),
+                                         {"host-win-a": (self.GIT_PUBLISHER, "2.49.0")})
+            store = SqlVulnerabilityStore()
+            row, = store.list_matches(site_id="site-a", limit=10)["items"]
+            self.assertEqual(row["component_identity"]["mapping"]["alias_digest"],
+                             bundle.env["OPENASSETWATCH_ALIAS_MANIFEST_SHA256"])
+            args = dict(authorized_sites=("site-a",), site_id="site-a", asset_id=row["asset_id"],
+                        component_id=row["component_id"], match_id=row["match_id"],
+                        snapshot_id=row["component_source_snapshot_id"], mapping_ref="pmap-git@r1",
+                        cve=cve, revision="sha256:"+"a"*64, valid_from=now-timedelta(hours=1),
+                        expires=now+timedelta(hours=1), now=now, prerequisites=True,
+                        rule=Condition(("a", "git-scm", "git", "2.49.0", *(["*"]*7))))
+            result = assess_persisted_match(store, **args)
+            self.assertEqual(result["configuration"], "match", result)
+            self.assertEqual(result["vendor_status"], "affected")
+            (bundle.root/"aliases.jsonl.gz").write_bytes(b"changed")
+            self.assertEqual(assess_persisted_match(store, **args)["configuration"], "unknown")
+
     def test_repeated_runs_and_mapping_catalog_edits_add_no_history(self) -> None:
         """Only a change of what the matcher used is recorded: not a rerun, nor a catalog version alone."""
 

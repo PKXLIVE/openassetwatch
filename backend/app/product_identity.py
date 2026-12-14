@@ -17,14 +17,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from .component_intelligence import normalized_token
+from .component_intelligence import normalized_token, parse_purl, purl_identity
 from .vendor_catalog import CatalogPathError, CatalogValidationError, _safe_open_read
 
 
@@ -51,6 +51,11 @@ class ObservedScope(_Strict):
     name: str = Field(..., min_length=1, max_length=160)
     platforms: tuple[str, ...] = Field(default=(), max_length=8)
     architectures: tuple[str, ...] = Field(default=(), max_length=8)
+    package_identity: str | None = Field(default=None, max_length=512)
+    exact_version: str | None = Field(default=None, min_length=1, max_length=160, pattern=r"^\S+$")
+    aliases: tuple[str, ...] = Field(default=(), max_length=16)
+    alias_cpe: str | None = Field(default=None, min_length=5, max_length=260)
+    architecture_independent: bool = Field(default=False, strict=True)
 
     @field_validator("ecosystem", "publisher", "name")
     @classmethod
@@ -91,6 +96,8 @@ class ProductMappingCatalog:
     catalog_version: str
     checksum: str
     mappings: tuple[ProductMapping, ...]
+    alias_digest: str | None = None
+    alias_expiry: datetime | None = None
 
 
 def parse_product_mappings(data: bytes) -> ProductMappingCatalog:
@@ -105,7 +112,37 @@ def parse_product_mappings(data: bytes) -> ProductMappingCatalog:
     identifiers = [item.mapping_id for item in document.mappings]
     if len(identifiers) != len(set(identifiers)):
         raise ProductMappingError("product mapping identifiers must be unique")
-    canonical = json.dumps(document.model_dump(mode="json"), sort_keys=True, separators=(",", ":")).encode()
+    serialized = document.model_dump(mode="json")
+    for item, record in zip(document.mappings, serialized["mappings"], strict=True):
+        if item.observed.architecture_independent:
+            if item.observed.architectures or not item.observed.alias_cpe:
+                raise ProductMappingError("architecture-independent alias conflicts with scope")
+        else:
+            record["observed"].pop("architecture_independent", None)
+        if item.observed.alias_cpe is None:
+            record["observed"].pop("alias_cpe", None)
+        if not item.observed.aliases:
+            record["observed"].pop("aliases", None)
+        else:
+            seen = {normalized_token(item.observed.name)}
+            for alias in item.observed.aliases:
+                token = normalized_token(alias)
+                if (not alias.isprintable() or alias != alias.strip() or len(alias) > 160
+                        or token in {"", "unknown", "na", "n-a", "none", "unspecified", "various"}
+                        or token in seen or "*" in alias or "?" in alias):
+                    raise ProductMappingError("ambiguous or invalid reviewed alias")
+                seen.add(token)
+        if item.observed.exact_version is None:
+            record["observed"].pop("exact_version", None)
+        package = item.observed.package_identity
+        if package is None:
+            # Keep all pre-existing catalog digests stable.
+            record["observed"].pop("package_identity", None)
+            continue
+        parsed = parse_purl(package)
+        if not parsed or parsed.ecosystem != item.observed.ecosystem or purl_identity(package) != package:
+            raise ProductMappingError("expected a canonical versionless package identity in the observed ecosystem")
+    canonical = json.dumps(serialized, sort_keys=True, separators=(",", ":")).encode()
     return ProductMappingCatalog(
         catalog_version=document.catalog_version,
         checksum=hashlib.sha256(canonical).hexdigest(),
@@ -113,7 +150,7 @@ def parse_product_mappings(data: bytes) -> ProductMappingCatalog:
     )
 
 
-def load_product_mappings(path: str | os.PathLike[str]) -> ProductMappingCatalog:
+def _read_local(path: str | os.PathLike[str], limit: int) -> bytes:
     """Read a local regular file without following a final-component symlink."""
 
     candidate = Path(path)
@@ -124,11 +161,34 @@ def load_product_mappings(path: str | os.PathLike[str]) -> ProductMappingCatalog
     except (CatalogPathError, CatalogValidationError) as exc:
         raise ProductMappingError("product mapping catalog could not be opened safely") from exc
     try:
-        data = handle.read(MAX_MAPPING_BYTES + 1)
+        data = handle.read(limit + 1)
     finally:
         handle.close()
         os.close(descriptor)
-    return parse_product_mappings(data)
+    if len(data) > limit:
+        raise ProductMappingError("mapping input too large")
+    return data
+
+
+def load_product_mappings(path: str | os.PathLike[str], *, environ: Mapping[str, str] | None = None) -> ProductMappingCatalog:
+    from cryptography.exceptions import InvalidSignature
+
+    data = _read_local(path, MAX_MAPPING_BYTES)
+    catalog = parse_product_mappings(data)
+    env = os.environ if environ is None else environ
+    if not any(m.observed.alias_cpe for m in catalog.mappings) and not any(
+        key.startswith("OPENASSETWATCH_ALIAS_") for key in env
+    ):
+        return catalog
+    from .signed_aliases import verify_aliases
+
+    try:
+        digest, expiry = verify_aliases(
+            lambda name, limit: _read_local(Path(path).parent / name, limit), env, data, catalog.mappings
+        )
+    except (ValueError, KeyError, TypeError, AttributeError, InvalidSignature, OSError, RecursionError) as exc:
+        raise ProductMappingError("signed alias verification failed") from exc
+    return replace(catalog, alias_digest=digest, alias_expiry=expiry)
 
 
 def load_configured_product_mappings(
@@ -136,8 +196,11 @@ def load_configured_product_mappings(
 ) -> ProductMappingCatalog | None:
     """The configured reviewed catalog, or None when none is configured."""
 
-    configured = (os.environ if environ is None else environ).get(PRODUCT_MAPPINGS_PATH_ENV, "").strip()
-    return load_product_mappings(configured) if configured else None
+    env = os.environ if environ is None else environ
+    configured = env.get(PRODUCT_MAPPINGS_PATH_ENV, "").strip()
+    if not configured and any(key.startswith("OPENASSETWATCH_ALIAS_") for key in env):
+        raise ProductMappingError("alias verification requires a reviewed catalog")
+    return load_product_mappings(configured, environ=environ) if configured else None
 
 
 def _scope_applies(actual: Any, allowed: Sequence[str]) -> bool:
@@ -149,10 +212,21 @@ def _scope_applies(actual: Any, allowed: Sequence[str]) -> bool:
 
 def _covers(item: ProductMapping, component: Mapping[str, Any]) -> bool:
     observed = item.observed
+    if observed.exact_version is not None and component.get("normalized_version") != observed.exact_version:
+        return False
+    if observed.package_identity is not None and component.get("canonical_identifier") != observed.package_identity:
+        return False
+    name = normalized_token(component.get("normalized_name"))
+    if name != normalized_token(observed.name):
+        # Do not let punctuation folding, CPE wildcards or qualifier stripping
+        # expand a reviewed display alias to another installer or channel.
+        raw = component.get("name")
+        if (not isinstance(raw, str) or not observed.aliases or name != normalized_token(raw)
+                or not any(raw.casefold() == alias.casefold() for alias in observed.aliases)):
+            return False
     return (
         normalized_token(component.get("ecosystem"), limit=40) == normalized_token(observed.ecosystem, limit=40)
         and normalized_token(component.get("vendor"), limit=160) == normalized_token(observed.publisher, limit=160)
-        and normalized_token(component.get("normalized_name")) == normalized_token(observed.name)
         and _scope_applies(component.get("asset_platform"), observed.platforms)
         and _scope_applies(component.get("architecture"), observed.architectures)
     )
@@ -165,10 +239,15 @@ def resolve_product_identity(
     """The reviewed identity state of one observed component.
 
     Exact normalized publisher, name, ecosystem and platform scope only; no
-    alias or similarity match is ever promoted to a reviewed identity.
+    alias alone or similarity match is ever promoted to a reviewed identity.
     """
 
     covering = [item for item in (catalog.mappings if catalog else ()) if _covers(item, component)]
+    if any(item.observed.alias_cpe for item in covering) and (
+        not catalog or not catalog.alias_digest or not catalog.alias_expiry
+        or datetime.now(timezone.utc) >= catalog.alias_expiry
+    ):
+        raise ProductMappingError("signed alias evidence unavailable")
     reviewed = [item for item in covering if item.status == "reviewed"]
     products = {(item.canonical.vendor, item.canonical.product) for item in reviewed}
     if len(products) > 1:
@@ -181,6 +260,7 @@ def resolve_product_identity(
     if reviewed:
         selected = max(reviewed, key=lambda item: (item.revision, item.mapping_id))
         return {
+            **({"alias_digest": catalog.alias_digest} if selected.observed.alias_cpe and catalog else {}),
             "state": "reviewed",
             "vendor": selected.canonical.vendor,
             "product": selected.canonical.product,
@@ -210,6 +290,9 @@ def apply_product_identities(
     for component in components:
         identity = resolve_product_identity(catalog, component)
         value = {**component, "product_identity": identity}
+        # A previous annotation cannot grant authority under a different catalog.
+        value.pop("reviewed_product", None)
+        value.pop("candidate_products", None)
         if identity["state"] == "reviewed":
             value["reviewed_product"] = {
                 "vendor": identity["vendor"],
