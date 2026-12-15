@@ -266,13 +266,33 @@ def evaluate_siblings(rows, installed="1.0.0", **component_updates):
     """Evaluate one component against every entry of one advisory through the production run."""
 
     from app.vulnerability_service import evaluate_vulnerabilities
+    from tests.test_product_identity import catalog, mapping
     from tests.test_vulnerability_matching import FakeAdvisoryStore, FakeVulnerabilityStore
 
-    store = FakeVulnerabilityStore([component(normalized_version=installed, **component_updates)])
+    # Resolve the synthetic observed identity through the reviewed catalog, as
+    # the production evaluation does. A preexisting annotation has no authority.
+    reviewed = catalog(mapping(
+        mapping_id="pmap-fictional-toolkit",
+        revision=2,
+        observed={
+            "ecosystem": "generic",
+            "publisher": "Fictional Software Cooperative",
+            "name": "fictional toolkit",
+            "platforms": ["windows"],
+            "architectures": ["x64"],
+        },
+        canonical={"vendor": "fictional-cooperative", "product": "fictional-toolkit"},
+        source="Controlled synthetic fixture; no real product identity.",
+        reviewer_basis="Fixture review of the exact synthetic publisher, name, platform and architecture.",
+        reviewed_at="2026-12-14T00:00:00Z",
+    ))
+    observed = component(normalized_version=installed, **component_updates)
+    observed.pop("reviewed_product")
+    store = FakeVulnerabilityStore([observed])
     evaluate_vulnerabilities(
         trigger_type="unit-test", store=store, advisory_store=FakeAdvisoryStore(list(rows)), now=NOW,
-        update_findings=False, components=[component(normalized_version=installed, **component_updates)],
-        advisory_rows=list(rows), product_mappings=None,
+        update_findings=False, components=[observed],
+        advisory_rows=list(rows), product_mappings=reviewed,
     )
     (match,) = store.matches
     return match
