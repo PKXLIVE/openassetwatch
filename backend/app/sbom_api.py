@@ -106,6 +106,13 @@ def build_sbom_router(*, store, approved_imports):
 
     @router.post("/api/v1/sites/{site_id}/sbom/{asset}/export")
     def export_inventory(site_id: str, asset: str, request: Request, response: Response):
+        return report(site_id, asset, request, response)
+
+    @router.post("/api/v1/sites/{site_id}/sbom/export-site")
+    def export_site_inventory(site_id: str, request: Request, response: Response):
+        return report(site_id, None, request, response)
+
+    def report(site_id: str, asset: str | None, request: Request, response: Response):
         from sqlalchemy import text
         from .database import get_engine
         from .sbom_export import MAX_EXPORT_COMPONENTS, inventory_rows
@@ -113,12 +120,12 @@ def build_sbom_router(*, store, approved_imports):
 
         ctx = operator_site_post(request, "inventory.read", site_id)
         operator_site_reconfirm(request, ctx, "findings.read")
-        if not 1 <= len(asset) <= 160 or request.query_params:
+        if (asset is not None and not 1 <= len(asset) <= 160) or request.query_params:
             raise HTTPException(400, "invalid asset scope")
         store = SqlVulnerabilityStore()
         store.ensure_schema()
         with get_engine().execution_options(isolation_level="REPEATABLE READ").begin() as conn:
-            exists = conn.execute(text("SELECT 1 FROM control_tower_assets "
+            exists = asset is None or conn.execute(text("SELECT 1 FROM control_tower_assets "
                                        "WHERE site_id=:site AND asset_id=:asset"),
                                   dict(site=site_id, asset=asset)).scalar()
             if not exists:

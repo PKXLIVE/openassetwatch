@@ -40,11 +40,11 @@ export function inventoryDocument(format: SbomFormat, components: Component[]) {
   };
 }
 
-export function downloadInventory(format: SbomFormat, components: Component[]) {
+export function downloadInventory(format: SbomFormat, components: Component[], siteReport = false) {
   const data = JSON.stringify(inventoryDocument(format, components), null, 2);
   const type = format === "cyclonedx" ? "application/vnd.cyclonedx+json" : "application/spdx+json";
   const link = document.createElement("a");
-  link.download = format === "cyclonedx" ? "inventory.cdx.json" : "inventory.spdx.json";
+  link.download = (siteReport ? "site-" : "") + (format === "cyclonedx" ? "inventory.cdx.json" : "inventory.spdx.json");
   const url = URL.createObjectURL(new Blob([data], { type }));
   try {
     link.href = url;

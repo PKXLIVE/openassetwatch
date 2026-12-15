@@ -11,6 +11,15 @@ class InventoryExport(unittest.TestCase):
                         canonical_identifier="pkg:npm/pkg@1", version_evidence_withheld=False,
                         evidence_ids=["private"], metadata_json={"secret": "hidden"})
 
+    def test_site_projection(self):
+        rows = [self.row, dict(self.row, asset_id="second")]
+        self.assertEqual(len(inventory_rows(rows, "a", None)), 2)
+        for invalid in (dict(site_id="b"), dict(asset_id=""), dict(active=False)):
+            with self.assertRaises(ValueError):
+                inventory_rows([*rows, dict(self.row, **invalid)], "a", None)
+        with self.assertRaises(OverflowError):
+            inventory_rows(rows * 5001, "a", None)
+
     def test_public_fields_only(self):
         self.assertEqual(inventory_rows([self.row], "a", "host"),
                          [dict(name="pkg", version="1", freshness="fresh", purl="pkg:npm/pkg@1")])
@@ -48,11 +57,19 @@ class InventoryExportPostgres(unittest.TestCase):
         pg.setUp()
         self.addCleanup(pg.tearDown)
         admin = pg.admin()
-        _, viewer = pg.ready_operator(admin, "exportviewer", site="site-a")
+        account, viewer = pg.ready_operator(admin, "exportviewer", site="site-a")
         _, other = pg.ready_operator(admin, "otherexport", site="site-b")
         pg.ingest_windows_software("site-a", datetime.now(timezone.utc),
                                    {"host-win-a": (pg.GIT_PUBLISHER, "2.49.0"),
                                     "host-win-b": (pg.GIT_PUBLISHER, "2.48.0")})
+        report = "/sites/site-a/sbom/export-site"
+        self.assertEqual(pg.browser().call("POST", report).status, 401)
+        self.assertEqual(viewer.call("POST", report, csrf=False).status, 403)
+        self.assertIn(other.call("POST", report).status, (403, 404))
+        site = viewer.call("POST", report)
+        self.assertEqual(site.status, 200)
+        self.assertIsNone(site.body["asset_id"])
+        self.assertEqual(sorted(x["version"] for x in site.body["components"]), ["2.48.0", "2.49.0"])
         path = "/sites/site-a/sbom/host-win-a/export"
         self.assertEqual(pg.browser().call("POST", path).status, 401)
         self.assertEqual(viewer.call("POST", path, csrf=False).status, 403)
@@ -83,3 +100,6 @@ class InventoryExportPostgres(unittest.TestCase):
             conn.execute(text("UPDATE asset_components SET version='2.49.0', active=FALSE "
                               "WHERE site_id='site-a' AND asset_id='host-win-a'"))
         self.assertEqual(viewer.call("POST", path).status, 409)
+        self.assertEqual(viewer.call("POST", report).status, 409)
+        pg.revoke(admin, account["operator_id"], "site-a")
+        self.assertIn(viewer.call("POST", report).status, (401, 403, 404))

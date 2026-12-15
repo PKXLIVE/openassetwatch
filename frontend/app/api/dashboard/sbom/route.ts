@@ -52,8 +52,8 @@ function number(value: unknown) {
 
 // Rebuild browser-visible data. Never forward raw payloads, actor IDs or upstream headers.
 function project(value: Record<string, unknown>, op: string, site: string, asset: string, artifact: string) {
-  if (op !== "preview") check(value.site_id === site && value.asset_id === asset);
-  if (op === "export") {
+  if (op !== "preview") check(value.site_id === site && value.asset_id === (op === "export-site" ? null : asset));
+  if (op === "export" || op === "export-site") {
     check(value.more === undefined || value.more === false);
     check(value.truncated === undefined || value.truncated === false);
     const rows = lines(value.components, 10000);
@@ -114,18 +114,19 @@ export async function POST(request: Request) {
   const artifact = q.get("artifact") ?? "", gen = q.get("generation") ?? "";
   const cursor = op === "history" && q.has("artifact");
   const upload = op === "preview" || op === "import";
-  const needsHash = cursor || !["preview", "history", "export"].includes(op);
+  const siteReport = op === "export-site";
+  const needsHash = cursor || !["preview", "history", "export", "export-site"].includes(op);
   const needsGen = cursor || op === "rollback";
-  if (!["export", "history", "preview", "import", "current", "rollback"].includes(op) ||
-      !safe(site) || !/^[A-Za-z0-9._-]{1,128}$/.test(site) || !safe(asset) ||
-      q.size !== 3 + Number(needsHash) + Number(needsGen) ||
+  if (!["export-site", "export", "history", "preview", "import", "current", "rollback"].includes(op) ||
+      !safe(site) || !/^[A-Za-z0-9._-]{1,128}$/.test(site) || (siteReport ? q.has("asset") : !safe(asset)) ||
+      q.size !== (siteReport ? 2 : 3) + Number(needsHash) + Number(needsGen) ||
       (needsHash && !sha.test(artifact)) || (needsGen && !generation(gen))) return refuse(400);
   let body;
   try { body = await bounded(request.body, upload ? sbomUploadBytes : 0); }
   catch { return refuse(413); }
   if (upload && !body.byteLength) return refuse(400);
   try {
-    const suffix = op === "preview" ? "preview" : (op === "history" || op === "export") ? asset + "/" + op :
+    const suffix = siteReport ? "export-site" : op === "preview" ? "preview" : (op === "history" || op === "export") ? asset + "/" + op :
       [asset, artifact, op, ...(needsGen ? [gen] : [])].join("/");
     const url = new URL("/api/v1/sites/" + site + "/sbom/" + suffix, apiOrigin());
     if (cursor) url.search = new URLSearchParams({ before_artifact: artifact, before_generation: gen }).toString();
