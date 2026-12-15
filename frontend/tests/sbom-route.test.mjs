@@ -150,3 +150,20 @@ test("inventory downloads retain duplicates and omit absent identity fields and 
   assert.doesNotMatch(JSON.stringify([cdx, spdx]), /hidden|null/);
   assert.throws(() => inventoryDocument("csv", rows));
 });
+
+test("site report requires explicit op and rejects asset or cross-site responses", async t => {
+  const request = query => POST(new Request("https://oaw.test/api/dashboard/sbom?site=lab&op=" + query,
+    { method: "POST", headers }));
+  const result = { site_id: "lab", asset_id: null, components: [component] };
+  const upstream = t.mock.method(globalThis, "fetch", async () => Response.json(result));
+  for (const op of ["export", "export-site&asset=ws", "export-site&foo=x", "export-site&site=other"])
+    assert.equal((await request(op)).status, 400);
+  assert.equal(upstream.mock.callCount(), 0);
+  assert.deepEqual(await (await request("export-site")).json(), { components: [component] });
+  assert.equal(upstream.mock.calls[0].arguments[0].pathname, "/api/v1/sites/lab/sbom/export-site");
+  result.asset_id = "ws";
+  assert.equal((await request("export-site")).status, 502);
+  result.asset_id = null;
+  result.site_id = "other";
+  assert.equal((await request("export-site")).status, 502);
+});

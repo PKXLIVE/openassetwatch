@@ -6,10 +6,10 @@ MAX_EXPORT_COMPONENTS = 10_000
 
 def inventory_rows(rows, site, asset):
     if len(rows) > MAX_EXPORT_COMPONENTS:
-        raise OverflowError("asset export exceeds the component limit")
+        raise OverflowError("inventory export exceeds the component limit")
     result = []
     for row in rows:
-        if row["site_id"] != site or row["asset_id"] != asset:
+        if row["site_id"] != site or not row["asset_id"] or (asset is not None and row["asset_id"] != asset):
             raise ValueError("inventory subject mismatch")
         # Matching also returns inactive rows contradicted by active native evidence.
         # Never label that set current or silently truncate the exported inventory.

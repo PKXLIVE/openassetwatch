@@ -72,7 +72,7 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
   const button = "shell-control workspace-button";
   const rollbackAllowed = admin && graph && history && canRollBack(graph, history.events);
 
-  async function run(op: "preview" | "history" | "current" | "import" | "rollback" | SbomFormat, file?: File, row?: Entry) {
+  async function run(op: "preview" | "history" | "current" | "import" | "rollback" | SbomFormat, file?: File, row?: Entry, siteReport = false) {
     if (request.current) return;
     if (op === "rollback" && !rollbackAllowed) return;
     const write = op === "import" || op === "rollback";
@@ -98,7 +98,7 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
       setAdmin(session.session.administrator && session.session.global_permissions.includes("ingestion.manage"));
       async function send(action: string, params: Record<string, string>, payload?: File) {
         if (session.kind !== "active") throw new Error();
-        const q = new URLSearchParams({ op: action, site, asset, ...params });
+        const q = new URLSearchParams(action === "export-site" ? { op: action, site } : { op: action, site, asset, ...params });
         const res = await fetch("/api/dashboard/sbom?" + q, {
           method: "POST", cache: "no-store", redirect: "error", signal,
           headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": session.session.csrf_token },
@@ -124,12 +124,12 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
         if (write && graph?.digest !== hash) throw 409;
         file = new File([bytes], "declaration.json", { type: "application/json" });
       }
-      const result = await send(exporting ? "export" : op, params, file);
+      const result = await send(exporting ? (siteReport ? "export-site" : "export") : op, params, file);
       const page: History | undefined = write ? await send("history", {}) : op === "history" ? result : undefined;
       const fresh = await readSession(signal);
       if (fresh.kind !== "active" || advisorAuthorityKey(fresh.session) !== key || signal.aborted) throw new Error();
       if (exporting) {
-        downloadInventory(op, result.components);
+        downloadInventory(op, result.components, siteReport);
         notify("Started download for " + result.components.length + " inventory components.");
         return;
       }
@@ -142,7 +142,8 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
     } catch (error) {
       setHistory(undefined);
       setAdmin(false);
-      notify(exporting && error !== 403 ? "Complete inventory unavailable. No download started." :
+      notify(exporting && error === 413 ? "Report too large. Export one smaller asset at a time." :
+        exporting && error !== 403 ? "Complete inventory unavailable. No download started." :
         error === 413 ? "Browser uploads are limited to 64 KiB." : error === 422 ? "Unsupported declaration." :
         error === 403 ? "Access denied. Check site permissions and recent authentication." :
         error === 409 ? "Declaration conflict. Reload history before continuing." :
@@ -161,6 +162,12 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
       <p>Inventory report only. It cannot be imported as an artifact declaration. Exports require consistent inventory and at most 10,000 components.</p>
       <button type="button" className={button} onClick={() => run("cyclonedx")}>Download CycloneDX 1.6 JSON</button>
       <button type="button" className={button} onClick={() => run("spdx")}>Download SPDX 2.3 JSON</button>
+    </fieldset>
+    <fieldset disabled={busy} style={{ minWidth: 0 }}>
+      <legend>Export inventory for all assets at {site}</legend>
+      <p>Includes each recorded installation across this site. Reports over 10,000 components are refused.</p>
+      <button type="button" className={button} onClick={() => run("cyclonedx", undefined, undefined, true)}>Download site CycloneDX 1.6 JSON</button>
+      <button type="button" className={button} onClick={() => run("spdx", undefined, undefined, true)}>Download site SPDX 2.3 JSON</button>
     </fieldset>
     <fieldset disabled={busy} style={{ minWidth: 0 }}>
       <legend>Current declarations and history</legend>
