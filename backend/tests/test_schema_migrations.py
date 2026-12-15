@@ -73,7 +73,10 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], list(range(1, 20)))
+        self.assertEqual([item.version for item in migrations], list(range(1, 21)))
+        self.assertEqual(migrations[19].name, "exclusion_events")
+        self.assertEqual(migrations[19].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0020_exclusion_events.sql").read_bytes()).hexdigest())
         self.assertEqual(migrations[18].name, "nvd_supplemental_history")
         self.assertEqual(
             migrations[18].checksum,
@@ -167,8 +170,10 @@ class MigrationDiscoveryTests(unittest.TestCase):
         schema17 = schema_contract(migrations[:17])
         schema18 = schema_contract(migrations[:18])
         self.assertEqual(set(schema18.columns) - set(schema17.columns), {"sbom_declarations", "sbom_events"})
-        self.assertEqual(set(contract.columns) - set(schema18.columns), {"nvd_supplemental_history"})
-        for before, after in ((schema17, schema18), (schema18, contract)):
+        schema19 = schema_contract(migrations[:19])
+        self.assertEqual(set(contract.columns) - set(schema19.columns), {"exclusion_events"})
+        self.assertEqual(set(schema19.columns) - set(schema18.columns), {"nvd_supplemental_history"})
+        for before, after in ((schema17, schema18), (schema18, schema19), (schema19, contract)):
             for table, columns in before.columns.items():
                 self.assertEqual(after.columns[table], columns, table)
         self.assertIn("oaw_schema_migrations", contract.columns)

@@ -72,6 +72,7 @@ class CriticalExposureReader:
         exposure_store: Any,
         kev_store: Any,
         advisory_store: Any,
+        adjustments: Callable | None = None,
         list_assets: Callable[..., list[dict[str, Any]]] = list_control_tower_assets,
         max_eligible: int = MAX_ELIGIBLE,
         clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
@@ -82,6 +83,7 @@ class CriticalExposureReader:
         self._exposure = exposure_store
         self._kev = kev_store
         self._advisories = advisory_store
+        self._adjustments = adjustments
         self._list_assets = list_assets
         self._max_eligible = max_eligible
         self._clock = clock
@@ -197,6 +199,7 @@ class CriticalExposureReader:
             ]
 
         matches = self._linked_matches(site_id, {value for finding in findings.values() for value in linked(finding)})
+        adjustments = self._adjustments(site_id, matches, as_of) if self._adjustments and not explicit else {}
         advisory_rows = self._advisory_rows(matches)
         # Each match's advisory evidence, verified against the revision it evaluated.
         evidence = {
@@ -257,6 +260,12 @@ class CriticalExposureReader:
                 evidence_row = supplement(self._matches, site_id, verified, as_of)
                 if evidence_row is not None:
                     item["applicability"]["nvd_configuration"] = evidence_row
+            if self._adjustments and not explicit and match is not None and match.get("match_status") == "affected":
+                view = None
+                if (asset_id and match.get("asset_id") == finding.get("asset_id") == asset_id
+                        and bound["state"] == "verified" and len(linked(finding)) == 1):
+                    view = adjustments.get(match["match_id"])
+                item["applicability"]["exclusion"] = view or {"outcome": "unknown"}
             temporal = item["temporal"]
             if explicit and (temporal["conflicts"] or temporal["unverifiable"]):
                 raise HistoricalSnapshotUnsupported(
