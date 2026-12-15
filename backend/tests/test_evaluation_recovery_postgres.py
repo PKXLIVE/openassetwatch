@@ -23,7 +23,7 @@ class EvaluationRecoveryPostgresTests(OperatorAccessPostgresTests):
     """Only the tests defined here run in this module (see ``load_tests``)."""
 
     def setUp(self) -> None:
-        super().setUp()
+        super().setUp(synthetic_recovery=True)
         from datetime import timedelta
 
         from app import finding_obligations

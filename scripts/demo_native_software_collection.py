@@ -63,9 +63,14 @@ def disposable_database(database_url: str) -> Iterator[Engine]:
         poolclass=NullPool,
     )
     database_engine: Engine | None = None
+    created = False
     try:
         with admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{database_name}"')
+            created = True
+            connection.exec_driver_sql(
+                f"ALTER DATABASE \"{database_name}\" SET openassetwatch.isolation = 'isolated-laboratory'"
+            )
         database_engine = create_engine(
             parsed.set(database=database_name),
             poolclass=NullPool,
@@ -75,21 +80,22 @@ def disposable_database(database_url: str) -> Iterator[Engine]:
     finally:
         if database_engine is not None:
             database_engine.dispose()
-        with admin_engine.connect() as connection:
-            connection.execute(
-                text(
-                    """
-                    SELECT pg_terminate_backend(pid)
-                    FROM pg_stat_activity
-                    WHERE datname = :database_name
-                      AND pid <> pg_backend_pid()
-                    """
-                ),
-                {"database_name": database_name},
-            )
-            connection.exec_driver_sql(
-                f'DROP DATABASE IF EXISTS "{database_name}"'
-            )
+        if created:
+            with admin_engine.connect() as connection:
+                connection.execute(
+                    text(
+                        """
+                        SELECT pg_terminate_backend(pid)
+                        FROM pg_stat_activity
+                        WHERE datname = :database_name
+                          AND pid <> pg_backend_pid()
+                        """
+                    ),
+                    {"database_name": database_name},
+                )
+                connection.exec_driver_sql(
+                    f'DROP DATABASE IF EXISTS "{database_name}"'
+                )
         admin_engine.dispose()
 
 

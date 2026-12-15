@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from sqlalchemy import bindparam, text
 
+from . import advisory_projection as admission
+
 from .evaluation_limits import EvaluationLimitExceeded
 from .findings import (
     RULESET_VERSION,
@@ -336,6 +338,7 @@ class SqlFindingStore:
                 WHERE (:site_id IS NULL OR site_id = :site_id)
                   AND (:asset_id IS NULL OR asset_id = :asset_id)
                   AND (:sensor_id IS NULL OR sensor_id = :sensor_id)
+                  AND """ + admission.VISIBLE + """
                 ORDER BY updated_at DESC, finding_id
                 LIMIT :limit
                 """
@@ -344,7 +347,7 @@ class SqlFindingStore:
                 "site_id": site_id,
                 "asset_id": asset_id,
                 "sensor_id": sensor_id,
-                "limit": MAX_RECONCILE_RECORDS + 1,
+                "limit": MAX_RECONCILE_RECORDS + 1, **admission.bindings(connection),
             },
         ).mappings().all()
         if len(rows) > MAX_RECONCILE_RECORDS:
@@ -385,7 +388,14 @@ class SqlFindingStore:
                 sensor_id=sensor_id,
             )
             existing_by_key = {str(row["dedupe_key"]): row for row in scoped}
+            allowed = admission.allowed_candidates(connection, snapshot.candidates)
             for candidate in snapshot.candidates:
+                if candidate.rule_id in admission.RULES and not any(
+                    ev.evidence_type == "vulnerability-match"
+                    and (candidate.site_id, candidate.asset_id, ev.evidence_ref) in allowed
+                    for ev in candidate.evidence
+                ):
+                    continue
                 previous = existing_by_key.get(candidate.dedupe_key)
                 # A condition not verified for the current revision never
                 # opens or reopens a finding: it only keeps an open one.
@@ -680,11 +690,12 @@ class SqlFindingStore:
                     FROM findings
                     WHERE status IN ('active', 'acknowledged')
                       AND (:site_id IS NULL OR site_id = :site_id)
+                      AND """ + admission.VISIBLE + """
                     ORDER BY site_id, asset_id, finding_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": MAX_RECONCILE_RECORDS + 1},
+                {"site_id": site_id, "limit": MAX_RECONCILE_RECORDS + 1, **admission.bindings(connection)},
             ).mappings().all()
             items = [dict(row) for row in rows]
             self._attach_evidence(connection, items)
@@ -1006,6 +1017,8 @@ class SqlFindingStore:
             where += (" AND " if where else " WHERE ") + "site_id = ANY(CAST(:authorized_sites AS text[]))"
             params["authorized_sites"] = list(authorized_sites)
         with self._engine().begin() as connection:
+            where += (" AND " if where else " WHERE ") + admission.VISIBLE
+            params.update(admission.bindings(connection))
             total = int(
                 connection.execute(text("SELECT COUNT(*) FROM findings" + where), params).scalar_one()
             )
@@ -1059,8 +1072,8 @@ class SqlFindingStore:
         self.ensure_schema()
         with self._engine().begin() as connection:
             site_id = connection.execute(
-                text("SELECT site_id FROM findings WHERE finding_id = :finding_id"),
-                {"finding_id": finding_id},
+                text("SELECT site_id FROM findings WHERE finding_id = :finding_id AND " + admission.VISIBLE),
+                {"finding_id": finding_id, **admission.bindings(connection)},
             ).scalar()
         return None if site_id is None else str(site_id)
 
@@ -1068,8 +1081,8 @@ class SqlFindingStore:
         self.ensure_schema()
         with self._engine().begin() as connection:
             row = connection.execute(
-                text("SELECT * FROM findings WHERE finding_id = :finding_id"),
-                {"finding_id": finding_id},
+                text("SELECT * FROM findings WHERE finding_id = :finding_id AND " + admission.VISIBLE),
+                {"finding_id": finding_id, **admission.bindings(connection)},
             ).mappings().first()
             if row is None:
                 return None
@@ -1173,9 +1186,10 @@ class SqlFindingStore:
                     """
                     SELECT * FROM asset_risk_scores
                     WHERE site_id = :site_id AND asset_id = :asset_id
+                      AND """ + admission.score("asset_risk_scores") + """
                     """
                 ),
-                {"site_id": site_id, "asset_id": asset_id},
+                {"site_id": site_id, "asset_id": asset_id, **admission.bindings(connection)},
             ).mappings().first()
             if row is None:
                 return None
@@ -1192,8 +1206,8 @@ class SqlFindingStore:
         self.ensure_schema()
         with self._engine().begin() as connection:
             row = connection.execute(
-                text("SELECT * FROM site_risk_scores WHERE site_id = :site_id"),
-                {"site_id": site_id},
+                text("SELECT * FROM site_risk_scores WHERE site_id = :site_id AND " + admission.score("site_risk_scores")),
+                {"site_id": site_id, **admission.bindings(connection)},
             ).mappings().first()
             if row is None:
                 return None
@@ -1219,29 +1233,30 @@ class SqlFindingStore:
         sites = list(authorized_sites) if authorized_sites is not None else None
         granted = "(CAST(:sites AS text[]) IS NULL OR site_id = ANY(CAST(:sites AS text[])))"
         with self._engine().begin() as connection:
+            scope = admission.bindings(connection)
             site_rows = connection.execute(
                 text(
                     """
                     SELECT * FROM site_risk_scores
                     WHERE (:site_id IS NULL OR site_id = :site_id)
-                      AND """ + granted + """
+                      AND """ + granted + " AND " + admission.score("site_risk_scores") + """
                     ORDER BY score DESC, site_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": bounded_limit, "sites": sites},
+                {"site_id": site_id, "limit": bounded_limit, "sites": sites, **scope},
             ).mappings().all()
             asset_rows = connection.execute(
                 text(
                     """
                     SELECT * FROM asset_risk_scores
                     WHERE (:site_id IS NULL OR site_id = :site_id)
-                      AND """ + granted + """
+                      AND """ + granted + " AND " + admission.score("asset_risk_scores") + """
                     ORDER BY score DESC, site_id, asset_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": bounded_limit, "sites": sites},
+                {"site_id": site_id, "limit": bounded_limit, "sites": sites, **scope},
             ).mappings().all()
             severity_rows = connection.execute(
                 text(
@@ -1250,12 +1265,12 @@ class SqlFindingStore:
                     FROM findings
                     WHERE status IN ('active', 'acknowledged')
                       AND (:site_id IS NULL OR site_id = :site_id)
-                      AND """ + granted + """
+                      AND """ + granted + " AND " + admission.VISIBLE + """
                     GROUP BY severity
                     ORDER BY severity
                     """
                 ),
-                {"site_id": site_id, "sites": sites},
+                {"site_id": site_id, "sites": sites, **scope},
             ).mappings().all()
             site_items = [dict(row) for row in site_rows]
             asset_items = [dict(row) for row in asset_rows]

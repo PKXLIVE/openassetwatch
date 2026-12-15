@@ -953,14 +953,30 @@ class ReadOnlyHubTools:
 
     def _project_advisory_feed_evidence(self, item: dict[str, Any]) -> dict[str, Any]:
         preview = item.get("preview") if isinstance(item.get("preview"), dict) else {}
+        eligibility = preview.get("operational_eligibility")
+        eligibility = eligibility if isinstance(eligibility, dict) else {}
+        error_code = _text(item.get("error_code"), limit=80)
+        # Refused input stays retained as evidence of the refusal only: its
+        # advisory content is never offered, counted or cited.
+        quarantined = eligibility.get("status") == "refused" or error_code.startswith("eligibility-")
+        if quarantined:
+            preview = {}
         return {
             "run_id": _text(item.get("run_id"), limit=80),
             "activation_id": _text(item.get("activation_id"), limit=80) or None,
             "activation_action": _text(item.get("action"), limit=16) or None,
-            "catalog_id": _text(item.get("catalog_id"), limit=80) or None,
+            "catalog_id": None if quarantined else (_text(item.get("catalog_id"), limit=80) or None),
+            "operational_eligibility": (
+                "refused" if quarantined else (_text(eligibility.get("status"), limit=16) or "not-recorded")
+            ),
+            "eligibility_code": (
+                (error_code if error_code.startswith("eligibility-") else _text(eligibility.get("code"), limit=80))
+                if quarantined
+                else None
+            ),
             "source_id": _text(item.get("source_id"), limit=64),
             "state": _text(item.get("state"), limit=40),
-            "catalog_version": _text(item.get("catalog_version"), limit=120) or None,
+            "catalog_version": None if quarantined else (_text(item.get("catalog_version"), limit=120) or None),
             "catalog_sequence": int(item.get("catalog_sequence") or 0),
             "publisher_key_id": _text(item.get("publisher_key_id"), limit=96) or None,
             "manifest_digest": _text(item.get("manifest_digest"), limit=64) or None,
@@ -977,7 +993,7 @@ class ReadOnlyHubTools:
             ],
             "activation_impact": (
                 item.get("activation_impact")
-                if isinstance(item.get("activation_impact"), dict)
+                if isinstance(item.get("activation_impact"), dict) and not quarantined
                 else {}
             ),
             "error_code": _text(item.get("error_code"), limit=80) or None,
@@ -1957,6 +1973,7 @@ class ReadOnlyHubTools:
                     item
                     for item in self.advisory_feed_evidence
                     if item["state"] in {"pending_approval", "approved"}
+                    and item["operational_eligibility"] != "refused"
                 ]
             )
         if tool_name == "advisory_activation_impact":
@@ -2369,7 +2386,10 @@ class ReadOnlyHubTools:
                     evidence_id=run_id,
                     evidence_type="signed_advisory_feed_run",
                     summary=(
-                        f"{run_id}: source {item['source_id']} catalog "
+                        f"{run_id}: source {item['source_id']} input refused by operational eligibility "
+                        f"({item['eligibility_code'] or 'unknown'}); its advisory content is quarantined."
+                        if item["operational_eligibility"] == "refused"
+                        else f"{run_id}: source {item['source_id']} catalog "
                         f"{item['catalog_version'] or 'unknown'} is {item['state']}; "
                         f"signature {item['signature_status']}, license {item['license_status']}."
                     ),

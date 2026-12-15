@@ -12,7 +12,6 @@ from sqlalchemy import bindparam, text
 from sqlalchemy.exc import IntegrityError
 
 from .advisory_catalog import AdvisoryCatalog
-from .advisory_store import import_catalog
 
 
 RUN_STATES = (
@@ -48,6 +47,15 @@ MAX_RUN_OFFSET = 10_000
 MAX_ERROR_SUMMARY = 240
 MAX_ACTOR = 120
 MAX_RETAINED_CATALOGS_PER_SOURCE = 100
+
+
+def refuse_unadmitted_import(connection: Any, **_: Any) -> dict[str, Any]:
+    """Default importer: operational advisory state is written only with a proven admission."""
+
+    raise AdvisorySyncStoreError(
+        "eligibility-admission-missing",
+        "catalog activation requires the operational eligibility proof",
+    )
 
 
 def _require_activation_preview_baseline(
@@ -246,6 +254,9 @@ def _project_catalog(row: Any, *, include_bytes: bool = False) -> dict[str, Any]
 
 
 class SqlAdvisorySyncStore:
+    # Writes operational advisory state: the service must gate every activation and rollback.
+    admits_operational_imports = True
+
     def __init__(self) -> None:
         self._schema_ready = False
 
@@ -713,7 +724,7 @@ class SqlAdvisorySyncStore:
         catalog: Any,
         catalog_checksum: str,
         actor: str,
-        catalog_importer: Callable[..., dict[str, Any]] = import_catalog,
+        catalog_importer: Callable[..., dict[str, Any]] = refuse_unadmitted_import,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         activated = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
@@ -842,7 +853,7 @@ class SqlAdvisorySyncStore:
         catalog_checksum: str,
         actor: str,
         cooldown_seconds: int,
-        catalog_importer: Callable[..., dict[str, Any]] = import_catalog,
+        catalog_importer: Callable[..., dict[str, Any]] = refuse_unadmitted_import,
         now: datetime | None = None,
     ) -> dict[str, Any]:
         rolled_back = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)

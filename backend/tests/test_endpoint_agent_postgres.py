@@ -68,6 +68,10 @@ class EndpointAgentPostgresTests(unittest.TestCase):
         )
         with self.admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
+            # Only this fixture owns this newly created database.
+            connection.exec_driver_sql(
+                f"ALTER DATABASE \"{self.database_name}\" SET openassetwatch.isolation = 'isolated-laboratory'"
+            )
         self.database_engine = create_engine(
             parsed.set(database=self.database_name), poolclass=NullPool
         )

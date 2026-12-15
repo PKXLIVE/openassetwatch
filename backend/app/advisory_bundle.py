@@ -430,6 +430,89 @@ def verify_bundle(
     )
 
 
+def verify_retained_bundle(
+    *,
+    manifest_bytes: bytes,
+    signature_bytes: bytes,
+    payload_bytes: bytes,
+    source: FeedSource,
+    registry: ReviewedFeedRegistry,
+) -> VerifiedBundle:
+    """Re-prove the identity of retained signed bytes without the time policy.
+
+    Activation and rollback act on bytes verified earlier. This checks again,
+    from the bytes alone, that the manifest is signed by a key the reviewed
+    source trusts, that the payload and catalog are the signed ones, and that
+    source, license, attribution and counts still match the reviewed source.
+    Key status and validity times are policy decided by the caller.
+    """
+
+    manifest = parse_manifest_bytes(manifest_bytes, maximum_bytes=source.limits.maximum_manifest_bytes)
+    if manifest.source_id != source.source_id:
+        raise BundleVerificationError("source-mismatch", "retained manifest source does not match the reviewed source")
+    if manifest.publisher_key_id not in source.trusted_publisher_key_ids:
+        raise BundleVerificationError("publisher-substitution", "retained manifest publisher is not approved for this source")
+    try:
+        publisher = registry.publisher_key(manifest.publisher_key_id)
+    except RegistryError as exc:
+        raise BundleVerificationError(exc.code, exc.summary) from exc
+    # Retained rows hold the decoded 64-byte signature; a detached file holds base64.
+    signature = (
+        bytes(signature_bytes)
+        if len(signature_bytes) == 64
+        else decode_signature(signature_bytes, maximum_bytes=source.limits.maximum_signature_bytes)
+    )
+    try:
+        Ed25519PublicKey.from_public_bytes(publisher.public_key_bytes()).verify(signature, manifest_bytes)
+    except (InvalidSignature, ValueError) as exc:
+        raise BundleVerificationError("signature-invalid", "retained manifest signature is invalid") from exc
+    if manifest.license_identifier not in source.accepted_licenses:
+        raise BundleVerificationError("license-mismatch", "retained license is not approved for this source")
+    if manifest.attribution != source.required_attribution:
+        raise BundleVerificationError("attribution-missing", "retained attribution does not match the reviewed source policy")
+    expected_kind = "kev-prioritization" if source.adapter_type == "cisa-kev-v1" else "advisory-catalog"
+    if manifest.payload_kind != expected_kind or manifest.payload_name != source.expected_payload_name:
+        raise BundleVerificationError("payload-kind-mismatch", "retained payload does not match reviewed source configuration")
+    if len(payload_bytes) != manifest.compressed_bytes or hashlib.sha256(payload_bytes).hexdigest() != manifest.payload_sha256:
+        raise BundleVerificationError("payload-digest-mismatch", "retained payload is not the signed payload")
+    decoded = (
+        _decompress_gzip(
+            payload_bytes,
+            maximum_bytes=source.limits.maximum_uncompressed_bytes,
+            maximum_ratio=source.limits.maximum_expansion_ratio,
+        )
+        if manifest.payload_compression == "gzip"
+        else payload_bytes
+    )
+    if len(decoded) != manifest.uncompressed_bytes:
+        raise BundleVerificationError("uncompressed-size-mismatch", "retained payload size does not match the signed manifest")
+    try:
+        if source.adapter_type == "cisa-kev-v1":
+            catalog, checksum = parse_kev_catalog_bytes(decoded)
+        else:
+            catalog, checksum = parse_catalog_bytes(decoded)
+    except (CatalogValidationError, KevValidationError) as exc:
+        raise BundleVerificationError("catalog-invalid", "retained payload is not a valid reviewed catalog") from exc
+    _verify_catalog_metadata(catalog, manifest, source)
+    canonical = (
+        canonical_kev_bytes(catalog)
+        if isinstance(catalog, KevCatalog)
+        else json.dumps(catalog.model_dump(mode="json"), ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    )
+    return VerifiedBundle(
+        manifest=manifest,
+        manifest_bytes=manifest_bytes,
+        manifest_digest=hashlib.sha256(manifest_bytes).hexdigest(),
+        signature=signature,
+        publisher=publisher,
+        payload_bytes=payload_bytes,
+        payload_digest=manifest.payload_sha256,
+        catalog_bytes=canonical,
+        catalog=catalog,
+        catalog_checksum=checksum,
+    )
+
+
 def verify_manifest(
     *,
     manifest_bytes: bytes,

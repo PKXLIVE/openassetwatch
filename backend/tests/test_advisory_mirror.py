@@ -521,6 +521,9 @@ class AdvisoryMirrorHubContractTests(unittest.TestCase):
             service = AdvisorySyncService(
                 registry=registry,
                 store=store,
+                # The signed-mirror contract here is laboratory-only and uses
+                # an in-memory run store. It must not create a SQL dependency.
+                advisory_store=SimpleNamespace(),
                 downloader=downloader,
                 staging=PrivateStagingArea((root / "private-staging").absolute()),
                 now=lambda: NOW + timedelta(minutes=3),

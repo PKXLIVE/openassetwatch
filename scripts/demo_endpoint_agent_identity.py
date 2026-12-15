@@ -165,9 +165,14 @@ def build_demo() -> dict:
         poolclass=NullPool,
     )
     database_engine = None
+    created = False
     try:
         with admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{database_name}"')
+            created = True
+            connection.exec_driver_sql(
+                f"ALTER DATABASE \"{database_name}\" SET openassetwatch.isolation = 'isolated-laboratory'"
+            )
         database_engine = create_engine(
             parsed.set(database=database_name),
             poolclass=NullPool,
@@ -431,7 +436,7 @@ def build_demo() -> dict:
     finally:
         if database_engine is not None:
             database_engine.dispose()
-        if DATABASE_NAME.fullmatch(database_name):
+        if created and DATABASE_NAME.fullmatch(database_name):
             with admin_engine.connect() as connection:
                 connection.execute(
                     text(

@@ -156,3 +156,28 @@ in `docs/DATABASE_MIGRATIONS.md`.
 Do not commit generated environments or caches. `.gitignore` excludes `.venv/`,
 Python cache directories, pytest cache, build/dist output, and local Go cache
 directories.
+
+## Synthetic data requires a dedicated database
+
+The seed script and Compose demo-seed service must refuse undeclared databases.
+Neither grants itself isolation. Native software demos, their benchmark and the
+endpoint identity demo declare only their own newly created random databases.
+Use a disposable server. Never use Alpha, a recovery volume or a shared project.
+
+For manual seeding use an isolated disposable development stack with its
+approved account. Generate a fresh database name such as oaw_demo_ followed
+by a UUID in hexadecimal. Run CREATE DATABASE for that name and stop on
+failure. Only after successful creation, on the same server, issue this
+declaration with the exact generated name substituted for DEMO_NAME.
+
+    ALTER DATABASE DEMO_NAME SET openassetwatch.isolation = 'isolated-laboratory';
+
+Pass the dedicated URL through the private DATABASE_URL environment of
+the demo process. With the development Compose stack, supply the override
+from a dedicated shell using the following command.
+
+    docker compose run --rm --no-deps -e DATABASE_URL demo-seed
+
+Run the isolated backend with the same dedicated database to view the demo.
+Leave shared service configuration and volumes unchanged. Retire the disposable
+database after the demonstration.

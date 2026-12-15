@@ -17,6 +17,8 @@ from typing import Any, Mapping, Sequence
 
 from sqlalchemy import text
 
+from . import advisory_projection as admission
+
 from .findings import RULES_BY_ID
 from .verification import (
     CONFLICT_RULES,
@@ -422,13 +424,13 @@ class SqlVerificationStore:
                         JOIN unnest(CAST(:site_ids AS TEXT[]), CAST(:asset_ids AS TEXT[]))
                              AS wanted(site_id, asset_id)
                           ON wanted.site_id = f.site_id AND wanted.asset_id = f.asset_id
-                        WHERE f.rule_id = ANY(:rules) AND f.status <> 'resolved'
+                        WHERE f.rule_id = ANY(:rules) AND f.status <> 'resolved' AND """ + admission.DECISION + """
                         """
                     ),
                     {
                         "site_ids": [a[0] for a in assets],
                         "asset_ids": [a[1] for a in assets],
-                        "rules": sorted(CONFLICT_RULES),
+                        "rules": sorted(CONFLICT_RULES), **admission.bindings(connection),
                     },
                 ).mappings()
             }
@@ -483,8 +485,7 @@ class SqlVerificationStore:
         SELECT finding_id, site_id, rule_id, subject_type, asset_id, sensor_id,
                title, recommendation, status, evidence_observed_at, evidence_freshness,
                evaluated_at, resolved_at, resolution_basis, reopen_count
-        FROM findings
-    """
+        FROM findings WHERE """ + admission.VISIBLE
 
     # ------------------------------------------------------------ reconcile
 
@@ -515,7 +516,7 @@ class SqlVerificationStore:
                 text(
                     self._FINDING_SELECT
                     + """
-                    WHERE (:site_id IS NULL OR site_id = :site_id)
+                    AND (:site_id IS NULL OR site_id = :site_id)
                       AND (:asset_id IS NULL OR asset_id = :asset_id)
                       AND (:sensor_id IS NULL OR sensor_id = :sensor_id)
                       AND finding_id IN (
@@ -527,7 +528,7 @@ class SqlVerificationStore:
                     """
                 ),
                 {"site_id": site_id, "asset_id": asset_id, "sensor_id": sensor_id,
-                 "limit": MAX_VERIFICATION_RECORDS + 1},
+                 **admission.bindings(connection), "limit": MAX_VERIFICATION_RECORDS + 1},
             ).mappings().all()
             limited = len(findings) > MAX_VERIFICATION_RECORDS
             findings = findings[:MAX_VERIFICATION_RECORDS]
@@ -820,8 +821,8 @@ class SqlVerificationStore:
         self.ensure_schema()
         with self._engine().begin() as connection:
             row = connection.execute(
-                text(self._FINDING_SELECT + " WHERE finding_id = :finding_id"),
-                {"finding_id": finding_id},
+                text(self._FINDING_SELECT + " AND finding_id = :finding_id"),
+                {"finding_id": finding_id, **admission.bindings(connection)},
             ).mappings().first()
             if row is None:
                 return None
@@ -883,7 +884,7 @@ class SqlVerificationStore:
                 text(
                     self._FINDING_SELECT
                     + """
-                    WHERE finding_id IN (
+                    AND finding_id IN (
                         SELECT finding_id FROM finding_work_items
                         WHERE work_status = 'done'
                           AND (:site_id IS NULL OR site_id = :site_id)
@@ -897,7 +898,7 @@ class SqlVerificationStore:
                     "site_id": site_id,
                     # Operator grants: applied before the record cap, filters and page.
                     "sites": list(authorized_sites) if authorized_sites is not None else None,
-                    "limit": MAX_VERIFICATION_RECORDS + 1,
+                    **admission.bindings(connection), "limit": MAX_VERIFICATION_RECORDS + 1,
                 },
             ).mappings().all()
             if len(rows) > MAX_VERIFICATION_RECORDS:
