@@ -91,5 +91,62 @@ test("history strips actor and payload, current projects declarations and adviso
     correlations: [{ purl: "pkg:npm/x@1", advisory_id: "id", basis: "exact-version-listed", source: "vendor",
       catalog_import_id: "import", advisory_checksum: artifact, dependency_depth: 0, range_ids: [] }] };
   const response = await post("current&artifact=" + artifact);
-  assert.equal((await response.json()).correlations[0].basis, "exact-version-listed");
+  const body = await response.json();
+  assert.equal(body.correlations[0].basis, "exact-version-listed");
+  assert.deepEqual(body.packages[0].unspecified, []);
+  reply.graph.packages[0].unspecified = ["MIT"];
+  const licenses = await (await post("current&artifact=" + artifact)).json();
+  assert.deepEqual(licenses.packages[0].unspecified, ["MIT"]);
+  assert.deepEqual(licenses.packages[0].declared, []);
+  reply.graph.packages[0].unspecified = [null];
+  assert.equal((await post("current&artifact=" + artifact)).status, 502);
+});
+
+const component = { name: "tool", version: "2", purl: "pkg:npm/tool@2", freshness: "fresh" };
+test("asset export binds the session, projects only inventory and never accepts a partial page", async t => {
+  const snapshot = { site_id: "lab", asset_id: "ws", components: [{ ...component, secret: "hidden" }], raw: "hidden" };
+  let reply = snapshot;
+  const upstream = t.mock.method(globalThis, "fetch", async () => Response.json(reply));
+  assert.equal((await post("export", "{}")).status, 413);
+  assert.equal((await post("export&site=other")).status, 400);
+  assert.equal((await post("export", undefined, { "X-OpenAssetWatch-CSRF": "" })).status, 403);
+  assert.equal(upstream.mock.callCount(), 0);
+  assert.deepEqual(await (await post("export")).json(), { components: [component] });
+  const [url, init] = upstream.mock.calls[0].arguments;
+  assert.equal(url.pathname, "/api/v1/sites/lab/sbom/ws/export");
+  assert.equal(init.method, "POST");
+  assert.equal(init.body, undefined);
+  assert.equal(init.headers.Cookie, session);
+  assert.equal(init.headers["X-OpenAssetWatch-CSRF"], "token");
+  for (const changes of [{ site_id: "other" }, { asset_id: "other" }, { more: true }, { truncated: true },
+    { total: 2 }, { components: [{ ...component, version: null }] },
+    { components: [{ ...component, purl: "pkg:npm/tool@3" }] },
+    { components: [{ ...component, purl: "pkg:npm/tool@2?token=hidden" }] }, { components: [{ ...component, name: null }] }, { components: Array(10001).fill(component) }]) {
+    reply = { ...snapshot, ...changes };
+    assert.equal((await post("export")).status, 502);
+  }
+  reply = { ...snapshot, components: Array(10000).fill(component) };
+  assert.equal((await (await post("export")).json()).components.length, 10000);
+  upstream.mock.mockImplementation(async () => new Response("hidden", { status: 403 }));
+  const denied = await post("export");
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch(await denied.text(), /hidden/);
+});
+
+test("inventory downloads retain duplicates and omit absent identity fields and private data", async () => {
+  const { inventoryDocument } = await import("../app/workspaces/sbom-export.ts");
+  const rows = [component, { ...component, name: "abc", version: null, purl: null, raw: "hidden" }, component];
+  const cdx = inventoryDocument("cyclonedx", rows);
+  assert.equal(cdx.specVersion, "1.6");
+  assert.deepEqual(cdx.components.map(c => c.name), ["abc", "tool", "tool"]);
+  assert.equal(new Set(cdx.components.map(c => c["bom-ref"])).size, 3);
+  assert.equal(cdx.components[1].purl, component.purl);
+  assert.equal(cdx.components[1].properties[0].value, "fresh");
+  const spdx = inventoryDocument("spdx", rows);
+  assert.equal(spdx.spdxVersion, "SPDX-2.3");
+  assert.equal(spdx.packages[1].versionInfo, "2");
+  assert.equal(spdx.packages[1].externalRefs[0].referenceLocator, component.purl);
+  assert.deepEqual(spdx.relationships.map(r => r.relatedSpdxElement), spdx.packages.map(p => p.SPDXID));
+  assert.doesNotMatch(JSON.stringify([cdx, spdx]), /hidden|null/);
+  assert.throws(() => inventoryDocument("csv", rows));
 });

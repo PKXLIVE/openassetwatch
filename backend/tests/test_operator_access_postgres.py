@@ -156,6 +156,13 @@ class OperatorAccessPostgresTests(unittest.TestCase):
             username="admin", display_name="Administrator", password_hash=oa.hash_password(ADMIN_PASSWORD))
         from app.main import app
 
+        # Both request modules import get_engine by name. Rebind these aliases on
+        # every fixture, including when a previous test imported the application.
+        for target in ("app.main.get_engine", "app.sbom_history.get_engine"):
+            patcher = patch(target, return_value=self.database_engine)
+            patcher.start()
+            self.patchers.append(patcher)
+
         self.server = LiveServer(app).__enter__()
 
     def _clock(self, connection: Any) -> datetime:
