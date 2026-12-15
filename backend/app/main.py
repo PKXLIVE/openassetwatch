@@ -244,6 +244,7 @@ from .vendor_catalog import configured_catalog_status
 from .advisory_store import SqlAdvisoryStore
 from .sbom_api import build_sbom_router, current_imports
 from .sbom_history import sbom_history
+from .exclusion_api import exclusions, current_adjustments
 from .sbom_service import configured_pins
 from .advisory_feed_registry import RegistryError
 from .advisory_sync_contracts import (
@@ -459,6 +460,8 @@ class BoundedRequestBodyMiddleware:
             return
         path = str(scope.get("path") or "")
         limit = self.LIMITS.get(path)
+        if scope.get("method") == "POST" and re.fullmatch(r"/api/v1/sites/[^/]+/exclusions", path):
+            limit = 32 << 10
         if (path.endswith("/sbom/preview") and scope.get("method") == "POST"
                 and re.fullmatch(r"/api/v1/sites/[^/]+/sbom/preview", path)):
             limit = 2 << 20
@@ -1896,6 +1899,7 @@ def _sbom_approved_imports(site_id: str):
     return current_imports(site_id, engine=get_engine(), sync_store=_advisory_sync_store(), pins=pins)
 
 
+app.add_api_route("/api/v1/sites/{site_id}/exclusions", exclusions, methods=["POST"])
 app.add_api_route("/api/v1/sites/{site_id}/sbom/{asset}/history", sbom_history, methods=["POST"])
 for _route in build_sbom_router(store=_advisory_store(), approved_imports=_sbom_approved_imports).routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name)
@@ -3936,6 +3940,7 @@ def _critical_exposure_reader() -> CriticalExposureReader:
         exposure_store=_exposure_evidence_store(),
         kev_store=_kev_store(),
         advisory_store=_advisory_store(),
+        adjustments=current_adjustments,
     )
 
 

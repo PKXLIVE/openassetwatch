@@ -2667,6 +2667,9 @@ def _advisor_exposure_view(item: Mapping[str, Any]) -> dict[str, Any]:
         "applicability": {
             "match_id": short("applicability", "match_id", limit=40),
             "match_status": short("applicability", "match_status", limit=32),
+            **({"exclusion": {key: short("applicability", "exclusion", key, limit=96)
+                              for key in ("outcome", "record_id", "revision", "evaluated_at", "expires_at")}}
+               if get("applicability", "exclusion") else {}),
             "affected_range": short("applicability", "affected_range", limit=300),
             "fixed_version": short("applicability", "fixed_version"),
             "advisory": {
@@ -2732,6 +2735,16 @@ def _critical_exposure_answer(item: Mapping[str, Any]) -> tuple[str, str]:
         f"{controls.get('effectiveness')}. Priority basis: {', '.join(item.get('priority_basis') or []) or 'none'}. "
         f"Unknown or not sourced: {unknowns}."
     )
+    adjustment = applicability.get("exclusion")
+    if adjustment:
+        outcome = adjustment.get("outcome")
+        if outcome in {"risk-accepted", "out-of-scope", "control-mitigated"} and all(
+                adjustment.get(key) for key in ("record_id", "revision", "evaluated_at", "expires_at")):
+            answer += (f" Exclusion {adjustment['record_id']} revision {adjustment['revision']} "
+                       f"was {outcome} at {adjustment['evaluated_at']} and expires at {adjustment['expires_at']}. "
+                       "This does not verify remediation or change the vulnerability match.")
+        elif outcome != "counted":
+            answer += " Exclusion evidence is uncertain. Retain the gross priority."
     return answer, str(item.get("remediation_action") or "")
 
 
