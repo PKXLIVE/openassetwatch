@@ -129,7 +129,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
     admin_engine: Engine
     database_engine: Engine
 
-    def setUp(self) -> None:
+    def setUp(self, *, synthetic_recovery: bool = False) -> None:
         parsed = make_url(os.environ["DATABASE_URL"])
         self.database_name = f"openassetwatch_operator_test_{uuid4().hex[:16]}"
         self.assertRegex(self.database_name, DATABASE_NAME)
@@ -137,6 +137,12 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                                           poolclass=NullPool)
         with self.admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
+            # Derived suites (especially vendor-history refusal tests) default to undeclared.
+            if type(self) is OperatorAccessPostgresTests or synthetic_recovery:
+                # Only this fixture owns this newly created database.
+                connection.exec_driver_sql(
+                    f"ALTER DATABASE \"{self.database_name}\" SET openassetwatch.isolation = 'isolated-laboratory'"
+                )
         self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
         migrate_database_schema(self.database_engine)
         self.offset = timedelta(0)
@@ -167,6 +173,32 @@ class OperatorAccessPostgresTests(unittest.TestCase):
 
     def _clock(self, connection: Any) -> datetime:
         return database_clock(connection) + self.offset
+
+    def test_held_connection_cannot_restore_revoked_isolation(self):
+        from app.advisory_store import laboratory_declared, laboratory_write_refused
+
+        with self.database_engine.connect() as held:
+            self.assertTrue(laboratory_declared(held))
+            held.commit()
+            with self.admin_engine.connect() as admin:
+                admin.exec_driver_sql(f'ALTER DATABASE "{self.database_name}" RESET openassetwatch.isolation')
+            self.assertEqual(held.exec_driver_sql(
+                "SELECT current_setting('openassetwatch.isolation', true)").scalar_one(), "isolated-laboratory")
+            self.assertFalse(laboratory_declared(held))
+            self.assertTrue(laboratory_write_refused(held))
+        with self.database_engine.begin() as fresh:
+            fresh.exec_driver_sql("SET LOCAL openassetwatch.isolation = 'isolated-laboratory'")
+            self.assertFalse(laboratory_declared(fresh))
+            self.assertTrue(laboratory_write_refused(fresh))
+
+    def test_fixture_declares_only_its_created_database(self) -> None:
+        from app.advisory_store import laboratory_declared
+
+        with self.database_engine.connect() as connection:
+            self.assertEqual(connection.exec_driver_sql("SELECT current_database()").scalar_one(), self.database_name)
+            self.assertTrue(laboratory_declared(connection))
+        with self.admin_engine.connect() as connection:
+            self.assertFalse(laboratory_declared(connection))
 
     def tearDown(self) -> None:
         self.server.__exit__(None, None, None)

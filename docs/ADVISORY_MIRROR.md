@@ -181,14 +181,20 @@ only for the test. It exercises the production SQL stores through remote mirror
 preview, approval, activation, restart, and offline last-known-good recovery:
 
 ```powershell
-docker compose exec -T postgres createdb -U openassetwatch oaw_mirror_validation
+$fixture = "oaw_mirror_" + [guid]::NewGuid().ToString("N")
+docker compose exec -T postgres createdb -U openassetwatch $fixture
+if ($LASTEXITCODE -ne 0) { throw "Creation failed. Do not touch the target." }
+docker compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U openassetwatch -d postgres -c "ALTER DATABASE $fixture SET openassetwatch.isolation = 'isolated-laboratory'"
+if ($LASTEXITCODE -ne 0) { throw "Declaration failed. Stop before testing." }
 docker compose run --rm --no-deps --volume "${PWD}:/workspace" `
   --workdir /workspace/backend `
   -e PYTHONDONTWRITEBYTECODE=1 `
   -e OPENASSETWATCH_MIRROR_POSTGRES_TEST=1 `
-  -e OPENASSETWATCH_MIRROR_POSTGRES_DATABASE=oaw_mirror_validation `
+  -e OPENASSETWATCH_MIRROR_POSTGRES_DATABASE=$fixture `
   backend python -m unittest -v tests.test_advisory_mirror_postgres
-docker compose exec -T postgres dropdb -U openassetwatch oaw_mirror_validation
+$testExit = $LASTEXITCODE
+docker compose exec -T postgres dropdb -U openassetwatch $fixture
+if ($LASTEXITCODE -ne 0 -or $testExit -ne 0) { throw "Validation or fixture cleanup failed." }
 ```
 
 Use a unique disposable name, verify it does not already exist, and drop only

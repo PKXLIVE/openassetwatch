@@ -56,6 +56,11 @@ from demo_osv_pypi_publisher import (  # noqa: E402
 @unittest.skipUnless(ENABLED, "requires an explicitly isolated PostgreSQL validation database")
 class AdvisoryMirrorPostgresIntegrationTests(unittest.TestCase):
     def test_remote_mirror_preview_approval_activation_and_offline_lkg_persist(self) -> None:
+        from app.advisory_store import laboratory_declared
+        from app.database import get_engine
+
+        with get_engine().connect() as connection:
+            self.assertTrue(laboratory_declared(connection), "dedicated declared mirror fixture required")
         ensure_database_schema()
         bundle_key = Ed25519PrivateKey.generate()
         index_key = Ed25519PrivateKey.generate()

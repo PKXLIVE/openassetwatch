@@ -12,7 +12,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -27,6 +27,14 @@ MAX_FEED_ALIASES = 640_000
 MAX_FEED_REFERENCES = 320_000
 SOURCE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{2,63}$")
 KEY_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{2,95}$")
+
+# Reviewed positive allowlist of isolated laboratory sources: the source ID and
+# the catalog source it must carry. Only these may activate synthetic input,
+# and they may activate nothing else. Every other source is operational.
+LABORATORY_SOURCES: dict[str, str] = {
+    "openassetwatch-synthetic-signed": "OpenAssetWatch Synthetic Advisory Laboratory",
+    "openassetwatch-synthetic-osv-pypi": "OpenAssetWatch Synthetic OSV PyPI Publisher Fixture",
+}
 
 
 class RegistryError(ValueError):
@@ -163,6 +171,20 @@ class FeedLimits(_StrictModel):
         return self
 
 
+class VendorImportBinding(_StrictModel):
+    """The reviewed vendor import a source publishes, pinned by digest.
+
+    The registry is reviewed configuration, so licence approval, input class
+    and the mapping revision come from here, never from an import report.
+    ``profile`` is the exact reviewed import profile document.
+    """
+
+    profile: dict[str, Any]
+    profile_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+    mapping_catalog_version: str = Field(..., min_length=1, max_length=80)
+    mapping_catalog_sha256: str = Field(..., pattern=r"^[0-9a-f]{64}$")
+
+
 class FeedSource(_StrictModel):
     source_id: str = Field(..., min_length=3, max_length=64)
     display_name: str = Field(..., min_length=1, max_length=120)
@@ -191,6 +213,7 @@ class FeedSource(_StrictModel):
     limits: FeedLimits
     documentation_url: str = Field(..., min_length=8, max_length=500)
     documentation_note: str = Field(..., min_length=1, max_length=500)
+    vendor_import: VendorImportBinding | None = None
 
     @field_validator("source_id")
     @classmethod
@@ -435,6 +458,18 @@ class ReviewedFeedRegistry:
             }
             for source in sorted(self._sources.values(), key=lambda item: item.source_id)
         ]
+
+
+def is_laboratory_source(source: FeedSource) -> bool:
+    """True only for an allowlisted laboratory source carrying its reviewed catalog source."""
+
+    expected = LABORATORY_SOURCES.get(source.source_id)
+    return (
+        expected is not None
+        and source.expected_catalog_source == expected
+        and source.adapter_type == "oaw-catalog-v1"
+        and source.vendor_import is None
+    )
 
 
 def load_reviewed_feed_registry(base_path: Path | None = None) -> ReviewedFeedRegistry:

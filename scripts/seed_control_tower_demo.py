@@ -370,7 +370,15 @@ class SqlDemoSeedStore(DemoSeedStore):
         self.create_site = create_site
         self.ensure_database_schema = ensure_database_schema
         self.engine = get_engine()
+        from app.advisory_store import advisory_evaluation_scope, laboratory_declared
+
+        with self.engine.connect() as connection:
+            if not laboratory_declared(connection):
+                raise RuntimeError("demo seed requires a dedicated declared laboratory database")
         self.ensure_database_schema()
+        with self.engine.connect() as connection:
+            if advisory_evaluation_scope(connection).operational:
+                raise RuntimeError("demo seed refuses operational advisory data")
 
     def clear_demo_records(self) -> None:
         site_ids = [site.site_id for site in DEMO_SITES] + list(LEGACY_DEMO_SITE_IDS)

@@ -7,6 +7,7 @@ from datetime import timezone
 
 from sqlalchemy import text
 
+from .advisory_store import advisory_evaluation_scope
 from .product_identity import apply_product_identities, load_configured_product_mappings
 from .vulnerability_coverage import (
     MAX_COVERAGE_PAIRS, CoverageComponent, CoverageSource, EvaluationEvidence,
@@ -39,6 +40,11 @@ ORDER BY f.source_id
 
 def active_sources(connection):
     rows = connection.execute(text(_SOURCES)).mappings().all()
+    # An operational database counts only proven operational sources: retained
+    # laboratory or unproven activations are never coverage.
+    scope = advisory_evaluation_scope(connection)
+    if scope.operational:
+        rows = [row for row in rows if row["import_id"] in scope.operational_import_ids]
     # Ambiguous activation timestamps cannot establish a current revision.
     seen = set()
     result = {}

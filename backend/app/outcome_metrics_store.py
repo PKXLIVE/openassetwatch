@@ -13,6 +13,8 @@ from typing import Any, Mapping
 
 from sqlalchemy import text
 
+from . import advisory_projection as admission
+
 from .outcome_metrics import (
     CATALOG_VERSION,
     METRICS_BY_ID,
@@ -111,7 +113,7 @@ def _recording_since(connection: Any) -> dict[str, datetime | None]:
 def _load(connection: Any, definition: MetricDefinition, window: MetricWindow, site_id: str | None,
           now: datetime) -> MetricInputs:
     metric_id = definition.metric_id
-    params = {"site_id": site_id, "start": window.start, "end": window.end}
+    params = {"site_id": site_id, "start": window.start, "end": window.end, **admission.bindings(connection)}
     since = _recording_since(connection)
     values: dict[str, Any] = {"recording_since": since}
     truncated = False
@@ -128,7 +130,7 @@ def _load(connection: Any, definition: MetricDefinition, window: MetricWindow, s
             SELECT f.finding_id, f.first_seen_at, f.evidence_freshness, d.action_band
             FROM findings f
             LEFT JOIN finding_decisions d ON d.finding_id = f.finding_id AND d.decision_state = 'current'
-            WHERE f.status IN ('active', 'acknowledged') AND {_SITE.format(column="f.site_id")}
+            WHERE {admission.DECISION} AND f.status IN ('active', 'acknowledged') AND {_SITE.format(column="f.site_id")}
             ORDER BY f.finding_id
             """
         )
@@ -162,7 +164,7 @@ def _load(connection: Any, definition: MetricDefinition, window: MetricWindow, s
                    c.previous_action_band, c.transition_cause, f.created_at AS finding_created_at
             FROM changes c
             JOIN findings f ON f.finding_id = c.finding_id
-            WHERE c.evaluated_at >= :start OR (c.recency = 1 AND c.band IS NOT NULL)
+            WHERE {admission.DECISION} AND (c.evaluated_at >= :start OR (c.recency = 1 AND c.band IS NOT NULL))
             ORDER BY c.finding_id, c.revision
             """
         )
@@ -171,8 +173,8 @@ def _load(connection: Any, definition: MetricDefinition, window: MetricWindow, s
             f"""
             SELECT h.finding_id, h.revision, h.evaluated_at, h.decision_state, h.previous_decision_state,
                    h.action_band, h.previous_action_band, h.transition_cause
-            FROM finding_decision_history h
-            WHERE {_SITE.format(column="h.site_id")} AND h.evaluated_at >= :start AND h.evaluated_at < :end
+            FROM finding_decision_history h JOIN findings f ON f.finding_id=h.finding_id
+            WHERE {admission.DECISION} AND {_SITE.format(column="h.site_id")} AND h.evaluated_at >= :start AND h.evaluated_at < :end
             ORDER BY h.finding_id, h.revision
             """
         )
@@ -204,7 +206,7 @@ def _load(connection: Any, definition: MetricDefinition, window: MetricWindow, s
                          AND x.event_type = 'status_changed' AND x.from_status = 'done'
                    ) AS left_done_at
             FROM finding_work_events e
-            JOIN findings f ON f.finding_id = e.finding_id
+            JOIN findings f ON f.finding_id = e.finding_id AND {admission.DECISION}
             WHERE {_SITE.format(column="e.site_id")}
               AND e.event_type = 'status_changed' AND e.to_status = 'done' AND e.occurred_at < :end
               AND (
@@ -234,7 +236,7 @@ def _load(connection: Any, definition: MetricDefinition, window: MetricWindow, s
         values["done_items"] = take(
             f"""
             SELECT w.work_item_id, w.finding_id, report.revision AS report_revision, latest.verification_state
-            FROM finding_work_items w
+            FROM finding_work_items w JOIN findings f ON f.finding_id=w.finding_id AND {admission.DECISION}
             LEFT JOIN LATERAL (
                 SELECT e.revision FROM finding_work_events e
                 WHERE e.work_item_id = w.work_item_id AND e.event_type = 'status_changed' AND e.to_status = 'done'
@@ -269,11 +271,11 @@ def _load(connection: Any, definition: MetricDefinition, window: MetricWindow, s
                        COUNT(*) FILTER (WHERE created_at < :work) AS work,
                        COUNT(*) FILTER (WHERE created_at < :decision) AS decision,
                        COUNT(*) FILTER (WHERE created_at < :verification) AS verification
-                FROM findings WHERE {_SITE.format(column="site_id")}
+                FROM findings WHERE {admission.VISIBLE} AND {_SITE.format(column="site_id")}
                 """
             ),
             {"site_id": site_id, "work": since["work-events"], "decision": since["decision-history"],
-             "verification": since["verification-history"]},
+             "verification": since["verification-history"], **admission.bindings(connection)},
         ).mappings().one()
         for source, key in (("work-events", "work"), ("decision-history", "decision"),
                             ("verification-history", "verification")):

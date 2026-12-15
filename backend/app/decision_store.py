@@ -15,6 +15,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 from sqlalchemy import text
 
+from . import advisory_projection as admission
+
 from .decisions import (
     ACTION_BANDS,
     DECISION_RULESET_VERSION,
@@ -177,11 +179,12 @@ class SqlDecisionStore:
                     + EFFECTIVE_IMPORTANCE_JOIN
                     + """
                     WHERE (:site_id IS NULL OR f.site_id = :site_id)
+                      AND """ + admission.DECISION + """
                     ORDER BY f.finding_id
                     LIMIT :limit
                     """
                 ),
-                {"site_id": site_id, "limit": MAX_DECISION_RECORDS + 1},
+                {"site_id": site_id, "limit": MAX_DECISION_RECORDS + 1, **admission.bindings(connection)},
             ).mappings().all()
             if len(findings) > MAX_DECISION_RECORDS:
                 raise EvaluationLimitExceeded("decision evaluation record limit exceeded")
@@ -460,9 +463,11 @@ class SqlDecisionStore:
                          AS wanted(site_id, asset_id)
                       ON wanted.site_id = scores.site_id
                      AND wanted.asset_id = scores.asset_id
+                    WHERE """ + admission.score("scores") + """
                     """
                 ),
                 {
+                    **admission.bindings(connection),
                     "site_ids": [site_id for site_id, _asset_id in asset_keys],
                     "asset_ids": [asset_id for _site_id, asset_id in asset_keys],
                 },
@@ -531,8 +536,8 @@ class SqlDecisionStore:
         self.ensure_schema()
         with self._engine().begin() as connection:
             row = connection.execute(
-                text(self._DECISION_SELECT + " WHERE d.finding_id = :finding_id"),
-                {"finding_id": finding_id},
+                text(self._DECISION_SELECT + " WHERE d.finding_id = :finding_id AND " + admission.DECISION),
+                {"finding_id": finding_id, **admission.bindings(connection)},
             ).mappings().first()
             if row is None:
                 return None
@@ -568,11 +573,13 @@ class SqlDecisionStore:
             # Operator grants: applied before the count, ordering and page.
             clauses.append("d.site_id = ANY(CAST(:authorized_sites AS text[]))")
             params["authorized_sites"] = list(authorized_sites)
-        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        clauses.append(admission.DECISION)
+        where = " WHERE " + " AND ".join(clauses)
         with self._engine().begin() as connection:
+            params.update(admission.bindings(connection))
             total = int(
                 connection.execute(
-                    text("SELECT COUNT(*) FROM finding_decisions AS d" + where), params
+                    text("SELECT COUNT(*) FROM finding_decisions AS d JOIN findings f ON f.finding_id=d.finding_id AND f.site_id=d.site_id" + where), params
                 ).scalar_one()
             )
             rows = connection.execute(

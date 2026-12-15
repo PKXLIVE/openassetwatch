@@ -2622,6 +2622,9 @@ def _raise_advisory_sync_api_error(
         status_code = 404
     elif exc.code in {"sync-rate-limited", "control-action-rate-limited"}:
         status_code = 429
+    elif exc.code.startswith("eligibility-"):
+        # Input refused by the operational eligibility gate; it stays retained, never imported.
+        status_code = 409
     elif exc.code in {
         "source-disabled",
         "sync-already-active",

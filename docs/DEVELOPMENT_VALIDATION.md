@@ -116,3 +116,33 @@ counts only once its run has been observed.
 | Advisory Mirror Publication | Pull requests touching its paths, weekly, manual |
 | Agent release publication | Pull requests touching its paths, `v*` tags, manual |
 | Agent macOS signed release | `agent-macos-v*` tags, manual |
+
+## Synthetic advisory isolation
+
+Use only a disposable PostgreSQL server for gated suites. Operator, evaluation
+recovery, canonical ingestion and endpoint agent fixtures declare their own
+randomly named database immediately after creation. Vendor history starts
+undeclared and exercises declaration and removal itself. Other subclasses
+do not inherit this permission. Run the mirror suite separately using the
+dedicated database in ADVISORY_MIRROR.md.
+
+A synthetic fixture requires the database-wide declaration in pg_db_role_setting
+and an identical effective setting on the connection. Never supply it through a connection URL,
+PGOPTIONS, session SET, server defaults, role defaults or an application flag.
+After removal, missing authorization must suppress laboratory evidence even
+on already-open connections. Never repurpose a demo database for operational
+use. Preserve any audit records and use a clean operational database.
+
+Before removing a test declaration, quiesce writers and finish in-flight transactions.
+A transaction using a snapshot taken before the change can still see that snapshot.
+After commit the guard checks the current database catalog on every new snapshot.
+A stale session value alone cannot authorize any new work. Recycle test connections
+before re-enabling a fixture. Never use an isolation change to declare a vulnerability
+fixed. Excluded pairs and findings remain historical. An unavailable risk score
+means evidence could not be separated, and must never display as zero risk.
+
+For the disposable, unsigned PostgreSQL regression, use the operator test harness
+with test_fixture_declares_only_its_created_database, test_held_connection_cannot_restore_revoked_isolation
+and tests.test_unsigned_isolation_postgres. Signed catalog activation and rollback
+require the separate vendor history tests. Do not extend an existing publisher's
+authority across source identifiers without a reviewed registry decision.
