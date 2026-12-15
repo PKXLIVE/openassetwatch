@@ -83,6 +83,7 @@ from .endpoint_agent_contracts import (
     AgentEnrollmentListResponse as BoundAgentEnrollmentListResponse,
     AgentEnrollmentPublic as BoundAgentEnrollmentPublic,
     EndpointInventoryRequest,
+    InventoryReceiptRequest,
     EndpointInventoryResponse,
 )
 from .endpoint_agent_identity import (
@@ -430,6 +431,7 @@ class BoundedRequestBodyMiddleware:
         "/api/v1/agents/enroll": 8 << 10,
         "/api/v1/agents/check-in": 16 << 10,
         "/api/v1/agents/inventory": 4 << 20,
+        "/api/v1/agents/inventory/receipt": 4 << 10,
         "/api/v1/sensors/enroll": 8 << 10,
         "/api/v1/sensors/check-in": 16 << 10,
         "/api/v1/observations/batches": 2 << 20,
@@ -5166,6 +5168,40 @@ def agent_check_in(
         received_at=received_at,
         message="legacy agent check-in accepted as untrusted compatibility metadata",
     )
+
+
+@app.post("/api/v1/agents/inventory/receipt", response_model=EndpointInventoryResponse)
+def authenticated_inventory_receipt(
+    payload: InventoryReceiptRequest,
+    request: Request,
+    agent_credential: str | None = Header(default=None, alias=AGENT_CREDENTIAL_HEADER),
+):
+    """Read one committed acknowledgement. No submission, replay or scheduling."""
+    from .inventory_receipt import lookup
+
+    headers = {"Cache-Control": "no-store"}
+    if len(request.headers.getlist(AGENT_CREDENTIAL_HEADER)) != 1:
+        raise HTTPException(401, "bound endpoint-agent credential required", headers=headers)
+    try:
+        context = authenticate_agent_request(
+            provided_token=agent_credential,
+            claimed_site_id=payload.site_id,
+            claimed_agent_id=payload.agent_id,
+            claimed_deployment_id=payload.deployment_id,
+            claimed_agent_type=payload.agent_type,
+            shared_development_token="",
+        )
+    except AgentAuthenticationRejected as exc:
+        raise HTTPException(401, "bound endpoint-agent credential required", headers=headers) from exc
+    if context.mode != "bound-agent" or not context.credential_id:
+        raise HTTPException(401, "bound endpoint-agent credential required", headers=headers)
+    try:
+        receipt = lookup(payload, context)
+    except SQLAlchemyError as exc:
+        raise HTTPException(503, "receipt unavailable", headers=headers) from exc
+    if receipt is None:
+        raise HTTPException(404, "receipt unavailable", headers=headers)
+    return JSONResponse(content=receipt.model_dump(mode="json"), headers=headers)
 
 
 @app.post("/api/v1/agents/inventory", response_model=EndpointInventoryResponse)

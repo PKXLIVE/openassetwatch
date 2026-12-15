@@ -405,6 +405,16 @@ class EndpointInventoryRequest(StrictContract):
         return self
 
 
+class InventoryReceiptRequest(StrictContract):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=False, strict=True)
+    site_id: str = Field(min_length=1, max_length=128, pattern=SITE_ID_PATTERN)
+    agent_id: str = Field(pattern=AGENT_ID_PATTERN)
+    deployment_id: str = Field(min_length=1, max_length=160, pattern=DEPLOYMENT_ID_PATTERN)
+    agent_type: Literal["endpoint-agent"]
+    inventory_batch_id: str = Field(min_length=8, max_length=160, pattern=r"^[A-Za-z0-9._:-]+$")
+    payload_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
 class EndpointInventoryResponse(StrictContract):
     status: Literal["accepted", "duplicate"]
     inventory_batch_id: str
