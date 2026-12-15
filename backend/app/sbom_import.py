@@ -15,6 +15,7 @@ class Declaration:
     purl: str
     declared: tuple[str, ...]
     concluded: tuple[str, ...]
+    unspecified: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -60,15 +61,17 @@ def _invalid_number(_):
 
 def _declaration(row, cdx):
     name = _text(row["name"])
-    declared, concluded = [], []
+    declared, concluded, unspecified = [], [], []
     if cdx:
-        _require("components" not in row)
         ref, version, raw = row["bom-ref"], row["version"], row["purl"]
         for item in _rows(row.get("licenses", []), 64):
             entry = item["license"]
-            kind = entry["acknowledgement"]
-            _require(kind in ("declared", "concluded"))
-            (declared if kind == "declared" else concluded).append(_text(entry["id"]))
+            target = unspecified
+            if "acknowledgement" in entry:
+                kind = entry["acknowledgement"]
+                _require(kind in ("declared", "concluded"))
+                target = declared if kind == "declared" else concluded
+            target.append(_text(entry["id"]))
     else:
         ref, version = row["SPDXID"], row["versionInfo"]
         refs = [r for r in _rows(row["externalRefs"], 64) if r["referenceType"] == "purl"]
@@ -78,7 +81,7 @@ def _declaration(row, cdx):
         concluded.append(_text(row["licenseConcluded"]))
     parsed = parse_purl(_text(raw))
     _require(parsed and parsed.name == name and parsed.version == _text(version))
-    return Declaration(_text(ref), parsed.canonical, tuple(declared), tuple(concluded))
+    return Declaration(_text(ref), parsed.canonical, tuple(declared), tuple(concluded), tuple(unspecified))
 
 
 def normalize_sbom(data: bytes, *, site_id: str) -> DeclaredGraph:
@@ -93,14 +96,27 @@ def normalize_sbom(data: bytes, *, site_id: str) -> DeclaredGraph:
         pairs = []
         revision = None
         if cdx:
-            _require(doc["bomFormat"] == "CycloneDX" and doc["specVersion"] in ("1.6", "1.7"))
+            _require(doc["bomFormat"] == "CycloneDX" and doc["specVersion"] in ("1.4", "1.5", "1.6", "1.7"))
             fmt, document, revision = "CycloneDX-" + doc["specVersion"], doc["serialNumber"], doc["version"]
             _require(re.fullmatch(r"urn:uuid:[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", _text(document)))
             _require(type(revision) is int and 0 < revision < 2**63)
             created = doc["metadata"]["timestamp"]
             root = doc["metadata"]["component"]
             root_ref = _text(root["bom-ref"])
-            rows = [root, *_rows(doc["components"])]
+            # Containment contributes packages only. Dependency direction comes from explicit links.
+            rows = [root]
+
+            def collect(items, level):
+                _require(level <= 16)
+                for item in _rows(items):
+                    _require(isinstance(item, dict) and len(rows) < 4097)
+                    rows.append(item)
+                    if "components" in item:
+                        collect(item["components"], level + 1)
+
+            _require("components" in doc or "components" in root)
+            collect(doc.get("components", []), 1)
+            collect(root.get("components", []), 1)
             hashes = [h["content"] for h in _rows(root["hashes"], 64) if h["alg"] == "SHA-256"]
             parents = set()
             for link in _rows(doc["dependencies"], 4097):
@@ -111,8 +127,8 @@ def normalize_sbom(data: bytes, *, site_id: str) -> DeclaredGraph:
                 _require(len(pairs) <= 16384)
             _require(parents == {_text(r["bom-ref"]) for r in rows})
         else:
-            _require(doc["spdxVersion"] == "SPDX-2.3")
-            fmt, document = "SPDX-2.3", doc["documentNamespace"]
+            _require(doc["spdxVersion"] in ("SPDX-2.2", "SPDX-2.3"))
+            fmt, document = doc["spdxVersion"], doc["documentNamespace"]
             created = doc["creationInfo"]["created"]
             root_ref, = _rows(doc["documentDescribes"], 1)
             root_ref = _text(root_ref)
@@ -120,8 +136,10 @@ def normalize_sbom(data: bytes, *, site_id: str) -> DeclaredGraph:
             root, = [r for r in rows if r["SPDXID"] == root_ref]
             hashes = [h["checksumValue"] for h in _rows(root["checksums"], 64) if h["algorithm"] == "SHA256"]
             for link in _rows(doc["relationships"], 16384):
-                _require(link["relationshipType"] == "DEPENDS_ON")
-                pairs.append((_text(link["spdxElementId"]), _text(link["relatedSpdxElement"])))
+                relation = link["relationshipType"]
+                _require(relation in ("DEPENDS_ON", "DEPENDENCY_OF"))
+                left, right = _text(link["spdxElementId"]), _text(link["relatedSpdxElement"])
+                pairs.append((left, right) if relation == "DEPENDS_ON" else (right, left))
 
         artifact, = hashes
         _require(re.fullmatch("[a-fA-F0-9]{64}", _text(artifact)))

@@ -3,13 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 import { advisorAuthorityKey } from "../../lib/advisor";
 import { readSession } from "./operator-settings";
+import { downloadInventory, type SbomFormat } from "./sbom-export";
 import { canRollBack, sbomUploadBytes } from "./sbom-subject";
 
 type Entry = { artifact: string; generation: number; digest: string; revision: string | null;
   action: "import" | "rollback"; format: string; at: string };
 type History = { events: Entry[]; more: boolean };
 type Graph = { artifact: string; generation: number | null; digest: string; root: string; created: string;
-  format: string; scope: string; packages: { purl: string; declared: string[]; concluded: string[] }[];
+  format: string; scope: string; packages: { purl: string; declared: string[]; concluded: string[]; unspecified: string[] }[];
   edges: string[][]; correlations: { purl: string; source: string; advisory: string; basis: string;
     catalog: string; checksum: string; depth: number | null; ranges: string[] }[] };
 
@@ -35,6 +36,7 @@ function Explorer({ graph }: { graph: Graph }) {
     </ul>
     {current && <>
       <h4>{current.purl}{current.purl === graph.root && " · Root"}</h4>
+      {current.unspecified.length > 0 && <p>License IDs without an acknowledgement {current.unspecified.join(", ")}</p>}
       <p>Declared licenses {current.declared.join(", ") || "unknown"} · Concluded {current.concluded.join(", ") || "unknown"}</p>
       <details><summary>Dependency links ({links.length})</summary>
         {links.map(([a,b]) => <p key={JSON.stringify([a,b])}>{a === selected ? "Depends on" : "Required by"}{" "}
@@ -54,7 +56,7 @@ export function SbomPanel({ site, asset, historical }: { site: string; asset: st
   const [live, setLive] = useState(!historical);
   if (!live) return <button type="button" className="shell-control workspace-button"
     onClick={() => setLive(true)}>Review current SBOM outside this historical view</button>;
-  return <CurrentSbom site={site} asset={asset} />;
+  return <CurrentSbom key={JSON.stringify([site, asset])} site={site} asset={asset} />;
 }
 
 function CurrentSbom({ site, asset }: { site: string; asset: string }) {
@@ -70,7 +72,7 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
   const button = "shell-control workspace-button";
   const rollbackAllowed = admin && graph && history && canRollBack(graph, history.events);
 
-  async function run(op: "preview" | "history" | "current" | "import" | "rollback", file?: File, row?: Entry) {
+  async function run(op: "preview" | "history" | "current" | "import" | "rollback" | SbomFormat, file?: File, row?: Entry) {
     if (request.current) return;
     if (op === "rollback" && !rollbackAllowed) return;
     const write = op === "import" || op === "rollback";
@@ -81,8 +83,11 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
     const signal = controller.signal;
     setBusy(true);
     notify("");
-    setGraph(undefined);
-    setPending(undefined);
+    const exporting = op === "cyclonedx" || op === "spdx";
+    if (!exporting) {
+      setGraph(undefined);
+      setPending(undefined);
+    }
     if (write || op === "history") setHistory(undefined);
     try {
       const session = await readSession(signal);
@@ -119,10 +124,15 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
         if (write && graph?.digest !== hash) throw 409;
         file = new File([bytes], "declaration.json", { type: "application/json" });
       }
-      const result = await send(op, params, file);
+      const result = await send(exporting ? "export" : op, params, file);
       const page: History | undefined = write ? await send("history", {}) : op === "history" ? result : undefined;
       const fresh = await readSession(signal);
       if (fresh.kind !== "active" || advisorAuthorityKey(fresh.session) !== key || signal.aborted) throw new Error();
+      if (exporting) {
+        downloadInventory(op, result.components);
+        notify("Started download for " + result.components.length + " inventory components.");
+        return;
+      }
       if (page) setHistory(page);
       if (write) notify("Saved generation " + result.generation + ". Open current evidence to review.");
       else if (!page) {
@@ -132,7 +142,8 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
     } catch (error) {
       setHistory(undefined);
       setAdmin(false);
-      notify(error === 413 ? "Browser uploads are limited to 64 KiB." : error === 422 ? "Unsupported declaration." :
+      notify(exporting && error !== 403 ? "Complete inventory unavailable. No download started." :
+        error === 413 ? "Browser uploads are limited to 64 KiB." : error === 422 ? "Unsupported declaration." :
         error === 403 ? "Access denied. Check site permissions and recent authentication." :
         error === 409 ? "Declaration conflict. Reload history before continuing." :
         write ? "Write outcome uncertain. Check history before retrying." : "Evidence unavailable. Check your session and reload.");
@@ -146,6 +157,12 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
     <summary>Software bill of materials</summary>
     <p>Declarations for {asset} at {site}. Installation and vulnerability applicability remain unknown.</p>
     <fieldset disabled={busy} style={{ minWidth: 0 }}>
+      <legend>Export current asset inventory</legend>
+      <p>Inventory report only. It cannot be imported as an artifact declaration. Exports require consistent inventory and at most 10,000 components.</p>
+      <button type="button" className={button} onClick={() => run("cyclonedx")}>Download CycloneDX 1.6 JSON</button>
+      <button type="button" className={button} onClick={() => run("spdx")}>Download SPDX 2.3 JSON</button>
+    </fieldset>
+    <fieldset disabled={busy} style={{ minWidth: 0 }}>
       <legend>Current declarations and history</legend>
       <button type="button" className={button} onClick={() => run("history")}>Load history</button>
       {history && !history.events.length && <p>No declaration events on this page.</p>}
@@ -156,7 +173,7 @@ function CurrentSbom({ site, asset }: { site: string; asset: string }) {
       </details>)}
       {history?.more && <button type="button" className={button}
         onClick={() => run("history", undefined, history.events.at(-1))}>Next events</button>}
-      <p><label>Preview CycloneDX 1.6/1.7 or SPDX 2.3 JSON (64 KiB browser limit)
+      <p><label>Preview CycloneDX 1.4-1.7 or SPDX 2.2/2.3 JSON (64 KiB browser limit)
         <input type="file" accept=".json,application/json" style={{ maxWidth: "100%" }} onChange={event => {
           const chosen = event.target.files?.[0];
           event.target.value = "";

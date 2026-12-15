@@ -104,6 +104,39 @@ def build_sbom_router(*, store, approved_imports):
         ctx = operator_site_admin_post(request, "ingestion.manage", site_id)
         return operate(site_id, asset, artifact, request, response, ctx, generation=generation)
 
+    @router.post("/api/v1/sites/{site_id}/sbom/{asset}/export")
+    def export_inventory(site_id: str, asset: str, request: Request, response: Response):
+        from sqlalchemy import text
+        from .database import get_engine
+        from .sbom_export import MAX_EXPORT_COMPONENTS, inventory_rows
+        from .vulnerability_store import SqlVulnerabilityStore
+
+        ctx = operator_site_post(request, "inventory.read", site_id)
+        operator_site_reconfirm(request, ctx, "findings.read")
+        if not 1 <= len(asset) <= 160 or request.query_params:
+            raise HTTPException(400, "invalid asset scope")
+        store = SqlVulnerabilityStore()
+        store.ensure_schema()
+        with get_engine().execution_options(isolation_level="REPEATABLE READ").begin() as conn:
+            exists = conn.execute(text("SELECT 1 FROM control_tower_assets "
+                                       "WHERE site_id=:site AND asset_id=:asset"),
+                                  dict(site=site_id, asset=asset)).scalar()
+            if not exists:
+                raise HTTPException(404, "asset unavailable")
+            rows = store.components_for_matching(site_id=site_id, asset_id=asset,
+                                                 limit=MAX_EXPORT_COMPONENTS + 1, snapshot=conn)
+            try:
+                components = inventory_rows(rows, site_id, asset)
+            except OverflowError:
+                raise HTTPException(413, "inventory exceeds export limit") from None
+            except ValueError:
+                raise HTTPException(409, "inconsistent inventory") from None
+        for permission in ("inventory.read", "findings.read"):
+            operator_site_reconfirm(request, ctx, permission)
+        operator_site_done(ctx)
+        response.headers["Cache-Control"] = "private, no-store"
+        return dict(site_id=site_id, asset_id=asset, components=components)
+
     return router
 
 

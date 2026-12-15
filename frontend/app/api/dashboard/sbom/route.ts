@@ -53,6 +53,23 @@ function number(value: unknown) {
 // Rebuild browser-visible data. Never forward raw payloads, actor IDs or upstream headers.
 function project(value: Record<string, unknown>, op: string, site: string, asset: string, artifact: string) {
   if (op !== "preview") check(value.site_id === site && value.asset_id === asset);
+  if (op === "export") {
+    check(value.more === undefined || value.more === false);
+    check(value.truncated === undefined || value.truncated === false);
+    const rows = lines(value.components, 10000);
+    check(value.total === undefined || value.total === rows.length);
+    return { components: rows.map(row => {
+      const name = label(row.name), freshness = label(row.freshness);
+      const purl = row.purl === null ? null : label(row.purl);
+      check(name.trim() && ["fresh", "aging", "stale"].includes(freshness));
+      if (purl !== null) {
+        check(row.version !== null && /^pkg:[^\s/?#]+\/[^\s?#]+$/.test(purl));
+        const leaf = purl.slice(purl.lastIndexOf("/") + 1);
+        if (leaf.includes("@")) check(decodeURIComponent(leaf.slice(leaf.lastIndexOf("@") + 1)) === row.version);
+      }
+      return { name, freshness, purl, version: row.version === null ? null : label(row.version) };
+    }) };
+  }
   if (op === "history") {
     check(typeof value.more === "boolean");
     return { more: value.more, events: lines(value.events, 50).map(e => {
@@ -73,7 +90,8 @@ function project(value: Record<string, unknown>, op: string, site: string, asset
   return { generation: version, digest: hash(g.digest), artifact: hash(g.artifact_sha256),
     format: label(g.format), created: label(g.created), root: label(g.root), scope: value.correlation_scope,
     packages: lines(g.packages, 4097).map(p => ({ purl: label(p.purl),
-      declared: lines(p.declared, 64).map(label), concluded: lines(p.concluded, 64).map(label) })),
+      declared: lines(p.declared, 64).map(label), concluded: lines(p.concluded, 64).map(label),
+      unspecified: p.unspecified === undefined ? [] : lines(p.unspecified, 64).map(label) })),
     edges: lines(g.edges, 16384).map(pair => { check(Array.isArray(pair) && pair.length === 2); return pair.map(label); }),
     correlations: lines(value.correlations, 4096).map(c => {
       check(["identity-only", "declared-version-in-range", "exact-version-listed"].includes(c.basis));
@@ -96,9 +114,9 @@ export async function POST(request: Request) {
   const artifact = q.get("artifact") ?? "", gen = q.get("generation") ?? "";
   const cursor = op === "history" && q.has("artifact");
   const upload = op === "preview" || op === "import";
-  const needsHash = cursor || !["preview", "history"].includes(op);
+  const needsHash = cursor || !["preview", "history", "export"].includes(op);
   const needsGen = cursor || op === "rollback";
-  if (!["history", "preview", "import", "current", "rollback"].includes(op) ||
+  if (!["export", "history", "preview", "import", "current", "rollback"].includes(op) ||
       !safe(site) || !/^[A-Za-z0-9._-]{1,128}$/.test(site) || !safe(asset) ||
       q.size !== 3 + Number(needsHash) + Number(needsGen) ||
       (needsHash && !sha.test(artifact)) || (needsGen && !generation(gen))) return refuse(400);
@@ -107,7 +125,7 @@ export async function POST(request: Request) {
   catch { return refuse(413); }
   if (upload && !body.byteLength) return refuse(400);
   try {
-    const suffix = op === "preview" ? "preview" : op === "history" ? asset + "/history" :
+    const suffix = op === "preview" ? "preview" : (op === "history" || op === "export") ? asset + "/" + op :
       [asset, artifact, op, ...(needsGen ? [gen] : [])].join("/");
     const url = new URL("/api/v1/sites/" + site + "/sbom/" + suffix, apiOrigin());
     if (cursor) url.search = new URLSearchParams({ before_artifact: artifact, before_generation: gen }).toString();
