@@ -125,7 +125,7 @@ class CanonicalIngestionPostgresTests(unittest.TestCase):
             poolclass=NullPool,
         )
         migration = migrate_database_schema(self.database_engine)
-        self.assertEqual(migration.current_version, 20)
+        self.assertEqual(migration.current_version, 23)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
             patch("app.database.ensure_database_schema"),

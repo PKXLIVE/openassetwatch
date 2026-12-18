@@ -4,8 +4,20 @@ import { operatorReturnFromSearch, operatorReturnPath } from "./workspaces.ts";
 
 export type OperatorSignInReason = "anonymous" | "expired" | "password" | "unavailable";
 
+export type ModuleLink = { section: string; label: string; href: string };
+
+export function moduleLinks(site: string, session: OperatorSession): ModuleLink[] {
+  if (!site) return [];
+  const query = "?" + new URLSearchParams({ site });
+  return [
+    { section: "inventory", label: "Duplicate review", href: "/asset-duplicates" + query },
+    { section: "work", label: "Retest queue", href: "/remediation/retests" + query },
+    { section: "work", label: "Remediation notifications", href: "/remediation/notifications" + query },
+  ].filter(link => authorizedOperatorTarget(link.href, session) === link.href);
+}
+
 export type OperatorEntry =
-  | { kind: "workspace"; authority: string; expiresIn: number }
+  | { kind: "workspace"; authority: string; expiresIn: number; links: ModuleLink[] }
   | { kind: "redirect"; target: string }
   | { kind: "signin"; reason: OperatorSignInReason; target: string };
 
@@ -50,6 +62,10 @@ export function authorizedOperatorTarget(target: string, session: OperatorSessio
   const sites = url.searchParams.getAll("site");
   if (sites.length > 1) return "/";
   if (sites.length && !session.administrator && !session.sites.some(site => site.site_id === sites[0])) return "/";
+  const permission = url.pathname === "/asset-duplicates" ? "inventory.read"
+    : url.pathname === "/remediation/retests" || url.pathname === "/remediation/notifications" ? "work.read" : undefined;
+  if (permission && !session.administrator && !session.sites.some(site =>
+    (!sites.length || site.site_id === sites[0]) && site.permissions.includes(permission))) return "/";
   return internal;
 }
 
@@ -90,7 +106,8 @@ export async function operatorEntry({ cookie, path, search, fetch: read = fetch 
     const requested = path + search;
     const allowed = authorizedOperatorTarget(requested, session);
     if (allowed !== requested) return { kind: "redirect", target: allowed };
-    return { kind: "workspace", authority: operatorAuthority(session), expiresIn: expiresAt - Date.now() };
+    return { kind: "workspace", authority: operatorAuthority(session), expiresIn: expiresAt - Date.now(),
+      links: moduleLinks(new URLSearchParams(search).get("site") ?? "", session) };
   } catch {
     return signIn("unavailable");
   }

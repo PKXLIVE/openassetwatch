@@ -1,0 +1,13 @@
+.page { display: grid; gap: 14px; max-width: 1200px; margin: 0 auto; padding: 20px; }
+.header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 12px; }
+.header h1 { font-size: 20px; font-weight: 700; letter-spacing: -.02em; }
+.message { min-height: 18px; font-size: 12px; }
+.field { display: inline-flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted); }
+.field input, .field select { min-height: 30px; padding: 4px 8px; border: 1px solid var(--control-border); border-radius: 8px; background: var(--surface); color: inherit; }
+.fieldset { display: grid; gap: 6px; border: 0; padding: 0; font-size: 12px; }
+.fieldset legend { font-weight: 650; margin-bottom: 4px; }
+.inline { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin-top: 8px; }
+.table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.table th, .table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; }
+.preview { margin-top: 10px; display: grid; gap: 6px; font-size: 12px; }
+.preview pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }

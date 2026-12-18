@@ -6,12 +6,22 @@ table: finding status and risk remain owned exclusively by the evidence-based
 reconciliation path in ``finding_store``. The work item's site is always
 derived from the referenced finding row (and enforced by a composite foreign
 key), never taken from a request.
+
+Creating a work item, changing its status and changing its owner each record
+one remediation notification event (EXPERIMENTAL) in the same transaction as
+the change, so the event exists if and only if the change commits. The event
+is identified by the work item and its new revision and carries only facts
+read back from the stored row: never a note, reference, actor label or
+request payload. Refused, stale and no-op requests commit nothing and record
+nothing. Notes and references record no event. These transactions lock the
+site row first, before the finding and work item, matching the site-first
+order of other site-scoped writers.
 """
 
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any, Literal, Sequence
+from typing import Any, Literal, Mapping, Sequence
 from uuid import uuid4
 
 from sqlalchemy import text
@@ -21,6 +31,8 @@ from .finding_work_contracts import (
     WORK_ACTOR_PRINCIPAL,
     WORK_STATUS_TRANSITIONS,
 )
+from .remediation_notification_contracts import RemediationEventInput
+from .remediation_notification_store import SqlRemediationNotificationStore
 from .verification_store import capture_baseline
 
 
@@ -54,6 +66,56 @@ def validate_status_transition(current: str, target: str) -> None:
 
 def _bounded_page(limit: int, offset: int) -> tuple[int, int]:
     return max(1, min(limit, MAX_WORK_PAGE)), max(0, min(offset, MAX_WORK_OFFSET))
+
+
+def _owner_of(row: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    """The owner of a stored row (``owner_kind``/``owner_label``) or a loaded item (``owner``)."""
+
+    if "owner" in row:
+        owner = row["owner"] or {}
+        return owner.get("kind"), owner.get("label")
+    return row.get("owner_kind"), row.get("owner_label")
+
+
+def remediation_event(
+    event_type: str,
+    *,
+    before: Mapping[str, Any] | None,
+    after: Mapping[str, Any],
+    at: datetime,
+) -> RemediationEventInput:
+    """The notification for one committed work change, built only from stored work-item rows.
+
+    ``before`` is the row as locked before the change (None on creation) and
+    ``after`` the item read back after it. The identity is the work item and
+    its new revision. A change that did not change what the event reports is
+    refused, so it can never be notified.
+    """
+
+    base = {"finding_id": after["finding_id"], "work_item_id": after["work_item_id"]}
+    if event_type == "work_item_created":
+        facts = {**base, "work_status": after["work_status"]}
+    elif event_type == "work_status_changed":
+        if before is None or before["work_status"] == after["work_status"]:
+            raise ValueError("a status event needs a changed work status")
+        facts = {**base, "from_status": before["work_status"], "to_status": after["work_status"]}
+    elif event_type == "work_owner_changed":
+        if before is None or _owner_of(before) == _owner_of(after):
+            raise ValueError("an owner event needs a changed owner")
+        owner_kind, owner_label = _owner_of(after)
+        facts = {**base, "owner_kind": owner_kind, "owner_label": owner_label}
+    else:
+        raise ValueError("work changes produce only work notification events")
+    if before is not None and int(after["revision"]) <= int(before["revision"]):
+        raise ValueError("a work notification needs a new work item revision")
+    return RemediationEventInput(
+        site_id=after["site_id"],
+        event_type=event_type,
+        source_id=after["work_item_id"],
+        source_revision=int(after["revision"]),
+        occurred_at=at,
+        facts=facts,
+    )
 
 
 class SqlFindingWorkStore:
@@ -294,9 +356,38 @@ class SqlFindingWorkStore:
 
     # --------------------------------------------------------------- mutations
 
-    def _finding_for_work(self, connection: Any, finding_id: str) -> dict[str, Any]:
+    @staticmethod
+    def _lock_site(connection: Any, site_id: str | None) -> None:
+        """Share-lock the site row before any finding or work-item lock.
+
+        Site-scoped writers lock the site row first; recording the notification
+        event needs that row too, so taking it here keeps one lock order.
+        """
+
+        if site_id is None or connection.execute(
+            text("SELECT 1 FROM sites WHERE site_id = :site_id FOR SHARE"), {"site_id": site_id}
+        ).scalar_one_or_none() is None:
+            raise FindingWorkError("finding_not_found", "finding not found")
+
+    def _notify(
+        self,
+        connection: Any,
+        event_type: str,
+        *,
+        before: Mapping[str, Any] | None,
+        after: Mapping[str, Any],
+        at: datetime,
+    ) -> None:
+        """Record the committed change's notification event inside the writing transaction."""
+
+        SqlRemediationNotificationStore().record_event(
+            remediation_event(event_type, before=before, after=after, at=at), connection=connection)
+
+    def _finding_for_work(self, connection: Any, finding_id: str, *, lock_site: bool = False) -> dict[str, Any]:
         if self._operator is not None:
             self._authorize_work(connection)
+            if lock_site:
+                self._lock_site(connection, self._operator["site_id"])
             row = connection.execute(text("""
                 SELECT finding_id, site_id, status FROM findings
                 WHERE finding_id = :finding_id AND site_id = :site_id FOR SHARE
@@ -305,6 +396,16 @@ class SqlFindingWorkStore:
                 raise FindingWorkError("finding_not_found", "finding not found")
             return dict(row)
 
+        site_filter = ""
+        params: dict[str, Any] = {"finding_id": finding_id}
+        if lock_site:
+            # The site is read unlocked only to choose the site lock; the
+            # locked read below then requires the same site.
+            params["site_id"] = connection.execute(
+                text("SELECT site_id FROM findings WHERE finding_id = :finding_id"), params
+            ).scalar_one_or_none()
+            self._lock_site(connection, params["site_id"])
+            site_filter = " AND site_id = :site_id"
         # FOR KEY SHARE keeps the finding's identity stable for this
         # transaction without blocking evidence reconciliation's
         # non-key updates of finding status.
@@ -313,11 +414,13 @@ class SqlFindingWorkStore:
                 """
                 SELECT finding_id, site_id, status
                 FROM findings
-                WHERE finding_id = :finding_id
+                WHERE finding_id = :finding_id"""
+                + site_filter
+                + """
                 FOR KEY SHARE
                 """
             ),
-            {"finding_id": finding_id},
+            params,
         ).mappings().first()
         if row is None:
             raise FindingWorkError("finding_not_found", "finding not found")
@@ -458,7 +561,7 @@ class SqlFindingWorkStore:
         if (owner_kind is None) != (owner_label is None):
             raise ValueError("owner_kind and owner_label must be supplied together")
         with self._engine().begin() as connection:
-            finding = self._finding_for_work(connection, finding_id)
+            finding = self._finding_for_work(connection, finding_id, lock_site=True)
             if finding["status"] == "resolved":
                 raise FindingWorkError(
                     "conflict",
@@ -511,6 +614,7 @@ class SqlFindingWorkStore:
                 note=note,
             )
             loaded = self._load_item(connection, finding_id)
+            self._notify(connection, "work_item_created", before=None, after=loaded, at=at)
         assert loaded is not None
         return loaded
 
@@ -526,7 +630,7 @@ class SqlFindingWorkStore:
     ) -> dict[str, Any]:
         self.ensure_schema()
         with self._engine().begin() as connection:
-            finding = self._finding_for_work(connection, finding_id)
+            finding = self._finding_for_work(connection, finding_id, lock_site=True)
             item = self._lock_item(connection, finding_id, expected_revision)
             validate_status_transition(str(item["work_status"]), status)
             revision = self._bump(connection, item, at=at, work_status=status)
@@ -556,6 +660,7 @@ class SqlFindingWorkStore:
                     reported_at=at,
                 )
             loaded = self._load_item(connection, finding_id)
+            self._notify(connection, "work_status_changed", before=item, after=loaded, at=at)
         assert loaded is not None
         return loaded
 
@@ -573,7 +678,7 @@ class SqlFindingWorkStore:
         if (owner_kind is None) != (owner_label is None):
             raise ValueError("owner_kind and owner_label must be supplied together")
         with self._engine().begin() as connection:
-            finding = self._finding_for_work(connection, finding_id)
+            finding = self._finding_for_work(connection, finding_id, lock_site=True)
             item = self._lock_item(connection, finding_id, expected_revision)
             if (item["owner_kind"], item["owner_label"]) == (owner_kind, owner_label):
                 raise FindingWorkError("conflict", "work item already has this owner")
@@ -595,6 +700,7 @@ class SqlFindingWorkStore:
                 owner_label=owner_label,
             )
             loaded = self._load_item(connection, finding_id)
+            self._notify(connection, "work_owner_changed", before=item, after=loaded, at=at)
         assert loaded is not None
         return loaded
 

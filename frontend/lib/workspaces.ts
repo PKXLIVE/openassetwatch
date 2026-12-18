@@ -155,7 +155,8 @@ export function operatorReturnPath(value: string) {
   if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
   const path = value.split(/[?#]/, 1)[0];
   const section = /^\/workspaces\/([a-z]+)$/.exec(path)?.[1];
-  if (path === "/" || (section && section !== "settings" && workspacePages(section))) return value;
+  if (path === "/" || path === "/asset-duplicates" || path === "/remediation/retests"
+    || path === "/remediation/notifications" || (section && section !== "settings" && workspacePages(section))) return value;
 }
 
 export function operatorSignInHref(accountHref: string, current: string, expired: boolean) {

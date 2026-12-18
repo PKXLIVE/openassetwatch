@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useId, useState } from "react";
+import { ModuleLinks } from "./session-guard";
+import { useContext, useId, useState } from "react";
 import { dashboardUrl, type Scope } from "../lib/dashboard";
 import { workspaceHref, workspaceSections } from "../lib/workspaces";
 
@@ -23,6 +24,7 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
   onNavigate?: () => void;
 }) {
   const id = useId();
+  const links = useContext(ModuleLinks);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
 
   return <div className={`workspace-navigation-tree ${className}`}>
@@ -47,6 +49,9 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
               aria-current={currentSection && active?.tab === page.id ? "page" : undefined} onNavigate={onNavigate}>
               {page.label}
             </Link>
+          </li>)}
+          {links.filter(link => link.section === section.id).map(link => <li key={link.href}>
+            <Link href={link.href} prefetch={false} onNavigate={onNavigate}>{link.label}</Link>
           </li>)}
           {shortcuts.map(link => <li key={link.view}>
             <Link href={dashboardUrl(scope, { view: link.view })} prefetch={false} title={link.label}

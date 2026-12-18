@@ -243,6 +243,9 @@ from .sensor_identity import (
 from .vendor_catalog import configured_catalog_status
 from .advisory_store import SqlAdvisoryStore
 from .sbom_api import build_sbom_router, current_imports
+from .asset_duplicate_api import build_asset_duplicate_router
+from .remediation_retest_api import mount_remediation_retest_routes
+from .remediation_notification_api import build_remediation_notification_router
 from .sbom_history import sbom_history
 from .exclusion_api import exclusions, current_adjustments
 from .sbom_service import configured_pins
@@ -1903,6 +1906,16 @@ app.add_api_route("/api/v1/sites/{site_id}/exclusions", exclusions, methods=["PO
 app.add_api_route("/api/v1/sites/{site_id}/sbom/{asset}/history", sbom_history, methods=["POST"])
 for _route in build_sbom_router(store=_advisory_store(), approved_imports=_sbom_approved_imports).routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name)
+
+# Shared integration seams; preserve route dependencies and status codes.
+for _route in build_asset_duplicate_router().routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      status_code=_route.status_code, dependencies=[Depends(mark_protected_request), *_route.dependencies])
+mount_remediation_retest_routes(app)
+# No transport is enabled: dispatch remains explicitly refused.
+for _route in build_remediation_notification_router(transport=None).routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      status_code=_route.status_code, dependencies=list(_route.dependencies))
 
 
 def _vulnerability_store() -> SqlVulnerabilityStore:
