@@ -19,8 +19,10 @@ exercised; ``test_operator_access_postgres`` covers real sessions and grants.
 
 from __future__ import annotations
 
+import ast
 import inspect
 import re
+import textwrap
 import unittest
 import unittest.mock
 from unittest.mock import patch
@@ -29,7 +31,7 @@ from fastapi.routing import APIRoute
 
 from app import main
 from app.operator_access import OperatorAccessError
-from app.operator_access_api import ADMIN_TOKEN_HEADER, operator_admin_read
+from app.operator_access_api import ADMIN_TOKEN_HEADER, operator_admin_read, operator_read_sites, site_visible
 from tests.http_server import LiveServer
 from tests.operator_reads import operator_request, operator_session
 
@@ -99,6 +101,14 @@ SITE_SCOPED = {
     "/api/v1/findings/{finding_id}/verification/history": "verification.read",
     "/api/v1/metrics/catalog": "metrics.read",
     "/api/v1/metrics/{metric_id}": "metrics.read",
+    "/api/v1/sites/{site_id}/asset-duplicates": "inventory.read",
+    "/api/v1/sites/{site_id}/asset-duplicates/events": "inventory.read",
+    "/api/v1/sites/{site_id}/asset-duplicates/merges": "inventory.read",
+    "/api/v1/sites/{site_id}/asset-duplicates/merges/{merge_id}": "findings.read,inventory.read",
+    "/api/v1/sites/{site_id}/asset-duplicates/{candidate_id}/preview": "findings.read,inventory.read",
+    "/api/v1/sites/{site_id}/remediation-notifications/settings": "work.read",
+    "/api/v1/sites/{site_id}/remediation-notifications/events": "work.read",
+    "/api/v1/sites/{site_id}/remediation-notifications/deliveries": "work.read",
 }
 
 ADMINISTRATOR = {
@@ -112,6 +122,8 @@ ADMINISTRATOR = {
     "/api/v1/admin/sensors": "identity.manage",
     "/api/v1/admin/policies": "policies.manage",
     "/api/v1/admin/policy-assignments": "policies.manage",
+    "/api/v1/sites/{site_id}/remediation-notifications/recipients": "policies.manage",
+    "/api/v1/sites/{site_id}/remediation-notifications/audit": "audit.read",
 }
 
 HELD = {
@@ -183,6 +195,8 @@ SAMPLE_PATH = {
     "cve_id": "CVE-2099-10001",
     "source_id": "fixture-feed",
     "run_id": "afrun_" + "e" * 32,
+    "candidate_id": "adc_" + "a" * 32,
+    "merge_id": "adm_" + "b" * 32,
 }
 
 SAMPLE_QUERY = {
@@ -197,6 +211,7 @@ SAMPLE_QUERY = {
     "port": "443",
     "source_id": "fixture-feed",
     "blinded": "true",
+    "survivor_asset_id": "asset-1",
 }
 
 # Enrollment identifiers differ by kind.
@@ -232,6 +247,74 @@ def url(route: APIRoute) -> str:
     return path + ("?" + "&".join(query) if query else "")
 
 
+def _source_tree(function):
+    return ast.parse(textwrap.dedent(inspect.getsource(function)))
+
+
+def _captured(function, name: str):
+    bindings = inspect.getclosurevars(function)
+    return bindings.nonlocals.get(name, bindings.globals.get(name))
+
+
+def _is_name(node, name: str) -> bool:
+    return isinstance(node, ast.Name) and node.id == name
+
+
+def _permission(function, expression) -> str:
+    value = (expression.value if isinstance(expression, ast.Constant) else
+             _captured(function, expression.id) if isinstance(expression, ast.Name) else None)
+    assert isinstance(value, str) and value, "read permission is not a resolved string"
+    return value
+
+
+def _wrapped_protection(endpoint) -> tuple[str, str | None]:
+    # The B/D routers factor their authorization into dedicated helpers. Inspect
+    # the actual call, resolved globals/closures and helper gate, not the route map.
+    calls = [node for node in ast.walk(_source_tree(endpoint))
+             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+             and node.func.id in {"_read", "site_read", "admin_read"}]
+    if not calls:
+        return "none", None
+    assert len(calls) == 1, "ambiguous read helper"
+    call = calls[0]
+    assert len(call.args) >= 3 and _is_name(call.args[0], "request")
+    helper = _captured(endpoint, call.func.id)
+    assert inspect.isfunction(helper), "read helper is not the resolved function"
+    tree = _source_tree(helper)
+    gates = [(node, item) for node in ast.walk(tree) if isinstance(node, ast.With)
+             for item in node.items if isinstance(item.context_expr, ast.Call)
+             and isinstance(item.context_expr.func, ast.Name)
+             and item.context_expr.func.id in {"operator_read_sites", "operator_admin_read"}]
+    assert len(gates) == 1, "read helper must enter exactly one authorization gate"
+    block, item = gates[0]
+    gate = item.context_expr
+    assert len(gate.args) == 2 and _is_name(gate.args[0], "request")
+    if gate.func.id == "operator_admin_read":
+        assert _captured(helper, gate.func.id) is operator_admin_read
+        assert call.func.id == "admin_read" and _is_name(gate.args[1], "permission")
+        return "administrator", _permission(endpoint, call.args[1])
+
+    assert _captured(helper, gate.func.id) is operator_read_sites
+    assert _is_name(call.args[1], "site_id") and _is_name(item.optional_vars, "sites")
+    # Site permissions must reject an invisible site, not merely enter the gate.
+    invisible = ast.parse("not site_visible(sites, site_id)", mode="eval").body
+    assert _captured(helper, "site_visible") is site_visible
+    assert any(isinstance(statement, ast.If) and ast.dump(statement.test) == ast.dump(invisible)
+               and any(isinstance(refusal, ast.Raise) for refusal in statement.body)
+               for statement in block.body), "read helper must refuse invisible sites"
+    if call.func.id == "_read":
+        assert _is_name(gate.args[1], "permission")
+        assert any(isinstance(node, ast.For) and _is_name(node.target, "permission")
+                   and _is_name(node.iter, "permissions") and block in node.body
+                   for node in ast.walk(tree)), "every requested permission must pass the gate"
+        assert isinstance(call.args[2], ast.Tuple) and call.args[2].elts
+        permissions = {_permission(endpoint, expression) for expression in call.args[2].elts}
+    else:
+        assert call.func.id == "site_read"
+        permissions = {_permission(helper, gate.args[1])}
+    return "site", ",".join(sorted(permissions))
+
+
 def protection(route: APIRoute) -> tuple[str, str | None]:
     source = inspect.getsource(route.endpoint)
     if "operator_read_held(" in source:
@@ -240,7 +323,7 @@ def protection(route: APIRoute) -> tuple[str, str | None]:
         found = re.findall(gate + r'\(request, "([^"]+)"\)', source)
         if found:
             return kind, ",".join(sorted(set(found)))
-    return "none", None
+    return _wrapped_protection(route.endpoint)
 
 
 class ReadMappingTests(unittest.TestCase):

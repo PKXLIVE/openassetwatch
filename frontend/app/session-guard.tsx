@@ -1,14 +1,17 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import type { ModuleLink } from "../lib/operator-entry.ts";
+import { createContext, useEffect, useState, type ReactNode } from "react";
 import { createSessionMonitor } from "../lib/session-monitor.ts";
 import { concealedAttribute, concealOperatorWorkspace, currentOperatorRoute, leaveOperatorSession, onOperatorSessionChange } from "./operator-session.ts";
 import { readSession } from "./workspaces/operator-settings";
 
+export const ModuleLinks = createContext<ModuleLink[]>([]);
+
 // Keeps a rendered workspace bound to the authority the server entry gate admitted. Expiry, revocation, sign-out or
 // sign-in in another tab, a changed grant and a page restored from the back-forward cache all conceal the workspace
 // and end in a full reload through the gate. Reading the session does not extend its idle expiry.
-export function SessionGuard({ authority, expiresIn, children }: { authority: string; expiresIn: number; children: ReactNode }) {
+export function SessionGuard({ authority, expiresIn, links = [], children }: { links?: ModuleLink[]; authority: string; expiresIn: number; children: ReactNode }) {
   const [leaving, setLeaving] = useState(false);
 
   useEffect(() => {
@@ -52,5 +55,5 @@ export function SessionGuard({ authority, expiresIn, children }: { authority: st
     };
   }, [authority, expiresIn]);
 
-  return leaving ? null : children;
+  return leaving ? null : <ModuleLinks.Provider value={links}>{children}</ModuleLinks.Provider>;
 }

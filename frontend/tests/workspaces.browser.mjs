@@ -11,7 +11,11 @@ import { fileURLToPath } from "node:url";
 
 const frontend = fileURLToPath(new URL("../", import.meta.url));
 const useFixtures = process.env.OAW_TEST_FIXTURE_API === "1";
-const site = process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
+// Opt-in real-API acceptance of duplicate review, the retest queue and remediation notifications (EXPERIMENTAL).
+// It needs a disposable, laboratory-declared backend on loopback seeded by bcd_browser_standalone_seed in
+// backend/tests/test_remediation_notification_postgres.py, and refuses any other target before signing in.
+const bcdSeed = process.env.OAW_BCD_REAL_API === "1" ? await loadBcdSeed() : undefined;
+const site = bcdSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
 const secondSite = "second-fixture-site";
 const assetKey = "fixture asset & #key";
 const screenshots = process.env.OAW_TEST_SCREENSHOTS;
@@ -29,14 +33,26 @@ let temporaryPassword = true;
 const initialFixturePassword = "fixture-password";
 const changedFixturePassword = "fixture-new-password";
 let fixturePassword = initialFixturePassword;
+// "viewer" is the grant every earlier check runs with. The module checks sign in again with remediation work on the
+// primary site only ("remediation"), then as an identity administrator ("identity-admin").
+let fixtureGrantMode = "viewer";
+function fixtureGrants() {
+  if (fixtureGrantMode === "viewer") {
+    return { administrator: false, global_permissions: [], sites: [{ site_id: site, name: "Fixture site", role: "viewer", permissions: ["inventory.read"] },
+      { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }] };
+  }
+  const sites = [{ site_id: site, name: "Fixture site", role: "responder", permissions: ["inventory.read", "work.read", "work.update"] },
+    { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }];
+  return fixtureGrantMode === "identity-admin" ? { administrator: true, global_permissions: ["identity.manage"], sites }
+    : { administrator: false, global_permissions: [], sites };
+}
 async function operatorFixture(request, path, response) {
   const instant = seconds => new Date(Date.now() + seconds * 1000).toISOString();
   const presented = request.headers.cookie?.includes("__Host-oaw_session=operator-fixture");
   const active = presented && !operatorFixtureExpired && !fixtureSessionRevoked;
   const session = {
     account: { operator_id: `opr_${"4".repeat(32)}`, username: "fixture-operator", display_name: "Fixture operator", must_change_password: temporaryPassword },
-    administrator: false, global_permissions: [], sites: [{ site_id: site, name: "Fixture site", role: "viewer", permissions: ["inventory.read"] },
-      { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }],
+    ...fixtureGrants(),
     csrf_token: "session-csrf-fixture", authenticated_at: fixtureAuthenticatedAt, idle_expires_at: instant(1800), expires_at: instant(28800),
   };
   const cookie = (name, value, extra = "") => `${name}=${value}; Secure; HttpOnly; SameSite=Strict; Path=/${extra}`;
@@ -81,12 +97,157 @@ async function operatorFixture(request, path, response) {
   return reply(404, { detail: "Unknown fixture route" });
 }
 
+// Synthetic stand-ins for the duplicate review, retest queue and notification backends. They apply the backend's own
+// session, CSRF, origin and site-grant checks so the run shows what each same-origin bridge forwards and refuses.
+// Only route, site, header names, body keys and the CSRF/origin verdict are recorded, never a value.
+const fixtureOperator = `opr_${"4".repeat(32)}`;
+const fixtureFinding = `fnd_${"1".repeat(32)}`;
+const fixtureFindingUpdatedAt = new Date(Date.now() - 3_600_000).toISOString();
+const moduleRequests = [];
+const fixtureRetests = [];
+let denyModuleSite = false;
+let leakForeignDuplicates = false;
+let duplicatesRefreshed = false;
+
+function fixtureAllows(siteId, permission, globalPermission) {
+  const grants = fixtureGrants();
+  if (globalPermission) return grants.administrator && grants.global_permissions.includes(globalPermission);
+  return grants.administrator || grants.sites.some(grant => grant.site_id === siteId && grant.permissions.includes(permission));
+}
+
+function duplicateCandidate(owner, now) {
+  const asset = asset_id => ({ asset_id, hostname: "fixture-duplicate-host", primary_ip: "192.0.2.10", mac: "02:00:00:00:00:01", os: null,
+    platform: "Linux", source_agent_id: "fixture-agent", last_seen_at: now, missing: false });
+  return { candidate_id: `adc_${"b".repeat(32)}`, site_id: owner, state: "open", revision: 1, confidence: "high", score: 90,
+    signals: [{ code: "agent-id", weight: 60, value: "fixture-agent" }, { code: "mac", weight: 30, value: "02:00:00:00:00:01" }],
+    conflicts: [], blocking: false, requires_acknowledgement: false, dismissed_reason: null,
+    assets: [asset("fixture-dup-a"), asset("fixture-dup-b")], last_refreshed_at: now };
+}
+
+async function moduleFixture(request, path, query, response) {
+  const now = new Date().toISOString();
+  const raw = request.method === "POST" ? Buffer.concat(await Array.fromAsync(request)).toString() : "";
+  const body = raw ? JSON.parse(raw) : undefined;
+  const scoped = /^\/api\/v1\/sites\/([^/]+)\/(.+)$/.exec(path);
+  const siteId = scoped ? decodeURIComponent(scoped[1]) : site;
+  const route = scoped ? scoped[2] : "finding";
+  const csrf = request.headers["x-openassetwatch-csrf"];
+  moduleRequests.push({ method: request.method, route, site: siteId,
+    cookieNames: (request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+    csrf: csrf === undefined ? "none" : csrf === "session-csrf-fixture" ? "session" : "other",
+    origin: request.headers.origin === undefined ? "none" : request.headers.origin === origin ? "frontend" : "other",
+    extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-forwarded-for"].filter(name => Object.hasOwn(request.headers, name)),
+    bodyKeys: body && typeof body === "object" ? Object.keys(body).sort() : [] });
+  const reply = (status, value) => {
+    response.writeHead(status, { "Content-Type": "application/json" });
+    response.end(JSON.stringify(value));
+  };
+  const active = !operatorFixtureExpired && !fixtureSessionRevoked && request.headers.cookie === "__Host-oaw_session=operator-fixture";
+  if (!active) return reply(401, { code: operatorFixtureExpired ? "session_expired" : "authentication_required" });
+  if (request.method === "POST" && (csrf !== "session-csrf-fixture" || request.headers.origin !== origin)) return reply(403, { code: "csrf_failed" });
+  // Upstream refusal text must never reach the browser: the bridges answer with their own fixed text.
+  const forbidden = () => reply(403, { code: "forbidden", detail: "Fixture upstream refusal text" });
+  const notFound = () => reply(404, { code: "not_found" });
+  if (denyModuleSite) return forbidden();
+
+  if (route === "finding") {
+    if (!fixtureAllows(site, "work.read")) return forbidden();
+    if (path !== `/api/v1/findings/${fixtureFinding}`) return notFound();
+    return reply(200, { finding_id: fixtureFinding, site_id: site, status: "active", updated_at: fixtureFindingUpdatedAt, title: "Fixture retest finding" });
+  }
+
+  if (route.startsWith("asset-duplicates")) {
+    if (!fixtureAllows(siteId, "inventory.read")) return forbidden();
+    const owner = leakForeignDuplicates ? "another-fixture-site" : siteId;
+    if (route === "asset-duplicates" && request.method === "GET") {
+      const state = query.get("state");
+      const items = duplicatesRefreshed && (state === "open" || state === "all") ? [duplicateCandidate(owner, now)] : [];
+      return reply(200, { site_id: owner, total: items.length, offset: 0, items });
+    }
+    if (route === "asset-duplicates/merges" && request.method === "GET") return reply(200, { site_id: owner, total: 0, items: [] });
+    if (route === "asset-duplicates/refresh" && request.method === "POST") {
+      if (!fixtureAllows(siteId, undefined, "identity.manage")) return forbidden();
+      const detected = duplicatesRefreshed ? 0 : 1;
+      duplicatesRefreshed = true;
+      return reply(200, { site_id: siteId, detected, evidence_changed: 0, reopened: 0, superseded: 0, unchanged: 1 - detected, retired_reobserved: 0 });
+    }
+    return notFound();
+  }
+
+  if (route.startsWith("remediation/retests")) {
+    if (!fixtureAllows(siteId, "work.read")) return forbidden();
+    const own = fixtureRetests.filter(entry => entry.request.site_id === siteId);
+    if (route === "remediation/retests/query" && request.method === "POST") {
+      return reply(200, { site_id: siteId, items: own.map(entry => entry.request), total: own.length, offset: 0, truncated: false });
+    }
+    if (route === "remediation/retests" && request.method === "POST") {
+      if (!fixtureAllows(siteId, "work.update")) return forbidden();
+      const expected = ["expected_finding_status", "expected_finding_updated_at", "finding_id", "idempotency_key", "method"];
+      if (JSON.stringify(Object.keys(body).filter(key => key !== "note").sort()) !== JSON.stringify(expected)) return reply(422, { code: "invalid_request" });
+      const replayed = own.find(entry => entry.key === body.idempotency_key);
+      if (replayed) return reply(200, { request: replayed.request, replayed: true });
+      if (body.finding_id !== fixtureFinding) return notFound();
+      if (body.expected_finding_status !== "active" || body.expected_finding_updated_at !== fixtureFindingUpdatedAt) return reply(409, { code: "stale_finding" });
+      if (own.some(entry => entry.request.finding_id === body.finding_id && ["queued", "claimed", "submitted"].includes(entry.request.state))) {
+        return reply(409, { code: "retest_already_active" });
+      }
+      const created = { request_id: `rrt_${"a".repeat(32)}`, site_id: siteId, finding_id: body.finding_id, method: body.method, state: "queued",
+        revision: 1, attempts: 0, max_attempts: 3, available_at: now, assignee_operator_id: null, lease_owner: null, lease_expires_at: null,
+        last_error_code: null, observation: null, evidence: null, submitted_by: null, submitted_at: null, review_outcome: null,
+        reviewed_by: null, reviewed_at: null, created_by: fixtureOperator, created_at: now, updated_at: now,
+        finding_status_at_request: "active", finding_status: "active", finding_effect: "none" };
+      fixtureRetests.push({ key: body.idempotency_key, request: created });
+      return reply(201, { request: created, replayed: false });
+    }
+    const viewed = /^remediation\/retests\/(rrt_[0-9a-f]{32})\/view$/.exec(route);
+    const entry = viewed && request.method === "POST" && own.find(item => item.request.request_id === viewed[1]);
+    if (!entry) return notFound();
+    return reply(200, { request: entry.request, events_total: 1, events_truncated: false, events: [{ event_id: 1,
+      request_id: entry.request.request_id, site_id: siteId, revision: 1, event_type: "requested", from_state: null, to_state: "queued",
+      actor_kind: "operator", actor_id: fixtureOperator, attempt: 0, detail: {}, occurred_at: entry.request.created_at }] });
+  }
+
+  if (route.startsWith("remediation-notifications/")) {
+    if (!fixtureAllows(siteId, "work.read")) return forbidden();
+    const view = route.slice("remediation-notifications/".length);
+    const event = `rne_${"c".repeat(32)}`;
+    const page = items => ({ site_id: siteId, items, total: items.length, offset: 0, truncated: false });
+    if (view === "settings" && request.method === "GET") {
+      return reply(200, { site_id: siteId, enabled: true, event_types: ["work_item_created"], revision: 1, transport: "fake",
+        external_channels: "off", status: "experimental" });
+    }
+    if (view === "events" && request.method === "GET") {
+      // One queued remediation event, replayed once: the replay is counted, not delivered twice.
+      return reply(200, page([{ event_id: event, event_type: "work_item_created", source_id: `fwi_${"d".repeat(32)}`, source_revision: 1,
+        disposition: "queued", occurred_at: now, recorded_at: now, replay_count: 1, redactions: [],
+        deliveries: { pending: 1, delivering: 0, delivered: 0, dead: 0, cancelled: 0 } }]));
+    }
+    if (view === "deliveries" && request.method === "GET") {
+      const status = query.get("status");
+      return reply(200, page(status && status !== "pending" ? [] : [{ delivery_id: `rnd_${"e".repeat(32)}`, event_id: event,
+        recipient_id: null, operator_id: null, channel: "in_app", status: "pending", attempts: 0, max_attempts: 5, manual_retries: 0,
+        next_attempt_at: now, last_error_code: null, outcome_reason: null, delivered_at: null, updated_at: now, history: [] }]));
+    }
+    if (view === "preview" && request.method === "POST") {
+      return reply(200, { site_id: siteId, event_type: body.event_type, source: "sample", subject: "Fixture remediation work opened",
+        text: "Synthetic preview text.", html: '<p>Synthetic preview</p><img src="x" onerror="window.__oawPreviewInjected = true">',
+        template_version: "oaw.remediation_notification.v1", redactions: [], eligible_recipients: null });
+    }
+    return notFound();
+  }
+  return notFound();
+}
+
 async function startFixtureApi() {
   const observed = new Date().toISOString();
   const server = createServer((request, response) => {
     const { pathname: path, searchParams } = new URL(request.url, "http://127.0.0.1");
     if (path.startsWith("/api/v1/auth/")) {
       void operatorFixture(request, path, response).catch(() => { response.writeHead(502); response.end(); });
+      return;
+    }
+    if (/^\/api\/v1\/(sites\/[^/]+\/(asset-duplicates|remediation\/retests|remediation-notifications)(\/|$)|findings\/fnd_[0-9a-f]{32}$)/.test(path)) {
+      void moduleFixture(request, path, searchParams, response).catch(() => { response.writeHead(502); response.end(); });
       return;
     }
     if (path === "/api/v1/metrics/catalog") {
@@ -136,6 +297,30 @@ async function startFixtureApi() {
   return server;
 }
 
+// Reads the seed manifest and credentials; passwords are only ever typed into the sign-in form, never printed.
+async function loadBcdSeed() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API B/C/D check never runs against fixtures.");
+  const configured = process.env.OAW_API_ORIGIN;
+  assert.ok(configured, "Set OAW_API_ORIGIN to the seeded loopback validation backend.");
+  const api = new URL(configured);
+  assert.ok(api.protocol === "http:" && ["127.0.0.1", "localhost"].includes(api.hostname) && api.port !== ""
+    && api.pathname === "/" && !api.search && !api.hash && !api.username && !api.password,
+  "OAW_API_ORIGIN must be an explicit loopback http origin; the real-API B/C/D check never targets a shared deployment.");
+  const port = Number(process.env.OAW_BCD_FRONTEND_PORT ?? "3312");
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535, "OAW_BCD_FRONTEND_PORT must be the port the backend trusts.");
+  assert.ok(process.env.OAW_BCD_SEED_MANIFEST && process.env.OAW_BCD_CREDENTIALS, "Set OAW_BCD_SEED_MANIFEST and OAW_BCD_CREDENTIALS.");
+  const manifest = JSON.parse(await readFile(process.env.OAW_BCD_SEED_MANIFEST, "utf8"));
+  assert.equal(manifest.contract, "oaw.bcd-browser-seed.v1");
+  assert.equal(manifest.synthetic, true);
+  assert.deepEqual(manifest.sites, { primary: "bcd-browser-a", foreign: "bcd-browser-b" }, "Only the synthetic seeded sites are accepted.");
+  const credentials = JSON.parse(await readFile(process.env.OAW_BCD_CREDENTIALS, "utf8"));
+  for (const role of ["administrator", "reviewer", "responder", "viewer"]) {
+    assert.ok(credentials[role]?.username === manifest.operators[role]?.username && typeof credentials[role].password === "string"
+      && /^opr_[0-9a-f]{32}$/.test(manifest.operators[role].operator_id), `The seed names the ${role} account.`);
+  }
+  return { api: api.origin, port, manifest, credentials };
+}
+
 async function waitFor(check, label) {
   for (let attempt = 0; attempt < 150; attempt++) {
     const result = await check();
@@ -161,7 +346,8 @@ function metricFixture(query) {
 }
 
 const reservation = createServer();
-reservation.listen(0, "127.0.0.1");
+// The real-API B/C/D backend trusts exactly one frontend origin, so that check serves on its fixed port.
+reservation.listen(bcdSeed?.port ?? 0, "127.0.0.1");
 await once(reservation, "listening");
 const port = reservation.address().port;
 await new Promise(resolve => reservation.close(resolve));
@@ -173,13 +359,16 @@ const unexpectedBrowserRequests = [];
 let chrome, next, ws, fixtureApi;
 try {
   if (useFixtures) fixtureApi = await startFixtureApi();
-  const api = fixtureApi ? `http://127.0.0.1:${fixtureApi.address().port}` : process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000";
-  const agentsResponse = await fetch(new URL("/api/v1/agents", api));
-  assert.equal(agentsResponse.status, 200, "Run against the validation API or explicitly select fixture mode.");
-  const { agents } = await agentsResponse.json();
-  const scoped = agents.filter(row => row.site_id === site);
-  assert.ok(scoped.length, "The validation site must have collector records.");
-  const expected = [...new Set(scoped.map(row => row.display_name || row.agent_id))];
+  const api = fixtureApi ? `http://127.0.0.1:${fixtureApi.address().port}` : bcdSeed?.api ?? process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000";
+  let scoped = [], expected = [];
+  if (!bcdSeed) {
+    const agentsResponse = await fetch(new URL("/api/v1/agents", api));
+    assert.equal(agentsResponse.status, 200, "Run against the validation API or explicitly select fixture mode.");
+    const { agents } = await agentsResponse.json();
+    scoped = agents.filter(row => row.site_id === site);
+    assert.ok(scoped.length, "The validation site must have collector records.");
+    expected = [...new Set(scoped.map(row => row.display_name || row.agent_id))];
+  }
 
   const env = { ...process.env, OAW_API_ORIGIN: api };
   delete env.OPENASSETWATCH_ADMIN_TOKEN;
@@ -187,16 +376,19 @@ try {
     { cwd: frontend, env, stdio: "ignore", windowsHide: true });
   await waitFor(async () => {
     if (next.exitCode !== null) throw new Error("Production frontend exited.");
-    try { return (await fetch(origin + "/api/dashboard/sites")).ok; } catch { return false; }
+    // The seeded backend refuses anonymous reads, so that check waits for the frontend's readiness of the backend.
+    try { return (await fetch(origin + (bcdSeed ? "/api/ready" : "/api/dashboard/sites"))).ok; } catch { return false; }
   }, "production frontend");
-  if (useFixtures) {
+  if (useFixtures || bcdSeed) {
     const readiness = await fetch(origin + "/api/ready");
     assert.equal(readiness.status, 200);
     assert.deepEqual(await readiness.json(), { status: "ready" });
   }
-  const projected = await (await fetch(`${origin}/api/dashboard/workspace-collectors?${new URLSearchParams({ site })}`)).json();
-  assert.ok(projected.agents.every(row => row.site_id === site));
-  assert.deepEqual(projected.agents.map(row => row.agent_id).sort(), scoped.map(row => row.agent_id).sort());
+  if (!bcdSeed) {
+    const projected = await (await fetch(`${origin}/api/dashboard/workspace-collectors?${new URLSearchParams({ site })}`)).json();
+    assert.ok(projected.agents.every(row => row.site_id === site));
+    assert.deepEqual(projected.agents.map(row => row.agent_id).sort(), scoped.map(row => row.agent_id).sort());
+  }
   const restricted = await fetch(`${origin}/api/dashboard/findings-list?${new URLSearchParams({ site, status: "active", severity: "high" })}`);
   assert.ok([401, 403].includes(restricted.status), "Protected findings must deny requests without an operator session in the validation lab.");
   chrome = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking",
@@ -212,6 +404,7 @@ try {
   let nextId = 0;
   const pending = new Map();
   const fixtureQueries = [];
+  let interceptedRequests = 0;
   let savedViewFixtureActive = false;
   let bridgeCatalogActive = false;
   ws.addEventListener("message", ({ data }) => {
@@ -233,6 +426,7 @@ try {
         unexpectedBrowserRequests.push(request.method);
       }
     } else if (message.method === "Fetch.requestPaused") {
+      interceptedRequests += 1;
       const { requestId, request } = message.params;
       const { pathname, searchParams } = new URL(request.url);
       const source = pathname.split("/").at(-1);
@@ -267,6 +461,24 @@ try {
         requestId, responseCode: 200, responseHeaders: [{ name: "Content-Type", value: "application/json" }],
         body: Buffer.from(JSON.stringify(body)).toString("base64"),
       }).catch(() => failures.push("Could not fulfill workspace browser fixture"));
+    }
+  });
+  // Browser side of the module bridges: header names the page sends and the cache headers of every reply.
+  const moduleBridges = new Set(["/asset-duplicates/api", "/remediation/retests/api", "/remediation/notifications/bridge"]);
+  const bridgeTraffic = [];
+  ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method !== "Network.requestWillBeSent" && message.method !== "Network.responseReceived") return;
+    const exchange = message.params.request ?? message.params.response;
+    let url;
+    try { url = new URL(exchange.url); } catch { return; }
+    if (url.origin !== origin || !moduleBridges.has(url.pathname)) return;
+    const headers = Object.fromEntries(Object.entries(exchange.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+    if (message.method === "Network.requestWillBeSent") {
+      bridgeTraffic.push({ kind: "request", path: url.pathname, method: exchange.method, headerNames: Object.keys(headers) });
+    } else {
+      bridgeTraffic.push({ kind: "response", path: url.pathname, status: exchange.status, cacheControl: headers["cache-control"] ?? "",
+        nosniff: headers["x-content-type-options"], cached: Boolean(exchange.fromDiskCache || exchange.fromPrefetchCache || exchange.fromServiceWorker) });
     }
   });
   const call = (method, params = {}) => new Promise((resolve, reject) => {
@@ -323,22 +535,25 @@ try {
   };
   for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
   await call("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
-  await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result", "unverified",
-    ...(useFixtures ? ["vulnerabilities"] : [])].map(
-    source => ({ urlPattern: `${origin}/api/dashboard/${source}*` }),
-  ) });
+  // The real-API B/C/D check intercepts nothing: every page, bridge and backend answer is real.
+  if (!bcdSeed) {
+    await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result", "unverified",
+      ...(useFixtures ? ["vulnerabilities"] : [])].map(
+      source => ({ urlPattern: `${origin}/api/dashboard/${source}*` }),
+    ) });
+  }
   await call("Page.bringToFront");
   await call("Page.navigate", { url: `${origin}/` });
   if (useFixtures) {
     await enterWorkspace("fixture-operator", initialFixturePassword, changedFixturePassword);
-  } else {
+  } else if (!bcdSeed) {
     const username = process.env.OAW_TEST_OPERATOR_USERNAME;
     const password = process.env.OAW_TEST_OPERATOR_PASSWORD;
     assert.ok(username && password, "Set OAW_TEST_OPERATOR_USERNAME and OAW_TEST_OPERATOR_PASSWORD for the validation API.");
     await enterWorkspace(username, password);
   }
   const completed = [];
-  for (const width of [1280, 390]) {
+  for (const width of bcdSeed ? [] : [1280, 390]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
     const asOf = new Date().toISOString();
     const scope = new URLSearchParams({ site, range: "7d", asOf });
@@ -791,9 +1006,514 @@ try {
     }
     completed.push(width);
   }
+  if (useFixtures) {
+    // Duplicate review, the retest queue and remediation notifications through their real pages and same-origin bridges.
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+    const routeNow = () => evaluate("location.pathname + location.search + location.hash");
+    const siteQuery = target => "?" + new URLSearchParams({ site: target });
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const overviewFallback = label => waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), label);
+    const statusText = scope => evaluate(`document.querySelector(${JSON.stringify(`${scope} [role=status]`)})?.textContent ?? ""`);
+    const expiredEntry = label => waitFor(() => evaluate('document.querySelector("main.operator-entry [role=status]")?.textContent.includes("Your operator session expired.") ?? false'), label);
+    const pressButton = async (label, scope = "main") => {
+      await waitFor(() => evaluate(`(() => {
+        const button = [...document.querySelectorAll(${JSON.stringify(`${scope} button`)})].find(item => item.textContent.trim() === ${JSON.stringify(label)} && !item.disabled);
+        button?.setAttribute("data-browser-target", "");
+        return Boolean(button);
+      })()`), `${label} button`);
+      await activate("[data-browser-target]");
+      await evaluate('document.querySelector("[data-browser-target]")?.removeAttribute("data-browser-target")');
+    };
+    const hasButton = (label, scope = "main") => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${scope} button`)})].some(item => item.textContent.trim() === ${JSON.stringify(label)})`);
+    // Signs in on the standalone entry shown in place of a module page, then waits for that exact module route.
+    const signInAt = async (route, ready, label) => {
+      await entryFill("username", "fixture-operator");
+      await entryFill("password", fixturePassword);
+      await activate(entrySubmit);
+      await waitFor(async () => !await atEntry() && await routeNow() === route && await evaluate(ready), label);
+    };
+    const duplicatesRoute = "/asset-duplicates" + siteQuery(site);
+    const retestRoute = "/remediation/retests" + siteQuery(site);
+    const notificationsRoute = "/remediation/notifications" + siteQuery(site);
+    const retestPanel = 'section[aria-label="Remediation retest queue"]';
+    const selectedRetest = 'section[aria-label="Selected retest"]';
+    const requestForm = 'form[aria-label="Request a retest"]';
+    const candidateRows = 'table[aria-label="Duplicate candidates"] tbody tr';
+    const duplicatesReady = 'document.querySelector("main h1")?.textContent === "Duplicate assets"';
+    const retestReady = `Boolean(document.querySelector(${JSON.stringify(`${retestPanel} caption`)}))`;
+    const notificationsReady = 'Boolean(document.querySelector("#rn-outbox"))';
+
+    // Remediation work on the primary site only. A new sign-in carries the new grants.
+    fixtureGrantMode = "remediation";
+    operatorFixtureExpired = true;
+    const workRoute = `/workspaces/work?${new URLSearchParams({ site, tab: "work-items" })}`;
+    await navigateFresh(origin + workRoute);
+    await expiredEntry("expired entry before module grants");
+    await enterWorkspace("fixture-operator", fixturePassword);
+    await waitFor(async () => await routeNow() === workRoute, "work route after signing in with module grants");
+
+    // Navigation links each module only for a site whose grant admits it.
+    const moduleLinksShown = () => evaluate(`[...document.querySelectorAll(".workspace-navigation-desktop a")]
+      .map(link => [link.textContent, link.getAttribute("href")]).filter(([, href]) => /^\\/(asset-duplicates|remediation\\/)/.test(href))`);
+    await waitFor(async () => (await moduleLinksShown()).length === 3, "module links for the granted site");
+    assert.deepEqual(await moduleLinksShown(), [["Duplicate review", duplicatesRoute], ["Retest queue", retestRoute],
+      ["Remediation notifications", notificationsRoute]]);
+    const secondWork = `/workspaces/work?${new URLSearchParams({ site: secondSite, tab: "work-items" })}`;
+    await navigateFresh(origin + secondWork);
+    await waitFor(async () => await routeNow() === secondWork && (await moduleLinksShown()).length === 1, "module links for an inventory-only site");
+    assert.deepEqual(await moduleLinksShown(), [["Duplicate review", "/asset-duplicates" + siteQuery(secondSite)]],
+      "Work modules are not linked for a site without work.read.");
+
+    // Retest queue, entered from navigation.
+    await navigateFresh(origin + workRoute);
+    await waitFor(async () => (await moduleLinksShown()).length === 3, "module links before opening the retest queue");
+    await activate(`.workspace-navigation-desktop a[href="${retestRoute}"]`);
+    await waitFor(async () => await routeNow() === retestRoute
+      && await evaluate(`document.querySelector(${JSON.stringify(`${retestPanel} caption`)})?.textContent === "0 retests"`), "retest queue opened from navigation");
+    const retestText = () => evaluate(`document.querySelector(${JSON.stringify(retestPanel)})?.innerText ?? ""`);
+    const requestRetest = async () => {
+      // The form stays disabled until the previous change has reloaded the queue.
+      await waitFor(() => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${requestForm} input, ${requestForm} button`)})]
+        .every(control => !control.disabled) && document.querySelector(${JSON.stringify(`${requestForm} input`)}).value === ""`), "retest request form ready");
+      await evaluate(`document.querySelector(${JSON.stringify(`${requestForm} input`)}).focus()`);
+      await call("Input.insertText", { text: fixtureFinding });
+      await activate(`${requestForm} button`);
+    };
+    let before = moduleRequests.length;
+    await requestRetest();
+    await waitFor(async () => (await retestText()).includes("Retest requested.")
+      && await evaluate(`document.querySelector(${JSON.stringify(`${retestPanel} caption`)})?.textContent === "1 retest"`), "retest requested through the bridge");
+    await waitFor(() => evaluate(`document.querySelector(${JSON.stringify(`${selectedRetest} h3`)})?.textContent === "Retest rrt_${"a".repeat(32)}"`), "requested retest opened");
+    assert.match(await evaluate(`document.querySelector(${JSON.stringify(selectedRetest)}).innerText`), /requested\s+queued by opr_4{32}/);
+    const guard = moduleRequests.slice(before).find(entry => entry.route === "finding");
+    const created = moduleRequests.slice(before).find(entry => entry.route === "remediation/retests");
+    assert.deepEqual(guard && [guard.method, guard.csrf, guard.origin], ["GET", "none", "none"], "The finding guard is a plain read.");
+    assert.deepEqual(created && [created.method, created.site, created.csrf, created.origin, created.bodyKeys],
+      ["POST", site, "session", "frontend", ["expected_finding_status", "expected_finding_updated_at", "finding_id", "idempotency_key", "method"]],
+      "The create carries the session CSRF and frontend origin, and an actor-free allowlisted body.");
+    assert.equal(fixtureRetests.length, 1);
+    await requestRetest();
+    await waitFor(async () => (await retestText()).includes("This finding already has an active retest."), "second request for an active retest refused");
+    assert.equal(fixtureRetests.length, 1, "A second request never creates a second active retest.");
+
+    // The bridge replays a recorded idempotency key, and refuses a foreign site and a smuggled actor.
+    const bridgeCreate = async payload => (await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression: `(async () => {
+      const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+      const response = await fetch("/remediation/retests/api", { method: "POST", cache: "no-store", redirect: "error",
+        headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": session.csrf_token }, body: ${JSON.stringify(JSON.stringify(payload))} });
+      return { status: response.status, cache: response.headers.get("Cache-Control"), body: await response.json() };
+    })()` })).result.value;
+    const replayBody = { action: "create", site_id: site, finding_id: fixtureFinding, idempotency_key: fixtureRetests[0].key, method: "manual-check",
+      expected_finding_status: "active", expected_finding_updated_at: fixtureFindingUpdatedAt };
+    const replay = await bridgeCreate(replayBody);
+    assert.equal(replay.status, 200);
+    assert.deepEqual([replay.body.replayed, replay.body.request.request_id], [true, fixtureRetests[0].request.request_id]);
+    assert.match(replay.cache, /no-store/);
+    assert.equal(fixtureRetests.length, 1, "A replayed key returns the recorded retest instead of creating another.");
+    before = moduleRequests.length;
+    const foreign = await bridgeCreate({ ...replayBody, site_id: secondSite, idempotency_key: "ui-foreign-site-fixture" });
+    assert.deepEqual([foreign.status, foreign.body], [403, { detail: "Access denied for this retest request", code: "forbidden" }],
+      "A write for a site without work.update is refused by the backend; its refusal text is not passed on.");
+    const smuggled = await bridgeCreate({ ...replayBody, idempotency_key: "ui-actor-fixture", actor_id: fixtureOperator });
+    assert.equal(smuggled.status, 400);
+    assert.deepEqual(moduleRequests.slice(before).map(entry => entry.site), [secondSite], "An actor field is refused at the bridge, before the backend.");
+    assert.equal(fixtureRetests.length, 1);
+
+    // A module route for a site without its grant never renders and starts no module read.
+    before = moduleRequests.length;
+    for (const target of ["/remediation/retests" + siteQuery(secondSite), "/remediation/notifications" + siteQuery(secondSite),
+      "/remediation/retests" + siteQuery("another-fixture-site"), "/asset-duplicates" + siteQuery("another-fixture-site")]) {
+      await navigateFresh(origin + target);
+      await overviewFallback(`${target} falls back to Overview`);
+    }
+    assert.deepEqual(moduleRequests.slice(before), [], "No module read starts for an ungranted site.");
+
+    // An admitted page still defers to the backend: a refused read shows a fixed explanation and no data.
+    denyModuleSite = true;
+    try {
+      await navigateFresh(origin + notificationsRoute);
+      await waitFor(async () => await statusText("main") === "Your access does not include this notification action for the selected site.", "backend refusal in notifications");
+      assert.equal(await evaluate(notificationsReady), false);
+      assert.equal((await evaluate('document.querySelector("main").innerText')).includes("Fixture upstream refusal text"), false);
+    } finally {
+      denyModuleSite = false;
+    }
+
+    // Notifications for a work reader: one queued delivery, the replay counted once, no administrator controls.
+    await navigateFresh(origin + notificationsRoute);
+    await waitFor(() => evaluate(notificationsReady), "notification outbox");
+    const cells = section => evaluate(`[...document.querySelectorAll(${JSON.stringify(`section[aria-labelledby="${section}"] tbody tr`)})]
+      .map(row => [...row.cells].map(cell => cell.textContent))`);
+    const outbox = await cells("rn-outbox");
+    assert.equal(outbox.length, 1);
+    assert.deepEqual(outbox[0].slice(1, 4), ["(administrators only)", "pending", "0 / 5"], "Readers see the queued delivery but not its recipient.");
+    const history = await cells("rn-history");
+    assert.equal(history.length, 1);
+    assert.deepEqual(history[0].slice(1), ["Remediation work opened", `fwi_${"d".repeat(32)} r1`, "queued", "1", "1 pending"]);
+    assert.ok((await evaluate('document.querySelector("#rn-settings").parentElement.innerText')).includes("Transport: test transport. External channels: off."));
+    assert.equal(await hasButton("Dispatch due (test transport)"), false);
+    assert.equal(await evaluate('document.querySelector("section[aria-labelledby=rn-settings] fieldset").disabled'), true);
+    await pressButton("Remediation work opened", 'section[aria-labelledby="rn-preview"]');
+    await waitFor(async () => await statusText("main") === "Preview ready.", "notification preview");
+    assert.ok(await evaluate('document.querySelector("section[aria-labelledby=rn-preview] pre").textContent.includes("<img src=\\"x\\"")'),
+      "The rendered HTML is shown as source text.");
+    assert.equal(await evaluate('document.querySelectorAll("main img").length'), 0);
+    assert.equal(await evaluate("window.__oawPreviewInjected === undefined"), true, "Preview HTML is never inserted as markup.");
+
+    // Duplicate review for an inventory reader: read-only, nothing refreshed or merged.
+    await navigateFresh(origin + duplicatesRoute);
+    await waitFor(async () => (await evaluate('document.querySelector("main").innerText')).includes("No duplicate candidates in this state."), "read-only duplicate list");
+    assert.ok((await evaluate('document.querySelector("main").innerText')).includes("Your access is read-only. Merging and dismissal need an administrator."));
+    assert.equal(await hasButton("Refresh candidates"), false);
+
+    // Revoked and expired sessions show the standalone entry in place of every module, with no module read.
+    for (const [route, ready] of [[duplicatesRoute, duplicatesReady], [retestRoute, retestReady], [notificationsRoute, notificationsReady]]) {
+      for (const [label, end, status] of [
+        ["revoked", () => { fixtureSessionRevoked = true; }, "Sign in to open the OpenAssetWatch workspace."],
+        ["expired", () => { operatorFixtureExpired = true; }, "Your operator session expired."],
+      ]) {
+        end();
+        const count = moduleRequests.length;
+        await navigateFresh(origin + route);
+        await waitFor(() => evaluate(`document.querySelector("main.operator-entry [role=status]")?.textContent.includes(${JSON.stringify(status)}) ?? false`), `${label} entry at ${route}`);
+        await assertNoShell(`for a ${label} session at ${route}`);
+        assert.equal(await evaluate(ready), false);
+        assert.equal(await routeNow(), route, "The entry renders at the requested module route.");
+        assert.equal(moduleRequests.length, count, `A ${label} session starts no module read.`);
+        await signInAt(route, ready, `${route} after signing in again (${label})`);
+        assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
+      }
+    }
+
+    // An identity administrator refreshes candidates from evidence; the refreshed pair is listed for review, not merged.
+    fixtureGrantMode = "identity-admin";
+    operatorFixtureExpired = true;
+    await navigateFresh(origin + duplicatesRoute);
+    await expiredEntry("expired entry before identity administration");
+    await signInAt(duplicatesRoute, duplicatesReady, "duplicate review as identity administrator");
+    before = moduleRequests.length;
+    await pressButton("Refresh candidates");
+    await waitFor(async () => await statusText("main") === "Candidates refreshed from current evidence.", "candidate refresh");
+    const candidates = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(candidateRows)})].map(row => row.innerText)`);
+    await waitFor(async () => (await candidates()).some(row => row.includes("fixture-dup-a") && row.includes("fixture-dup-b")), "refreshed candidate listed");
+    assert.ok((await candidates())[0].includes("high (90)") && (await candidates())[0].includes("agent-id: fixture-agent"));
+    const refreshed = moduleRequests.slice(before);
+    const refresh = refreshed.find(entry => entry.route === "asset-duplicates/refresh");
+    assert.deepEqual(refresh && [refresh.method, refresh.site, refresh.csrf, refresh.origin, refresh.bodyKeys], ["POST", site, "session", "frontend", []]);
+    assert.ok(refreshed.some(entry => entry.route === "asset-duplicates" && entry.method === "GET" && refreshed.indexOf(entry) > refreshed.indexOf(refresh)),
+      "The candidate list is read again after the refresh.");
+    assert.ok(await hasButton("Review") && await hasButton("Keep separate"));
+    assert.ok((await evaluate('document.querySelector("main").innerText')).includes("No merges recorded for this site."), "Refreshing merges nothing.");
+
+    // A reply naming another site is never shown under the selected one.
+    leakForeignDuplicates = true;
+    try {
+      await navigateFresh(origin + duplicatesRoute);
+      await waitFor(async () => await statusText("main") === "Duplicate review is unavailable. Try again later.", "foreign-site reply withheld");
+      assert.deepEqual(await candidates(), []);
+    } finally {
+      leakForeignDuplicates = false;
+    }
+
+    const bridgeRequests = bridgeTraffic.filter(entry => entry.kind === "request");
+    const bridgeResponses = bridgeTraffic.filter(entry => entry.kind === "response");
+    for (const path of moduleBridges) assert.ok(bridgeResponses.some(entry => entry.path === path), `${path} was exercised`);
+    assert.deepEqual(bridgeResponses.filter(entry => !/\bno-store\b/.test(entry.cacheControl) || entry.nosniff !== "nosniff" || entry.cached), [],
+      "Every module bridge reply is no-store and nosniff, and none is served from a cache.");
+    assert.deepEqual(bridgeRequests.filter(entry => entry.headerNames.some(name => /^(authorization|x-openassetwatch-.*token)$/.test(name))), []);
+    assert.deepEqual(bridgeRequests.filter(entry => entry.method === "POST" && !entry.headerNames.includes("x-openassetwatch-csrf")), []);
+    assert.deepEqual(moduleRequests.filter(entry => JSON.stringify(entry.cookieNames) !== '["__Host-oaw_session"]' || entry.extraHeaders.length
+      || (entry.method === "GET" ? entry.csrf !== "none" || entry.origin !== "none" : entry.csrf !== "session" || entry.origin !== "frontend")
+      || entry.bodyKeys.some(key => /actor|principal|operator|token/.test(key))), [],
+    "The bridges forward exactly the session cookie, the CSRF token and origin only on writes, and no actor.");
+    assert.deepEqual(moduleRequests.filter(entry => entry.site !== site && !(entry.site === secondSite && entry.route === "remediation/retests")), [],
+      "Apart from the deliberate foreign-site write, every module call names the selected site.");
+  }
+  let bcdReceipt;
+  if (bcdSeed) {
+    // Real-API B/C/D acceptance: the seeded synthetic backend, real sessions per role, real pages, bridges and answers.
+    const { manifest, credentials } = bcdSeed;
+    const primary = manifest.sites.primary;
+    const foreign = manifest.sites.foreign;
+    const findingId = key => manifest.findings[key].finding_id;
+    const operatorId = role => manifest.operators[role].operator_id;
+    const siteQuery = target => "?" + new URLSearchParams({ site: target });
+    const routeNow = () => evaluate("location.pathname + location.search + location.hash");
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const statusText = scope => evaluate(`document.querySelector(${JSON.stringify(`${scope} [role=status]`)})?.textContent ?? ""`);
+    const mainText = () => evaluate('document.querySelector("main")?.innerText ?? ""');
+    const hasButton = (label, scope = "main") => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${scope} button`)})].some(item => item.textContent.trim() === ${JSON.stringify(label)})`);
+    const pressButton = async (label, scope = "main") => {
+      await waitFor(() => evaluate(`(() => {
+        const button = [...document.querySelectorAll(${JSON.stringify(`${scope} button`)})].find(item => item.textContent.trim() === ${JSON.stringify(label)} && !item.disabled);
+        button?.setAttribute("data-browser-target", "");
+        return Boolean(button);
+      })()`), `${label} button`);
+      await activate("[data-browser-target]");
+      await evaluate('document.querySelector("[data-browser-target]")?.removeAttribute("data-browser-target")');
+    };
+    const inPage = async expression => {
+      const result = await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+      assert.ok(!result.exceptionDetails, "Browser request failed.");
+      return result.result.value;
+    };
+    // The page's own same-origin bridge, called as the page calls it: the CSRF token only on writes, never an actor.
+    const bridge = (path, payload) => inPage(`(async () => {
+      const init = { cache: "no-store", redirect: "error" };
+      if (${JSON.stringify(payload !== undefined)}) {
+        const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+        Object.assign(init, { method: "POST", body: ${JSON.stringify(JSON.stringify(payload ?? null))},
+          headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": session.csrf_token } });
+      }
+      const response = await fetch(${JSON.stringify(path)}, init);
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const refused = (reply, statuses, label) => {
+      assert.ok(statuses.includes(reply.status), `${label}: refused (${reply.status})`);
+      assert.match(reply.cache, /\bno-store\b/, `${label}: refusal is no-store`);
+    };
+    const sessionView = () => inPage(`(async () => {
+      const response = await fetch("/api/operator/session", { cache: "no-store" });
+      const view = response.ok ? await response.json() : null;
+      return { status: response.status, operator: view?.account.operator_id, administrator: view?.administrator,
+        sites: view?.sites.map(grant => [grant.site_id, grant.role]) };
+    })()`);
+    const signIn = async role => {
+      await navigateFresh(origin + "/");
+      await enterWorkspace(credentials[role].username, credentials[role].password);
+      const view = await sessionView();
+      assert.equal(view.status, 200);
+      assert.equal(view.operator, operatorId(role), `The ${role} session belongs to the seeded account.`);
+      assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
+      return view;
+    };
+    const signOut = async () => {
+      const status = await inPage(`(async () => {
+        const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+        return (await fetch("/api/operator/logout", { method: "POST", cache: "no-store", redirect: "error",
+          headers: { "X-OpenAssetWatch-CSRF": session.csrf_token } })).status;
+      })()`);
+      assert.equal(status, 204);
+      await navigateFresh(origin + "/");
+      await waitFor(atEntry, "standalone entry after sign-out");
+    };
+    const duplicatesRoute = site => "/asset-duplicates" + siteQuery(site);
+    const retestRoute = site => "/remediation/retests" + siteQuery(site);
+    const notificationsRoute = site => "/remediation/notifications" + siteQuery(site);
+    const retestPanel = 'section[aria-label="Remediation retest queue"]';
+    const requestForm = 'form[aria-label="Request a retest"]';
+    const candidateRows = 'table[aria-label="Duplicate candidates"] tbody tr';
+    const duplicatesReady = 'document.querySelector("main h1")?.textContent === "Duplicate assets"';
+    const notificationsReady = 'Boolean(document.querySelector("#rn-outbox"))';
+    const caption = () => evaluate(`document.querySelector(${JSON.stringify(`${retestPanel} caption`)})?.textContent ?? ""`);
+    const cells = section => evaluate(`[...document.querySelectorAll(${JSON.stringify(`section[aria-labelledby="${section}"] tbody tr`)})]
+      .map(row => [...row.cells].map(cell => cell.textContent))`);
+    const candidates = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(candidateRows)})].map(row => row.innerText.trim())`);
+    const notice = manifest.notification;
+    const historyRow = ["Remediation work opened", `${manifest.work_item_id} r1`, "queued", String(notice.replay_count), "1 pending"];
+    const openNotifications = async target => {
+      await navigateFresh(origin + notificationsRoute(target));
+      await waitFor(() => evaluate(notificationsReady), `notifications for ${target}`);
+      await waitFor(async () => (await cells("rn-history")).length > 0, "notification history loaded");
+    };
+    const openDuplicates = async target => {
+      await navigateFresh(origin + duplicatesRoute(target));
+      await waitFor(async () => await evaluate(duplicatesReady) && (await evaluate(`document.querySelectorAll(${JSON.stringify(candidateRows)}).length`)) > 0,
+        `duplicate review for ${target}`);
+    };
+    const openRetests = async (target, total) => {
+      await navigateFresh(origin + retestRoute(target));
+      await waitFor(async () => await caption() === `${total} retest${total === 1 ? "" : "s"}`, `${total} retests for ${target}`);
+    };
+    const overviewFallback = label => waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), label);
+    const moduleLinksShown = () => evaluate(`[...document.querySelectorAll(".workspace-navigation-desktop a")]
+      .map(link => [link.textContent, link.getAttribute("href")]).filter(([, href]) => /^\\/(asset-duplicates|remediation\\/)/.test(href))`);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+
+    // Binding before any write: the seeded administrator's server-generated account and a catalog of only the synthetic sites.
+    const binding = await signIn("administrator");
+    assert.equal(binding.administrator, true);
+    assert.deepEqual(binding.sites.map(([id]) => id).sort(), [primary, foreign], "The backend holds only the synthetic seeded sites.");
+    await signOut();
+
+    // A site viewer reads all three modules for the granted site only, and every write is refused by the real backend.
+    const viewer = await signIn("viewer");
+    assert.deepEqual(viewer.sites, [[primary, "viewer"]]);
+    const workRoute = `/workspaces/work?${new URLSearchParams({ site: primary, tab: "work-items" })}`;
+    await navigateFresh(origin + workRoute);
+    await waitFor(async () => (await moduleLinksShown()).length === 3, "module links for the granted site");
+    assert.deepEqual(await moduleLinksShown(), [["Duplicate review", duplicatesRoute(primary)], ["Retest queue", retestRoute(primary)],
+      ["Remediation notifications", notificationsRoute(primary)]]);
+    await openDuplicates(primary);
+    assert.deepEqual(await candidates(), ["No duplicate candidates in this state."], "No candidate exists before an administrator refresh.");
+    assert.ok((await mainText()).includes("Your access is read-only. Merging and dismissal need an administrator."));
+    assert.equal(await hasButton("Refresh candidates"), false);
+    await openRetests(primary, 0);
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(requestForm)}))`), false);
+    assert.ok((await evaluate(`document.querySelector(${JSON.stringify(retestPanel)}).innerText`)).includes("Your access is read-only for this site."));
+    await openNotifications(primary);
+    assert.deepEqual((await cells("rn-history")).map(row => row.slice(1)), [historyRow], "The seeded work event is recorded once and queued.");
+    const readerOutbox = await cells("rn-outbox");
+    assert.deepEqual(readerOutbox.map(row => row.slice(1, 4)), [["(administrators only)", "pending", `0 / ${notice.max_attempts}`]],
+      "Readers see the queued delivery but not its recipient.");
+    const settingsText = await evaluate('document.querySelector("#rn-settings").parentElement.innerText');
+    assert.ok(settingsText.includes(`Revision ${notice.settings_revision}. Transport: disabled. External channels: off.`), "No transport is configured.");
+    assert.equal(await evaluate('document.querySelector("section[aria-labelledby=rn-settings] fieldset").disabled'), true);
+    assert.ok((await mainText()).includes("Only an administrator can change notification settings."));
+    assert.equal(await hasButton("Dispatch due (test transport)"), false);
+    assert.equal(await evaluate('Boolean(document.querySelector("#rn-recipients, #rn-audit"))'), false);
+    const guard = await bridge(`/remediation/retests/api?${new URLSearchParams({ site_id: primary, finding_id: findingId("replay") })}`);
+    assert.equal(guard.status, 200);
+    assert.deepEqual([guard.body.finding.site_id, guard.body.finding.status], [primary, "active"]);
+    const replayRequest = { action: "create", site_id: primary, finding_id: findingId("replay"), idempotency_key: "bcd-browser-replay-0001",
+      method: "manual-check", expected_finding_status: guard.body.finding.status, expected_finding_updated_at: guard.body.finding.updated_at };
+    refused(await bridge("/remediation/retests/api", replayRequest), [403], "viewer retest request");
+    refused(await bridge("/remediation/notifications/bridge", { action: "settings", site_id: primary, enabled: false,
+      event_types: ["work_item_created"], expected_revision: notice.settings_revision }), [403], "viewer settings change");
+    refused(await bridge("/asset-duplicates/api", { action: "refresh", site_id: primary }), [403], "viewer duplicate refresh");
+    // Another site: no module page renders and no module request starts; direct bridge reads are refused by the backend.
+    let before = bridgeTraffic.length;
+    for (const target of [duplicatesRoute(foreign), retestRoute(foreign), notificationsRoute(foreign)]) {
+      await navigateFresh(origin + target);
+      await overviewFallback(`${target} falls back to Overview`);
+    }
+    assert.equal(bridgeTraffic.length, before, "No module request starts for an ungranted site.");
+    refused(await bridge(`/remediation/notifications/bridge?${new URLSearchParams({ site_id: foreign, view: "events" })}`), [403, 404], "foreign notification history");
+    refused(await bridge(`/asset-duplicates/api?${new URLSearchParams({ view: "candidates", site_id: foreign, state: "all", offset: "0" })}`), [403, 404], "foreign duplicate candidates");
+    const foreignGuard = await bridge(`/remediation/retests/api?${new URLSearchParams({ site_id: foreign, finding_id: findingId("foreign") })}`);
+    refused(foreignGuard, [403, 404], "foreign finding guard");
+    assert.equal(foreignGuard.body?.finding, undefined);
+    await signOut();
+
+    // A responder requests a retest through the form, and replays one idempotent write through the real bridge.
+    const responder = await signIn("responder");
+    assert.deepEqual(responder.sites, [[primary, "responder"]]);
+    await openRetests(primary, 0);
+    const requestRetest = async finding => {
+      await waitFor(() => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${requestForm} input, ${requestForm} button`)})]
+        .every(control => !control.disabled) && document.querySelector(${JSON.stringify(`${requestForm} input`)}).value === ""`), "retest request form ready");
+      await evaluate(`document.querySelector(${JSON.stringify(`${requestForm} input`)}).focus()`);
+      await call("Input.insertText", { text: finding });
+      await activate(`${requestForm} button`);
+    };
+    const retestText = () => evaluate(`document.querySelector(${JSON.stringify(retestPanel)})?.innerText ?? ""`);
+    await requestRetest(findingId("ui"));
+    await waitFor(async () => (await retestText()).includes("Retest requested.") && await caption() === "1 retest", "retest requested through the form");
+    await waitFor(() => evaluate('/^Retest rrt_[0-9a-f]{32}$/.test(document.querySelector("section[aria-label=\\"Selected retest\\"] h3")?.textContent ?? "")'), "requested retest opened");
+    const uiRequest = (await evaluate('document.querySelector("section[aria-label=\\"Selected retest\\"] h3").textContent')).slice("Retest ".length);
+    assert.match(await evaluate('document.querySelector("section[aria-label=\\"Selected retest\\"]").innerText'),
+      new RegExp(`requested\\s+queued by ${operatorId("responder")}`), "The server records the signed-in responder as the actor.");
+    await requestRetest(findingId("ui"));
+    await waitFor(async () => (await retestText()).includes("This finding already has an active retest."), "second request for an active retest refused");
+    assert.equal(await caption(), "1 retest");
+    const created = await bridge("/remediation/retests/api", replayRequest);
+    assert.equal(created.status, 201);
+    assert.match(created.cache, /\bno-store\b/);
+    assert.equal(created.body.replayed, false);
+    assert.match(created.body.request.request_id, /^rrt_[0-9a-f]{32}$/);
+    assert.notEqual(created.body.request.request_id, uiRequest);
+    const replayed = await bridge("/remediation/retests/api", replayRequest);
+    assert.equal(replayed.status, 200);
+    assert.match(replayed.cache, /\bno-store\b/);
+    assert.deepEqual([replayed.body.replayed, replayed.body.request.request_id], [true, created.body.request.request_id],
+      "A replayed key returns the recorded retest instead of creating another.");
+    refused(await bridge("/remediation/retests/api", { ...replayRequest, site_id: foreign, finding_id: findingId("foreign"),
+      idempotency_key: "bcd-browser-foreign-0001" }), [403, 404], "foreign-site retest request");
+    const smuggled = await bridge("/remediation/retests/api", { ...replayRequest, idempotency_key: "bcd-browser-actor-0001", actor_id: operatorId("viewer") });
+    assert.equal(smuggled.status, 400, "An actor field is refused at the bridge.");
+    await openRetests(primary, 2);
+    // Queuing and replaying retests is not verification: the notification history still holds only the seeded event.
+    await openNotifications(primary);
+    assert.deepEqual((await cells("rn-history")).map(row => row.slice(1)), [historyRow]);
+    assert.equal((await cells("rn-outbox")).length, 1);
+    await openDuplicates(primary);
+    assert.equal(await hasButton("Refresh candidates"), false);
+    await signOut();
+
+    // A site reviewer may request retests but neither refreshes duplicates nor changes notification settings.
+    const reviewer = await signIn("reviewer");
+    assert.deepEqual(reviewer.sites, [[primary, "reviewer"]]);
+    await openRetests(primary, 2);
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(requestForm)}))`), true);
+    await openDuplicates(primary);
+    assert.ok((await mainText()).includes("Your access is read-only. Merging and dismissal need an administrator."));
+    assert.equal(await hasButton("Refresh candidates"), false);
+    refused(await bridge("/asset-duplicates/api", { action: "refresh", site_id: primary }), [403], "reviewer duplicate refresh");
+    await openNotifications(primary);
+    assert.equal(await evaluate('document.querySelector("section[aria-labelledby=rn-settings] fieldset").disabled'), true);
+    await signOut();
+
+    // The administrator refreshes candidates from the seeded evidence and changes settings; nothing is merged or dispatched.
+    await signIn("administrator");
+    await openDuplicates(primary);
+    await pressButton("Refresh candidates");
+    await waitFor(async () => await statusText("main") === "Candidates refreshed from current evidence.", "candidate refresh");
+    const [pairA, pairB] = manifest.duplicates.asset_ids;
+    await waitFor(async () => (await candidates()).some(row => row.includes(pairA) && row.includes(pairB)), "refreshed candidate listed");
+    const listed = await candidates();
+    assert.equal(listed.length, 1, "Exactly the seeded pair is a candidate.");
+    assert.ok(listed[0].includes(`${manifest.duplicates.confidence} (`) && listed[0].includes(`${manifest.duplicates.signal}:`));
+    assert.ok(await hasButton("Review") && await hasButton("Keep separate"));
+    assert.ok((await mainText()).includes("No merges recorded for this site."), "Refreshing merges nothing.");
+    await openDuplicates(foreign);
+    await pressButton("Refresh candidates");
+    await waitFor(async () => await statusText("main") === "Candidates refreshed from current evidence.", "foreign-site candidate refresh");
+    await waitFor(async () => JSON.stringify(await candidates()) === JSON.stringify(["No duplicate candidates in this state."]), "no cross-site candidate");
+    assert.equal((await mainText()).includes(manifest.duplicates.foreign_asset_id), false);
+    await openRetests(primary, 2);
+    await openNotifications(primary);
+    await waitFor(() => evaluate('Boolean(document.querySelector("#rn-recipients"))'), "recipient list for the administrator");
+    assert.ok((await evaluate('document.querySelector("section[aria-labelledby=rn-recipients]").innerText')).includes(notice.recipient_operator_id));
+    assert.deepEqual((await cells("rn-outbox")).map(row => row.slice(1, 3)), [[notice.recipient_operator_id, "pending"]]);
+    assert.equal(await hasButton("Dispatch due (test transport)"), true, "Dispatch is offered to the administrator and deliberately never pressed.");
+    await evaluate(`[...document.querySelectorAll("section[aria-labelledby=rn-settings] label")]
+      .find(label => label.textContent.trim() === "Verification recorded").querySelector("input").setAttribute("data-browser-target", "")`);
+    await evaluate('document.querySelector("[data-browser-target]").click(); document.querySelector("[data-browser-target]").removeAttribute("data-browser-target")');
+    await pressButton("Save settings");
+    await waitFor(async () => await statusText("main") === "Notification settings saved.", "settings saved by the administrator");
+    await waitFor(async () => (await evaluate('document.querySelector("#rn-settings")?.parentElement?.innerText ?? ""')).includes(`Revision ${notice.settings_revision + 1}.`), "settings revision advanced");
+    assert.ok((await cells("rn-audit")).some(row => row[2] === operatorId("administrator") && row[3] === String(notice.settings_revision + 1)),
+      "The audit records the administrator's change.");
+    assert.deepEqual((await cells("rn-history")).map(row => row.slice(1)), [historyRow]);
+    assert.deepEqual((await cells("rn-outbox")).map(row => row.slice(2, 4)), [["pending", `0 / ${notice.max_attempts}`]], "Nothing was dispatched.");
+    // The narrow layout renders each module page from the same real data.
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    await openDuplicates(primary);
+    await capture("bcd-real-duplicates", 390);
+    await openRetests(primary, 2);
+    await capture("bcd-real-retests", 390);
+    await openNotifications(primary);
+    await capture("bcd-real-notifications", 390);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+    await signOut();
+
+    const bridgeRequests = bridgeTraffic.filter(entry => entry.kind === "request");
+    const bridgeResponses = bridgeTraffic.filter(entry => entry.kind === "response");
+    for (const path of moduleBridges) assert.ok(bridgeResponses.some(entry => entry.path === path), `${path} was exercised`);
+    assert.deepEqual(bridgeResponses.filter(entry => !/\bno-store\b/.test(entry.cacheControl) || entry.nosniff !== "nosniff" || entry.cached), [],
+      "Every module bridge reply is no-store and nosniff, and none is served from a cache.");
+    assert.deepEqual(bridgeRequests.filter(entry => entry.headerNames.some(name => /^(authorization|x-openassetwatch-.*token)$/.test(name))), []);
+    assert.deepEqual(bridgeRequests.filter(entry => entry.method === "POST" && !entry.headerNames.includes("x-openassetwatch-csrf")), []);
+    assert.equal(interceptedRequests, 0, "No browser request was intercepted or fulfilled synthetically.");
+    bcdReceipt = { retest_requests: { form: uiRequest, bridge: created.body.request.request_id }, bridge_exchanges: bridgeResponses.length,
+      settings_revision: notice.settings_revision + 1, work_item_id: manifest.work_item_id };
+  }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, and local Software, Findings and Vulnerabilities views" : undefined }));
+  if (bcdSeed) {
+    console.log(JSON.stringify({ result: "PASS", check: "real-API B/C/D", api: "seeded synthetic loopback backend", site, foreignSite: bcdSeed.manifest.sites.foreign,
+      widths: [1280, 390], roles: ["administrator", "viewer", "responder", "reviewer"], intercepted: 0, receipt: bcdReceipt,
+      verified: "seed binding, grant-scoped navigation, ungranted-site fallback, role-appropriate read-only views, backend write refusals, retest form request and active-retest refusal, idempotent bridge create/replay, foreign-site and actor refusal, unchanged notification history, administrator duplicate refresh within one site, settings change with audit, no dispatch, no-store bridge replies" }));
+  } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, and local Software, Findings and Vulnerabilities views" : undefined,
+    modules: useFixtures ? "duplicate review, retest queue and remediation notifications: grant-scoped navigation, ungranted-site fallback, revoked and expired entry, backend refusal, retest create/duplicate/replay and foreign-site and actor refusal, one queued notification with text-only preview, administrator candidate refresh, foreign-site reply withheld, no-store bridge replies" : undefined }));
 } finally {
   ws?.close();
   chrome?.kill();
