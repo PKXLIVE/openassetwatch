@@ -73,11 +73,14 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], list(range(1, 24)))
-        for migration, name in zip(migrations[20:], ("asset_duplicates", "remediation_retests", "remediation_notifications"), strict=True):
+        self.assertEqual([item.version for item in migrations], list(range(1, 25)))
+        for migration, name in zip(migrations[20:23], ("asset_duplicates", "remediation_retests", "remediation_notifications"), strict=True):
             self.assertEqual(migration.name, name)
             self.assertEqual(migration.checksum, hashlib.sha256(
                 (MIGRATION_DIRECTORY / f"{migration.version:04d}_{name}.sql").read_bytes()).hexdigest())
+        self.assertEqual(migrations[23].name, "my_work")
+        self.assertEqual(migrations[23].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0024_my_work.sql").read_bytes()).hexdigest())
         self.assertEqual(migrations[19].name, "exclusion_events")
         self.assertEqual(migrations[19].checksum,
             hashlib.sha256((MIGRATION_DIRECTORY / "0020_exclusion_events.sql").read_bytes()).hexdigest())
@@ -178,8 +181,8 @@ class MigrationDiscoveryTests(unittest.TestCase):
         schema20 = schema_contract(migrations[:20])
         schema21 = schema_contract(migrations[:21])
         schema22 = schema_contract(migrations[:22])
+        schema23 = schema_contract(migrations[:23])
         self.assertEqual(set(schema20.columns) - set(schema19.columns), {"exclusion_events"})
-        self.assertEqual(set(schema19.columns) - set(schema18.columns), {"nvd_supplemental_history"})
         self.assertEqual(set(schema21.columns) - set(schema20.columns), {
             "asset_duplicate_candidates", "asset_identity_merges",
             "asset_identity_merge_references", "asset_duplicate_events",
@@ -187,13 +190,15 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertEqual(set(schema22.columns) - set(schema21.columns), {
             "remediation_retest_requests", "remediation_retest_events",
         })
-        self.assertEqual(set(contract.columns) - set(schema22.columns), {
+        self.assertEqual(set(schema23.columns) - set(schema22.columns), {
             "remediation_notification_settings", "remediation_notification_recipients",
             "remediation_notification_events", "remediation_notification_deliveries",
             "remediation_notification_attempts", "remediation_notification_audit",
         })
+        self.assertEqual(set(contract.columns) - set(schema23.columns), {"my_work_assignments", "my_work_assignment_events"})
+        self.assertEqual(set(schema19.columns) - set(schema18.columns), {"nvd_supplemental_history"})
         for before, after in ((schema17, schema18), (schema18, schema19), (schema19, schema20),
-                              (schema20, schema21), (schema21, schema22), (schema22, contract)):
+                              (schema20, schema21), (schema21, schema22), (schema22, schema23), (schema23, contract)):
             for table, columns in before.columns.items():
                 self.assertEqual(after.columns[table], columns, table)
         self.assertIn("oaw_schema_migrations", contract.columns)

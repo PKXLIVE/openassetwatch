@@ -277,7 +277,7 @@ class ProposedMigrationTests(unittest.TestCase):
 
         current = discover_migrations()
         self.assertEqual([m.version for m in current if m.name == "remediation_notifications"], [23])
-        self.assertEqual(current[-1].name, "remediation_notifications")
+        self.assertEqual(current[22].name, "remediation_notifications")
         contract = schema_contract(current)
         for table in ("remediation_notification_settings", "remediation_notification_recipients",
                       "remediation_notification_events", "remediation_notification_deliveries",

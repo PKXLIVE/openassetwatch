@@ -160,7 +160,7 @@ class RemediationNotificationPostgresTests(unittest.TestCase):
             connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
         self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
         status = migrate_database_schema(self.database_engine)
-        self.assertEqual(status.current_version, 23)
+        self.assertEqual(status.current_version, 24)
         self.offset = timedelta(0)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
@@ -276,7 +276,7 @@ class RemediationNotificationPostgresTests(unittest.TestCase):
 
     def test_the_proposed_migration_applies_and_verifies_after_the_current_set(self) -> None:
         status = verify_database_schema(self.database_engine)
-        self.assertEqual(status.current_version, 23)
+        self.assertEqual(status.current_version, 24)
         self.assertEqual(status.compatibility_state, "compatible")
         with self.assertRaises(DBAPIError):
             with self.database_engine.begin() as connection:

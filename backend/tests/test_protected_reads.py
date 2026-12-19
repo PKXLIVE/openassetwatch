@@ -183,6 +183,11 @@ EXEMPT = {
     # Operator sign-in and administration (checkpoint 1), protected by their own handlers.
     "/api/v1/auth/advisor-configuration", "/api/v1/auth/login-challenge", "/api/v1/auth/session", "/api/v1/auth/sessions",
     "/api/v1/admin/operators", "/api/v1/admin/operators/{operator_id}", "/api/v1/admin/operator-audit",
+    # My Work: every handler requires one operator session (my_work_api._actor_read) and the store proves the
+    # session and site grants in its own transaction; no-store is applied from request entry.
+    "/api/v1/my-work", "/api/v1/my-work/summary", "/api/v1/sites/{site_id}/work-assignments",
+    "/api/v1/sites/{site_id}/work-assignments/candidates",
+    "/api/v1/sites/{site_id}/work-assignments/{work_item_id}/history",
 }
 
 SAMPLE_PATH = {
@@ -267,12 +272,22 @@ def _permission(function, expression) -> str:
     return value
 
 
+def _takes_request(function) -> bool:
+    if not inspect.isfunction(function):
+        return False
+    parameters = list(inspect.signature(function).parameters)
+    return bool(parameters) and parameters[0] == "request"
+
+
 def _wrapped_protection(endpoint) -> tuple[str, str | None]:
     # The B/D routers factor their authorization into dedicated helpers. Inspect
     # the actual call, resolved globals/closures and helper gate, not the route map.
+    # A same-named helper that does not take the request (My Work's store wrapper
+    # _read(context, operation)) is not an authorization helper; a name alone never decides.
     calls = [node for node in ast.walk(_source_tree(endpoint))
              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-             and node.func.id in {"_read", "site_read", "admin_read"}]
+             and node.func.id in {"_read", "site_read", "admin_read"}
+             and _takes_request(_captured(endpoint, node.func.id))]
     if not calls:
         return "none", None
     assert len(calls) == 1, "ambiguous read helper"
@@ -353,6 +368,26 @@ class ReadMappingTests(unittest.TestCase):
         for path in EXEMPT | PUBLIC_LEGACY:
             with self.subTest(path=path):
                 self.assertEqual(protection(routes[path])[0], "none")
+
+    def test_my_work_reads_are_exempt_only_because_they_enter_the_operator_session_gate(self) -> None:
+        from app import my_work_api
+
+        routes = get_routes()
+        paths = {path for path in EXEMPT if path.startswith("/api/v1/my-work") or "/work-assignments" in path}
+        self.assertEqual(len(paths), 5)
+        gate = _source_tree(my_work_api._actor_read)
+        self.assertTrue(any(isinstance(node, ast.Call) and ast.unparse(node) == "access._protected_read(request)"
+                            for node in ast.walk(gate)), "the My Work read gate refuses anything but a protected read")
+        for path in paths:
+            with self.subTest(path=path):
+                endpoint = routes[path].endpoint
+                self.assertIs(_captured(endpoint, "_actor_read"), my_work_api._actor_read)
+                entered = [node for node in ast.walk(_source_tree(endpoint)) if isinstance(node, ast.With)
+                           for item in node.items if isinstance(item.context_expr, ast.Call)
+                           and _is_name(item.context_expr.func, "_actor_read")
+                           and _is_name(item.context_expr.args[0], "request")]
+                self.assertEqual(len(entered), 1, "every My Work read enters the session gate exactly once")
+                self.assertFalse(_takes_request(_captured(endpoint, "_read")))
 
     def test_no_read_accepts_the_administrative_token(self) -> None:
         # The automation allowlist is empty: no read declares the token header.
