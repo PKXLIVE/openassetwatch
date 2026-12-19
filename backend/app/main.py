@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable, Literal
 
 from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, FastAPI, Path as ApiPath, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -242,6 +243,9 @@ from .sensor_identity import (
 )
 from .vendor_catalog import configured_catalog_status
 from .advisory_store import SqlAdvisoryStore
+from .my_work_api import MyWorkNoStoreMiddleware, build_my_work_router, request_validation_error_response
+from .my_work_api import WRITE_BODY_BYTES as MY_WORK_WRITE_BODY_BYTES
+from .my_work_api import WRITE_PATH as MY_WORK_WRITE_PATH
 from .sbom_api import build_sbom_router, current_imports
 from .asset_duplicate_api import build_asset_duplicate_router
 from .remediation_retest_api import mount_remediation_retest_routes
@@ -421,6 +425,8 @@ app = FastAPI(
     lifespan=application_lifespan,
 )
 app.add_exception_handler(OperatorAccessError, operator_access_error_response)
+# My Work paths answer invalid requests with a fixed, non-reflective 422; every other path keeps the default.
+app.add_exception_handler(RequestValidationError, request_validation_error_response)
 # Registered as plain routes so app.routes stays a flat list of routes.
 for _route in operator_access_router.routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
@@ -471,6 +477,8 @@ class BoundedRequestBodyMiddleware:
         if (scope.get("method") == "POST"
                 and re.fullmatch(r"/api/v1/sites/[^/]+/sbom/[^/]+/[a-f0-9]{64}/import", path)):
             limit = 2 << 20
+        if scope.get("method") == "POST" and MY_WORK_WRITE_PATH.fullmatch(path):
+            limit = MY_WORK_WRITE_BODY_BYTES
         if limit is None:
             limit = next(
                 (
@@ -527,6 +535,8 @@ class BoundedRequestBodyMiddleware:
 
 app.add_middleware(BoundedRequestBodyMiddleware)
 app.add_middleware(ProtectedReadNoStoreMiddleware)
+# Outside the body limit, so My Work refusals decided before routing are no-store too.
+app.add_middleware(MyWorkNoStoreMiddleware)
 
 
 CONTROL_TOWER_VERSION = os.getenv("OPENASSETWATCH_CONTROL_TOWER_VERSION", "0.1.0")
@@ -1906,6 +1916,10 @@ app.add_api_route("/api/v1/sites/{site_id}/exclusions", exclusions, methods=["PO
 app.add_api_route("/api/v1/sites/{site_id}/sbom/{asset}/history", sbom_history, methods=["POST"])
 for _route in build_sbom_router(store=_advisory_store(), approved_imports=_sbom_approved_imports).routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name)
+# My Work keeps each route's protected-response dependency.
+for _route in build_my_work_router().routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      dependencies=_route.dependencies)
 
 # Shared integration seams; preserve route dependencies and status codes.
 for _route in build_asset_duplicate_router().routes:

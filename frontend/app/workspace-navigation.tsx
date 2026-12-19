@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ModuleLinks } from "./session-guard";
 import { useContext, useId, useState } from "react";
 import { dashboardUrl, type Scope } from "../lib/dashboard";
+import { myWorkHref } from "../lib/my-work";
 import { workspaceHref, workspaceSections } from "../lib/workspaces";
 
 const sectionIcons: Record<string, string> = {
@@ -13,6 +14,11 @@ const sectionIcons: Record<string, string> = {
 const dashboardLinks: Record<string, readonly { label: string; view: Scope["view"] }[]> = {
   inventory: [{ label: "Asset overview", view: "assets" }, { label: "Sites", view: "sites" }, { label: "Collector health", view: "collectors" }],
   findings: [{ label: "Finding overview", view: "findings" }],
+};
+
+// Protected pages outside the workspace sections. My Work is the signed-in operator's own assigned work.
+const pageLinks: Record<string, readonly { label: string; href: (scope: Scope) => string }[]> = {
+  work: [{ label: "My Work", href: scope => myWorkHref(scope.site) }],
 };
 
 export function WorkspaceNavigation({ scope, view, active, findingTotal, className, onNavigate }: {
@@ -49,6 +55,9 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
               aria-current={currentSection && active?.tab === page.id ? "page" : undefined} onNavigate={onNavigate}>
               {page.label}
             </Link>
+          </li>)}
+          {(pageLinks[section.id] ?? []).map(link => <li key={link.label}>
+            <Link href={link.href(scope)} prefetch={false} title={link.label} onNavigate={onNavigate}>{link.label}</Link>
           </li>)}
           {links.filter(link => link.section === section.id).map(link => <li key={link.href}>
             <Link href={link.href} prefetch={false} onNavigate={onNavigate}>{link.label}</Link>

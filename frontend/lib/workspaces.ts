@@ -1,4 +1,5 @@
 import { collectorState, dashboardUrl, timestamp, type Scope } from "./dashboard.ts";
+import { myWorkEntry, myWorkPath } from "./my-work.ts";
 
 type Cell = string | number | boolean | null;
 export type WorkbenchField = { key: string; label: string; format?: "date" | "status"; detail?: true };
@@ -154,6 +155,7 @@ export function workspaceHref(scope: Scope, section: string, tab?: string) {
 export function operatorReturnPath(value: string) {
   if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
   const path = value.split(/[?#]/, 1)[0];
+  if (path === myWorkPath) return myWorkEntry(value);
   const section = /^\/workspaces\/([a-z]+)$/.exec(path)?.[1];
   if (path === "/" || path === "/asset-duplicates" || path === "/remediation/retests"
     || path === "/remediation/notifications" || (section && section !== "settings" && workspacePages(section))) return value;

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import threading
 import unittest
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 from uuid import uuid4
@@ -22,11 +25,25 @@ from app.finding_service import evaluate_findings
 from app.finding_store import SqlFindingStore
 from app.finding_work_store import SqlFindingWorkStore
 from app.schema_migrations import migrate_database_schema
-from tests.test_decision_postgres import NOW, vulnerable_asset
+from app.vulnerability_matching import identity_basis
+from tests.test_decision_postgres import MATCH_ID, NOW, vulnerable_asset
 
 
 ENABLED = os.getenv("OPENASSETWATCH_IMPORTANCE_POSTGRES_TEST") == "1"
 DATABASE_NAME = re.compile(r"^openassetwatch_importance_test_[0-9a-f]{16}$")
+# The synthetic advisory, component and evaluation run behind vulnerable_asset()'s match; the match itself is
+# published per evaluation by ``_publish``, as the vulnerability store publishes each result.
+IMPORT_ID = "acimp_importance_test"
+RUN_ID = "vrun_importance_test"
+_SAMPLE = vulnerable_asset(NOW)["vulnerability_matches"][0]
+COMPONENT_ID = _SAMPLE["component_id"]
+ADVISORY_ID = _SAMPLE["advisory_id"]
+
+
+def advisory_checksum(severity: str) -> str:
+    """One content checksum per synthetic advisory revision (its severity is the only varying content)."""
+
+    return hashlib.sha256(f"oaw-synthetic-importance-advisory:{severity}".encode("ascii")).hexdigest()
 
 
 @unittest.skipUnless(ENABLED, "requires an explicitly isolated disposable PostgreSQL server")
@@ -44,8 +61,16 @@ class AssetImportancePostgresTests(unittest.TestCase):
         )
         with self.admin_engine.connect() as connection:
             connection.exec_driver_sql(f'CREATE DATABASE "{self.database_name}"')
+            # Only this fixture owns this newly created, disposable database. Declaring it an isolated laboratory
+            # lets advisory admission evaluate its synthetic catalog rows (advisory_store.AdvisoryEvaluationScope);
+            # nothing outside this database is touched.
+            if not DATABASE_NAME.fullmatch(self.database_name):
+                self.fail("refusing to declare a database outside the disposable prefix")
+            connection.exec_driver_sql(
+                f"ALTER DATABASE \"{self.database_name}\" SET openassetwatch.isolation = 'isolated-laboratory'"
+            )
         self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 23)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 24)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
             patch("app.database.ensure_database_schema"),
@@ -66,6 +91,7 @@ class AssetImportancePostgresTests(unittest.TestCase):
                 ),
                 {"at": NOW},
             )
+            self._seed_catalog(connection)
         self.findings = SqlFindingStore()
         self.decisions = SqlDecisionStore()
         self.importance = SqlAssetImportanceStore()
@@ -99,7 +125,98 @@ class AssetImportancePostgresTests(unittest.TestCase):
 
     # ----------------------------------------------------------------- helpers
 
+    @staticmethod
+    def _seed_catalog(connection) -> None:
+        """The advisory, installed component and vulnerability evaluation run behind vulnerable_asset()'s match.
+
+        Same shape as the authoritative seeds of the verification and KEV PostgreSQL suites. The values mirror
+        vulnerable_asset(): component example-agent 1.2.0 on site-a/asset-a, a 'high' advisory without known
+        exploitation, fixed in 1.4.2."""
+
+        connection.execute(text("""
+            INSERT INTO advisory_catalog_imports (
+                import_id, catalog_version, source, source_version, source_license, provenance,
+                checksum, generated_at, imported_at, advisory_count, status
+            ) VALUES (:i, 'synthetic-1', 'Synthetic Advisory Laboratory', '1', 'Apache-2.0',
+                      'Fictional offline test data.', :c, :t, :t, 1, 'completed')
+        """), {"i": IMPORT_ID, "c": "a" * 64, "t": NOW - timedelta(hours=2)})
+        connection.execute(text("""
+            INSERT INTO advisories (
+                advisory_id, source, source_record_id, source_version, title, summary, severity,
+                known_exploited, published_at, modified_at, current, catalog_import_id, checksum
+            ) VALUES (:a, 'Synthetic Advisory Laboratory', 'OAW-SYNTH-IMPORTANCE-0001', '1',
+                      'Synthetic example-agent flaw', 'Fictional offline test advisory.', :s, :k,
+                      :t, :t, TRUE, :i, :c)
+        """), {"a": ADVISORY_ID, "s": _SAMPLE["severity"], "k": _SAMPLE["known_exploited"],
+               "t": NOW - timedelta(hours=2), "i": IMPORT_ID, "c": advisory_checksum(_SAMPLE["severity"])})
+        connection.execute(text("""
+            INSERT INTO asset_components (
+                component_id, asset_id, site_id, component_type, ecosystem, name, normalized_name,
+                version, normalized_version, install_scope, source_type, source_id,
+                firmware_evidence_type, first_seen_at, last_seen_at, observed_at, freshness,
+                confidence, normalization_status, model_version
+            ) VALUES (:c, 'asset-a', 'site-a', 'package', 'pypi', :n, :n, :v, :v, 'system',
+                      'endpoint-collector', 'agent-a', 'direct', :t, :t, :t, 'fresh', 1.0, 'normalized', 'test')
+        """), {"c": COMPONENT_ID, "n": _SAMPLE["component_name"], "v": _SAMPLE["installed_version"],
+               "t": NOW - timedelta(hours=1)})
+        connection.execute(text(
+            "INSERT INTO vulnerability_evaluation_runs (run_id, trigger_type, engine_version, status, started_at)"
+            " VALUES (:r, 'synthetic-test', 'test', 'completed', :t)"
+        ), {"r": RUN_ID, "t": NOW - timedelta(hours=1)})
+
+    def _publish(self, asset: dict[str, Any]) -> None:
+        """Publish vulnerable_asset()'s match result as the vulnerability store does: the current match row, the
+        advisory revision it was evaluated against, and an appended evaluation record naming that revision."""
+
+        with self.database_engine.begin() as connection:
+            for match in asset["vulnerability_matches"]:
+                self.assertEqual((match["component_id"], match["advisory_id"], asset["asset_id"]),
+                                 (COMPONENT_ID, ADVISORY_ID, "asset-a"), "only the seeded pair is published")
+                at = match["evaluated_at"]
+                # A different severity is a new advisory revision: new content checksum and activation.
+                connection.execute(text("""
+                    UPDATE advisories SET severity = :s, checksum = :c, activation = activation + 1,
+                        modified_at = :t, updated_at = :t
+                    WHERE advisory_id = :a AND severity <> :s
+                """), {"a": ADVISORY_ID, "s": match["severity"], "c": advisory_checksum(match["severity"]), "t": at})
+                connection.execute(text("""
+                    INSERT INTO vulnerability_matches (
+                        match_id, asset_id, site_id, component_id, advisory_id, affected_id, match_status,
+                        match_confidence, installed_version, fixed_version, first_matched_at, last_matched_at,
+                        evaluated_at, reason_codes_json, engine_version, last_run_id
+                    ) VALUES (:m, :asset, :site, :c, :a, 'aff_importance_test', :status, :confidence, :installed,
+                              :fixed, :t, :t, :t, CAST(:reasons AS JSONB), 'test', :r)
+                    ON CONFLICT (match_id) DO UPDATE SET
+                        match_status = EXCLUDED.match_status, match_confidence = EXCLUDED.match_confidence,
+                        installed_version = EXCLUDED.installed_version, fixed_version = EXCLUDED.fixed_version,
+                        last_matched_at = EXCLUDED.last_matched_at, evaluated_at = EXCLUDED.evaluated_at,
+                        reason_codes_json = EXCLUDED.reason_codes_json, updated_at = EXCLUDED.evaluated_at
+                """), {"m": match["match_id"], "asset": asset["asset_id"], "site": asset["site_id"],
+                       "c": COMPONENT_ID, "a": ADVISORY_ID, "status": match["match_status"],
+                       "confidence": match["match_confidence"], "installed": match["installed_version"],
+                       "fixed": match["fixed_version"], "t": at, "reasons": json.dumps(match["reason_codes"]),
+                       "r": RUN_ID})
+                component = connection.execute(text("SELECT * FROM asset_components WHERE component_id = :c"),
+                                               {"c": COMPONENT_ID}).mappings().one()
+                advisory = connection.execute(text("SELECT checksum, activation FROM advisories "
+                                                   "WHERE advisory_id = :a"), {"a": ADVISORY_ID}).mappings().one()
+                connection.execute(text("""
+                    INSERT INTO vulnerability_match_history (
+                        match_id, site_id, asset_id, component_id, advisory_id, current_status, current_version,
+                        current_advisory_checksum, current_advisory_activation, snapshot_json, evaluated_at,
+                        evaluation_run_id
+                    ) VALUES (:m, :site, :asset, :c, :a, :status, :version, :checksum, :activation,
+                              CAST(:snapshot AS JSONB), :t, :r)
+                """), {"m": match["match_id"], "site": asset["site_id"], "asset": asset["asset_id"],
+                       "c": COMPONENT_ID, "a": ADVISORY_ID, "status": match["match_status"],
+                       "version": match["installed_version"], "checksum": advisory["checksum"],
+                       "activation": advisory["activation"],
+                       "snapshot": json.dumps({"component_identity": identity_basis(dict(component))}), "t": at,
+                       "r": RUN_ID})
+
     def _evaluate(self, at: datetime, **asset_kwargs):
+        asset = vulnerable_asset(at, **asset_kwargs)
+        self._publish(asset)
         return evaluate_findings(
             trigger_type="test",
             requested_by="unit-test",
@@ -108,7 +225,7 @@ class AssetImportancePostgresTests(unittest.TestCase):
             decision_store=self.decisions,
             sites=self.sites,
             sensors=self.sensors,
-            assets=[vulnerable_asset(at, **asset_kwargs)],
+            assets=[asset],
             site_id="site-a",
             rule_ids=["vulnerable-component"],
         )
@@ -167,6 +284,44 @@ class AssetImportancePostgresTests(unittest.TestCase):
         self.assertEqual(decision["asset_importance"], "unknown")
         self.assertIn("ASSET_IMPORTANCE_UNKNOWN", decision["reason_codes"])
         self.assertEqual(decision["action_band"], "prioritize")
+
+    def test_only_the_published_match_pair_is_admitted_by_the_production_gate(self) -> None:
+        """The fixture's synthetic match drives findings only through the real advisory admission SQL."""
+
+        from app import advisory_projection as admission
+
+        def candidate(site_id: str, asset_id: str, match_id: str) -> SimpleNamespace:
+            return SimpleNamespace(rule_id="vulnerable-component", site_id=site_id, asset_id=asset_id,
+                                   evidence=[SimpleNamespace(evidence_type="vulnerability-match",
+                                                             evidence_ref=match_id)])
+
+        unpublished = "vmt_" + "e" * 32
+        candidates = [candidate("site-a", "asset-a", MATCH_ID), candidate("site-a", "asset-a", unpublished),
+                      candidate("site-a", "asset-b", MATCH_ID), candidate("site-b", "asset-a", MATCH_ID)]
+        self._evaluate(NOW)
+        with self.database_engine.connect() as connection:
+            self.assertEqual(admission.allowed_candidates(connection, candidates), {("site-a", "asset-a", MATCH_ID)})
+            declared = connection.execute(text(
+                "SELECT current_database() AS name, current_setting('openassetwatch.isolation', true) AS isolation"
+            )).mappings().one()
+        self.assertRegex(declared["name"], DATABASE_NAME)
+        self.assertEqual(declared["isolation"], "isolated-laboratory")
+        finding_id = self._finding_id()
+        evidence = self._rows("SELECT evidence_type, evidence_ref FROM finding_evidence WHERE finding_id = :f",
+                              f=finding_id)
+        self.assertIn({"evidence_type": "vulnerability-match", "evidence_ref": MATCH_ID}, evidence)
+
+        # Pairs the vulnerability store never published open nothing, through the same production evaluation.
+        for label, asset in (("unpublished match", vulnerable_asset(NOW, match_id=unpublished)),
+                             ("other asset", vulnerable_asset(NOW, asset_id="asset-b"))):
+            with self.subTest(label):
+                evaluate_findings(trigger_type="test", requested_by="unit-test", now=NOW + timedelta(minutes=1),
+                                  store=self.findings, decision_store=self.decisions, sites=self.sites,
+                                  sensors=self.sensors, assets=[asset], site_id="site-a",
+                                  rule_ids=["vulnerable-component"], asset_id=asset["asset_id"])
+                self.assertEqual(
+                    self._rows("SELECT finding_id FROM findings WHERE asset_id = :a AND finding_id <> :f",
+                               a=asset["asset_id"], f=finding_id), [])
 
     def test_critical_assignment_drives_act_now_with_exposure_unknown(self) -> None:
         self._evaluate(NOW)

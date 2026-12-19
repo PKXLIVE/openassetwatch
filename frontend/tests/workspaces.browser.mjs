@@ -1,21 +1,31 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const frontend = fileURLToPath(new URL("../", import.meta.url));
+const repository = fileURLToPath(new URL("../../", import.meta.url));
 const useFixtures = process.env.OAW_TEST_FIXTURE_API === "1";
+// Opt-in real-API acceptance of My Work (EXPERIMENTAL). It needs a disposable, laboratory-declared backend on loopback
+// seeded by n_browser_standalone_seed in backend/tests/test_my_work_postgres.py, refuses any other target before
+// signing in, and intercepts nothing. Any value other than unset or "1" is refused, so the check is never skipped silently.
+assert.ok(process.env.OAW_N_REAL_API === undefined || process.env.OAW_N_REAL_API === "1", "OAW_N_REAL_API is either unset or exactly 1.");
 // Opt-in real-API acceptance of duplicate review, the retest queue and remediation notifications (EXPERIMENTAL).
 // It needs a disposable, laboratory-declared backend on loopback seeded by bcd_browser_standalone_seed in
 // backend/tests/test_remediation_notification_postgres.py, and refuses any other target before signing in.
+// Each real-API check has its own seeded backend and trusted frontend port, so at most one runs per invocation.
+assert.ok(!(process.env.OAW_N_REAL_API === "1" && process.env.OAW_BCD_REAL_API === "1"), "Run the real-API My Work and B/C/D checks separately.");
+const nSeed = process.env.OAW_N_REAL_API === "1" ? await loadNSeed() : undefined;
 const bcdSeed = process.env.OAW_BCD_REAL_API === "1" ? await loadBcdSeed() : undefined;
-const site = bcdSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
+const realSeed = nSeed ?? bcdSeed;
+const site = realSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
 const secondSite = "second-fixture-site";
 const assetKey = "fixture asset & #key";
 const screenshots = process.env.OAW_TEST_SCREENSHOTS;
@@ -297,6 +307,52 @@ async function startFixtureApi() {
   return server;
 }
 
+// Reads the My Work seed manifest and credentials; passwords are only ever typed into the sign-in form, never printed.
+async function loadNSeed() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API My Work check never runs against fixtures.");
+  const configured = process.env.OAW_API_ORIGIN;
+  assert.ok(configured, "Set OAW_API_ORIGIN to the seeded loopback validation backend.");
+  const api = new URL(configured);
+  assert.ok(api.protocol === "http:" && ["127.0.0.1", "localhost"].includes(api.hostname) && api.port !== ""
+    && api.pathname === "/" && !api.search && !api.hash && !api.username && !api.password,
+  "OAW_API_ORIGIN must be an explicit loopback http origin; the real-API My Work check never targets a shared deployment.");
+  const portText = process.env.OAW_N_FRONTEND_PORT ?? "3313";
+  const port = Number(portText);
+  assert.ok(/^[1-9][0-9]{3,4}$/.test(portText) && port <= 65535, "OAW_N_FRONTEND_PORT must be the port the backend trusts.");
+  assert.notEqual(portText, api.port, "The frontend and the backend listen on different ports.");
+  const files = {};
+  for (const name of ["OAW_N_SEED_MANIFEST", "OAW_N_CREDENTIALS"]) {
+    const configuredPath = process.env[name];
+    assert.ok(configuredPath && isAbsolute(configuredPath), `Set ${name} to the absolute path the seed printed.`);
+    const resolved = await realpath(configuredPath);
+    const inside = relative(await realpath(repository), resolved);
+    assert.ok(inside.startsWith("..") || isAbsolute(inside), `${name} must be outside the repository.`);
+    const info = await stat(resolved);
+    assert.ok(info.isFile(), `${name} must name a file.`);
+    if (process.platform !== "win32") assert.equal(info.mode & 0o077, 0, `${name} must be readable by its owner only.`);
+    files[name] = resolved;
+  }
+  assert.equal(dirname(files.OAW_N_SEED_MANIFEST), dirname(files.OAW_N_CREDENTIALS), "The manifest and credentials come from one seed directory.");
+  const manifest = JSON.parse(await readFile(files.OAW_N_SEED_MANIFEST, "utf8"));
+  assert.equal(manifest.contract, "oaw.n-my-work-browser-seed.v1");
+  assert.equal(manifest.synthetic, true);
+  assert.deepEqual(manifest.sites, { primary: "n-browser-a", foreign: "n-browser-b" }, "Only the synthetic seeded sites are accepted.");
+  for (const [key, siteId] of [["take", "n-browser-a"], ["held", "n-browser-a"], ["foreign", "n-browser-b"]]) {
+    const entry = manifest.work?.[key];
+    assert.ok(entry?.site_id === siteId && /^fwi_[0-9a-f]{32}$/.test(entry.work_item_id) && /^fnd_[0-9a-f]{32}$/.test(entry.finding_id)
+      && typeof entry.title === "string", `The seed names the ${key} work.`);
+  }
+  const credentials = JSON.parse(await readFile(files.OAW_N_CREDENTIALS, "utf8"));
+  for (const role of ["administrator", "responder", "viewer", "reviewer"]) {
+    assert.ok(credentials[role]?.username === manifest.operators[role]?.username && typeof credentials[role].password === "string"
+      && credentials[role].password.length >= 12 && /^opr_[0-9a-f]{32}$/.test(manifest.operators[role].operator_id), `The seed names the ${role} account.`);
+  }
+  assert.deepEqual([manifest.held.work_item_id, manifest.held.assignee_operator_id, manifest.held.revision, manifest.held.actor_authority],
+    [manifest.work.held.work_item_id, manifest.operators.responder.operator_id, 1, "self"], "The seed holds the held work for the responder.");
+  assert.deepEqual([manifest.unassigned.work_item_id, manifest.unassigned.revision], [manifest.work.take.work_item_id, 0]);
+  return { api: api.origin, port, manifest, credentials };
+}
+
 // Reads the seed manifest and credentials; passwords are only ever typed into the sign-in form, never printed.
 async function loadBcdSeed() {
   assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API B/C/D check never runs against fixtures.");
@@ -346,8 +402,8 @@ function metricFixture(query) {
 }
 
 const reservation = createServer();
-// The real-API B/C/D backend trusts exactly one frontend origin, so that check serves on its fixed port.
-reservation.listen(bcdSeed?.port ?? 0, "127.0.0.1");
+// Each real-API backend trusts exactly one frontend origin, so those checks serve on their fixed port.
+reservation.listen(realSeed?.port ?? 0, "127.0.0.1");
 await once(reservation, "listening");
 const port = reservation.address().port;
 await new Promise(resolve => reservation.close(resolve));
@@ -359,9 +415,9 @@ const unexpectedBrowserRequests = [];
 let chrome, next, ws, fixtureApi;
 try {
   if (useFixtures) fixtureApi = await startFixtureApi();
-  const api = fixtureApi ? `http://127.0.0.1:${fixtureApi.address().port}` : bcdSeed?.api ?? process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000";
+  const api = fixtureApi ? `http://127.0.0.1:${fixtureApi.address().port}` : realSeed?.api ?? process.env.OAW_API_ORIGIN ?? "http://127.0.0.1:8000";
   let scoped = [], expected = [];
-  if (!bcdSeed) {
+  if (!realSeed) {
     const agentsResponse = await fetch(new URL("/api/v1/agents", api));
     assert.equal(agentsResponse.status, 200, "Run against the validation API or explicitly select fixture mode.");
     const { agents } = await agentsResponse.json();
@@ -377,14 +433,14 @@ try {
   await waitFor(async () => {
     if (next.exitCode !== null) throw new Error("Production frontend exited.");
     // The seeded backend refuses anonymous reads, so that check waits for the frontend's readiness of the backend.
-    try { return (await fetch(origin + (bcdSeed ? "/api/ready" : "/api/dashboard/sites"))).ok; } catch { return false; }
+    try { return (await fetch(origin + (realSeed ? "/api/ready" : "/api/dashboard/sites"))).ok; } catch { return false; }
   }, "production frontend");
-  if (useFixtures || bcdSeed) {
+  if (useFixtures || realSeed) {
     const readiness = await fetch(origin + "/api/ready");
     assert.equal(readiness.status, 200);
     assert.deepEqual(await readiness.json(), { status: "ready" });
   }
-  if (!bcdSeed) {
+  if (!realSeed) {
     const projected = await (await fetch(`${origin}/api/dashboard/workspace-collectors?${new URLSearchParams({ site })}`)).json();
     assert.ok(projected.agents.every(row => row.site_id === site));
     assert.deepEqual(projected.agents.map(row => row.agent_id).sort(), scoped.map(row => row.agent_id).sort());
@@ -463,6 +519,24 @@ try {
       }).catch(() => failures.push("Could not fulfill workspace browser fixture"));
     }
   });
+  // Browser side of the My Work bridge: header names the page sends and the cache headers of every reply.
+  const myWorkBridge = "/my-work/bridge";
+  const myWorkBridgeTraffic = [];
+  ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method !== "Network.requestWillBeSent" && message.method !== "Network.responseReceived") return;
+    const exchange = message.params.request ?? message.params.response;
+    let url;
+    try { url = new URL(exchange.url); } catch { return; }
+    if (url.origin !== origin || url.pathname !== myWorkBridge) return;
+    const headers = Object.fromEntries(Object.entries(exchange.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+    if (message.method === "Network.requestWillBeSent") {
+      myWorkBridgeTraffic.push({ kind: "request", method: exchange.method, headerNames: Object.keys(headers) });
+    } else {
+      myWorkBridgeTraffic.push({ kind: "response", status: exchange.status, cacheControl: headers["cache-control"] ?? "",
+        nosniff: headers["x-content-type-options"], cached: Boolean(exchange.fromDiskCache || exchange.fromPrefetchCache || exchange.fromServiceWorker) });
+    }
+  });
   // Browser side of the module bridges: header names the page sends and the cache headers of every reply.
   const moduleBridges = new Set(["/asset-duplicates/api", "/remediation/retests/api", "/remediation/notifications/bridge"]);
   const bridgeTraffic = [];
@@ -535,8 +609,8 @@ try {
   };
   for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
   await call("Browser.grantPermissions", { origin, permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"] });
-  // The real-API B/C/D check intercepts nothing: every page, bridge and backend answer is real.
-  if (!bcdSeed) {
+  // The real-API checks intercept nothing: every page, bridge and backend answer is real.
+  if (!realSeed) {
     await call("Fetch.enable", { patterns: ["findings-list", "metric-catalog", "metric-result", "unverified",
       ...(useFixtures ? ["vulnerabilities"] : [])].map(
       source => ({ urlPattern: `${origin}/api/dashboard/${source}*` }),
@@ -546,14 +620,15 @@ try {
   await call("Page.navigate", { url: `${origin}/` });
   if (useFixtures) {
     await enterWorkspace("fixture-operator", initialFixturePassword, changedFixturePassword);
-  } else if (!bcdSeed) {
+  } else if (!realSeed) {
     const username = process.env.OAW_TEST_OPERATOR_USERNAME;
     const password = process.env.OAW_TEST_OPERATOR_PASSWORD;
     assert.ok(username && password, "Set OAW_TEST_OPERATOR_USERNAME and OAW_TEST_OPERATOR_PASSWORD for the validation API.");
     await enterWorkspace(username, password);
   }
   const completed = [];
-  for (const width of bcdSeed ? [] : [1280, 390]) {
+  // A real-API check runs only its own block below; the generic walkthrough relies on intercepted fixtures.
+  for (const width of realSeed ? [] : [1280, 390]) {
     await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
     const asOf = new Date().toISOString();
     const scope = new URLSearchParams({ site, range: "7d", asOf });
@@ -1005,6 +1080,278 @@ try {
       savedViewFixtureActive = false;
     }
     completed.push(width);
+  }
+  let nReceipt;
+  const nVerified = [];
+  if (nSeed) {
+    // Real-API My Work acceptance: the seeded synthetic backend under the product role mapping (nobody holds
+    // work.assign), real sessions per role, the real page and same-origin bridge, and real backend answers.
+    const { manifest, credentials } = nSeed;
+    const primary = manifest.sites.primary;
+    const foreign = manifest.sites.foreign;
+    const work = key => manifest.work[key];
+    const operatorId = role => manifest.operators[role].operator_id;
+    const displayName = role => manifest.operators[role].display_name;
+    const me = operatorId("responder");
+    const runId = randomUUID().replaceAll("-", "").slice(0, 16);
+    let keys = 0;
+    const nextKey = () => `n-browser-${runId}-${String(++keys).padStart(4, "0")}`;
+    const myWorkRoute = target => `/my-work?${new URLSearchParams({ site_id: target })}`;
+    const panel = 'main[aria-label="My Work"]';
+    const mineSection = 'section[aria-labelledby="assigned-to-me"]';
+    const queueSection = 'section[aria-labelledby="site-queue"]';
+    const routeNow = () => evaluate("location.pathname + location.search");
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const inPage = async expression => {
+      const result = await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+      assert.ok(!result.exceptionDetails, "Browser request failed.");
+      return result.result.value;
+    };
+    // The page's own same-origin bridge, called as the page calls it: the CSRF token and a key only on writes, never an actor.
+    const bridgeRead = params => inPage(`(async () => {
+      const response = await fetch(${JSON.stringify(`${myWorkBridge}?${new URLSearchParams(params)}`)}, { cache: "no-store", redirect: "error" });
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const bridgeWrite = (payload, key) => inPage(`(async () => {
+      const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+      const response = await fetch(${JSON.stringify(myWorkBridge)}, { method: "POST", cache: "no-store", redirect: "error",
+        body: ${JSON.stringify(JSON.stringify(payload))},
+        headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": session.csrf_token, "Idempotency-Key": ${JSON.stringify(key)} } });
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const accepted = (reply, label) => {
+      assert.equal(reply.status, 200, `${label}: accepted (${reply.status})`);
+      assert.match(reply.cache, /\bno-store\b/, `${label}: answer is no-store`);
+      return reply.body;
+    };
+    const refused = (reply, status, code, label) => {
+      assert.equal(reply.status, status, `${label}: refused with ${status} (${reply.status})`);
+      assert.equal(reply.body?.code, code, `${label}: refusal code`);
+      assert.match(reply.cache, /\bno-store\b/, `${label}: refusal is no-store`);
+    };
+    const sessionView = () => inPage(`(async () => {
+      const response = await fetch("/api/operator/session", { cache: "no-store" });
+      const view = response.ok ? await response.json() : null;
+      return { status: response.status, operator: view?.account.operator_id, administrator: view?.administrator,
+        global: view?.global_permissions, sites: view?.sites.map(grant => [grant.site_id, grant.role, grant.permissions]) };
+    })()`);
+    const signIn = async role => {
+      await navigateFresh(origin + "/");
+      await enterWorkspace(credentials[role].username, credentials[role].password);
+      const view = await sessionView();
+      assert.equal(view.status, 200);
+      assert.equal(view.operator, operatorId(role), `The ${role} session belongs to the seeded account.`);
+      assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
+      const held = view.administrator ? view.global : view.sites.flatMap(([, , permissions]) => permissions);
+      assert.equal(held.includes("work.assign"), false, `The product mapping grants the ${role} no work.assign.`);
+      return view;
+    };
+    const signOut = async () => {
+      const status = await inPage(`(async () => {
+        const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+        return (await fetch("/api/operator/logout", { method: "POST", cache: "no-store", redirect: "error",
+          headers: { "X-OpenAssetWatch-CSRF": session.csrf_token } })).status;
+      })()`);
+      assert.equal(status, 204);
+      await navigateFresh(origin + "/");
+      await waitFor(atEntry, "standalone entry after sign-out");
+    };
+    const heading = () => evaluate('document.querySelector("#assigned-to-me")?.textContent ?? ""');
+    const activeCount = count => waitFor(async () => await heading() === `Assigned to me (${count} active)`, `${count} active assigned work`);
+    // Rendered rows without the actions column.
+    const rows = section => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${section} tbody tr`)})]
+      .map(row => [...row.cells].slice(0, -1).map(cell => cell.textContent))`);
+    const markRow = (section, title) => evaluate(`(() => {
+      document.querySelectorAll("[data-n-row]").forEach(node => node.removeAttribute("data-n-row"));
+      const row = [...document.querySelectorAll(${JSON.stringify(`${section} tbody tr`)})].find(item => item.cells[1]?.textContent === ${JSON.stringify(title)});
+      row?.setAttribute("data-n-row", "");
+      return Boolean(row);
+    })()`);
+    const rowButtons = () => evaluate('[...document.querySelectorAll("[data-n-row] button")].map(button => button.textContent.trim())');
+    const pressButton = async label => {
+      await waitFor(() => evaluate(`(() => {
+        const button = [...document.querySelectorAll("[data-n-row] button")].find(item => item.textContent.trim() === ${JSON.stringify(label)} && !item.disabled);
+        button?.setAttribute("data-browser-target", "");
+        return Boolean(button);
+      })()`), `${label} button`);
+      await activate("[data-browser-target]");
+      await evaluate('document.querySelector("[data-browser-target]")?.removeAttribute("data-browser-target")');
+    };
+    const typeReason = async text => {
+      const input = '[data-n-row] form[aria-label="Change assignment"] input';
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(input)}))`), "reason field");
+      await evaluate(`document.querySelector(${JSON.stringify(input)}).focus()`);
+      await call("Input.insertText", { text });
+    };
+    const alertText = () => evaluate(`document.querySelector(${JSON.stringify(`${panel} [role=alert]`)})?.textContent ?? ""`);
+    const openMyWork = async (target, count) => {
+      await navigateFresh(origin + myWorkRoute(target));
+      await activeCount(count);
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(queueSection)}))`), "site work queue");
+    };
+    const inQueue = title => waitFor(() => markRow(queueSection, title), `${title} in the site work queue`);
+    const chooseQueueFilter = value => evaluate(`(() => {
+      const select = document.querySelector(${JSON.stringify(`${queueSection} select`)});
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, ${JSON.stringify(value)});
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    // The site's finding and work state as the bridge reports it: an assignment never changes any of these columns.
+    const findingState = async label => accepted(await bridgeRead({ view: "queue", site_id: primary, assignment: "any", state: "all" }), label)
+      .items.map(item => [item.work_item_id, item.finding_id, item.work_status, item.finding_status, item.severity, item.title]).sort();
+    const take = work("take").work_item_id;
+    const held = work("held").work_item_id;
+    const foreignWork = work("foreign").work_item_id;
+    const unassignedRow = ["High", work("take").title, "Open", "active", "Unassigned"];
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+
+    // Responder: the actual signed-in My Work read, reached from the grant-scoped sidebar.
+    const responder = await signIn("responder");
+    assert.deepEqual(responder.sites.map(([siteId, role]) => [siteId, role]), [[primary, "responder"]]);
+    await navigateFresh(`${origin}/?${new URLSearchParams({ site: primary })}`);
+    const workToggle = '.workspace-navigation-desktop button[title="Remediation & validation"]';
+    await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(workToggle)}))`), "remediation section");
+    if (await evaluate(`document.querySelector(${JSON.stringify(workToggle)}).getAttribute("aria-expanded")`) !== "true") await activate(workToggle);
+    await activate('.workspace-navigation-desktop a[title="My Work"]');
+    await waitFor(async () => await routeNow() === myWorkRoute(primary), "My Work for the selected site from the sidebar");
+    await activeCount(1);
+    assert.deepEqual(await rows(mineSection), [["Critical", work("held").title, "N browser site A", "Open", "active", displayName("responder")]]);
+    assert.deepEqual(await evaluate('[...document.querySelectorAll(\'nav[aria-label="Site work queues"] a\')].map(link => [link.textContent, link.getAttribute("href")])'),
+      [["N browser site A", myWorkRoute(primary)]], "Only the granted site offers a work queue.");
+    await waitFor(async () => JSON.stringify(await rows(queueSection)) === JSON.stringify([unassignedRow]), "unassigned site work");
+    assert.equal(await alertText(), "");
+    const mine = accepted(await bridgeRead({ view: "mine" }), "my work");
+    assert.deepEqual(mine.items.map(item => [item.work_item_id, item.site_id, item.assignee?.operator_id, item.revision]), [[held, primary, me, 1]]);
+    const summary = accepted(await bridgeRead({ view: "summary" }), "my work summary");
+    assert.deepEqual([summary.total_active, summary.sites], [1, [{ site_id: primary, active: 1 }]]);
+    const before = await findingState("site state before");
+    assert.deepEqual(before.map(([id, , workStatus, findingStatus]) => [id, workStatus, findingStatus]).sort(),
+      [[held, "open", "active"], [take, "open", "active"]].sort());
+    await capture("n-real-my-work", 1280);
+    nVerified.push("signed-in scoped read");
+
+    // Responder self-take and release through the page.
+    await inQueue(work("take").title);
+    await typeReason("Browser acceptance take");
+    await pressButton("Take");
+    await activeCount(2);
+    assert.equal(await alertText(), "");
+    await waitFor(async () => (await rows(mineSection)).some(row => row[1] === work("take").title && row[5] === displayName("responder")), "taken work in Assigned to me");
+    await waitFor(async () => !(await rows(queueSection)).some(row => row[1] === work("take").title), "taken work leaves the unassigned queue");
+    await waitFor(() => markRow(mineSection, work("take").title), "taken work row");
+    await typeReason("Browser acceptance release");
+    await pressButton("Release");
+    await activeCount(1);
+    assert.equal(await alertText(), "");
+    await inQueue(work("take").title);
+    await pressButton("History");
+    const historyItems = '[data-n-row] ol[aria-label="Assignment history"] li';
+    await waitFor(() => evaluate(`document.querySelectorAll(${JSON.stringify(historyItems)}).length === 2`), "assignment history");
+    const lines = await evaluate(`[...document.querySelectorAll(${JSON.stringify(historyItems)})].map(item => item.textContent)`);
+    const responderName = displayName("responder");
+    assert.ok(lines[0].includes(`assigned to ${responderName} by ${responderName} - Browser acceptance take`), "History records the self-take.");
+    assert.ok(lines[1].includes(`released from ${responderName} by ${responderName} - Browser acceptance release`), "History records the release.");
+    const history = accepted(await bridgeRead({ view: "history", site_id: primary, work_item_id: take }), "assignment history");
+    assert.deepEqual(history.items.map(event => [event.revision, event.action, event.actor.operator_id, event.actor_authority, event.work_status, event.finding_status]),
+      [[1, "assigned", me, "self", "open", "active"], [2, "released", me, "self", "open", "active"]]);
+    await capture("n-real-history", 1280);
+    nVerified.push("responder self-take and release", "assignment history");
+
+    // Replay and conflicts through the bridge: one key replays its receipt, a reused key or stale revision is refused.
+    const takeWrite = { action: "assign", site_id: primary, work_item_id: take, assignee_operator_id: me, expected_revision: 2, reason: "Browser bridge take" };
+    const replayKey = nextKey();
+    const first = accepted(await bridgeWrite(takeWrite, replayKey), "bridge self-take");
+    assert.deepEqual([first.replayed, first.event.revision, first.event.action, first.event.actor_authority, first.item.assignee?.operator_id],
+      [false, 3, "assigned", "self", me]);
+    const replay = accepted(await bridgeWrite(takeWrite, replayKey), "bridge replay");
+    assert.deepEqual([replay.replayed, replay.event.event_id, replay.item.revision], [true, first.event.event_id, 3]);
+    refused(await bridgeWrite({ ...takeWrite, reason: "A different request" }, replayKey), 409, "idempotency_key_reused", "reused key");
+    refused(await bridgeWrite(takeWrite, nextKey()), 409, "revision_conflict", "stale revision");
+    const releaseWrite = { action: "release", site_id: primary, work_item_id: take, expected_revision: 3, reason: "Browser bridge release" };
+    const back = accepted(await bridgeWrite(releaseWrite, nextKey()), "bridge release");
+    assert.deepEqual([back.replayed, back.event.revision, back.event.action, back.item.assignee], [false, 4, "released", null]);
+    refused(await bridgeWrite({ ...releaseWrite, expected_revision: 4 }, nextKey()), 409, "not_assigned", "release of unassigned work");
+    refused(await bridgeWrite({ ...takeWrite, expected_revision: 4, actor_operator_id: operatorId("reviewer") }, nextKey()), 400, undefined, "an actor in the body");
+    nVerified.push("replay and conflicts");
+
+    // The foreign site is refused for reads, writes and the page alike.
+    for (const params of [{ view: "mine", site_id: foreign }, { view: "queue", site_id: foreign },
+      { view: "history", site_id: foreign, work_item_id: foreignWork }]) {
+      refused(await bridgeRead(params), 404, undefined, `foreign ${params.view} read`);
+    }
+    for (const target of [foreign, primary]) {
+      refused(await bridgeWrite({ action: "assign", site_id: target, work_item_id: foreignWork, assignee_operator_id: me, expected_revision: 0,
+        reason: "Foreign work" }, nextKey()), 404, undefined, `foreign work through ${target}`);
+    }
+    await navigateFresh(origin + myWorkRoute(foreign));
+    await waitFor(() => evaluate(`location.pathname === "/" && !document.querySelector(${JSON.stringify(panel)})`), "ungranted site falls back to Overview");
+    nVerified.push("foreign site refused");
+    await signOut();
+
+    // Viewer: reads the site's queue, holds no work and is refused a self-take.
+    await signIn("viewer");
+    await openMyWork(primary, 0);
+    await inQueue(work("take").title);
+    assert.deepEqual(await rows(queueSection), [unassignedRow]);
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(`${panel} form[aria-label="Change assignment"]`)}))`), false,
+      "A viewer is offered no assignment change.");
+    assert.deepEqual(await rowButtons(), ["History"]);
+    refused(await bridgeWrite({ action: "assign", site_id: primary, work_item_id: take, assignee_operator_id: operatorId("viewer"), expected_revision: 4,
+      reason: "Viewer take" }, nextKey()), 403, "permission_denied", "viewer self-take");
+    nVerified.push("viewer refusal");
+    await signOut();
+
+    // Reviewer and administrator: under the product mapping neither assigns, displaces nor lists candidates.
+    await signIn("reviewer");
+    await openMyWork(primary, 0);
+    await inQueue(work("take").title);
+    assert.deepEqual(await rowButtons(), ["Take", "History"], "A reviewer may take unassigned work but not assign it.");
+    assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(`${panel} form[aria-label="Change assignment"] select`)}).length`), 0);
+    await chooseQueueFilter("assigned");
+    await waitFor(() => markRow(queueSection, work("held").title), "held work in the assigned queue");
+    assert.equal((await rows(queueSection)).find(row => row[1] === work("held").title)?.[4], displayName("responder"));
+    assert.deepEqual(await rowButtons(), ["History"], "Another operator's work offers no release.");
+    for (const role of ["reviewer", "administrator"]) {
+      if (role === "administrator") {
+        await signOut();
+        await signIn("administrator");
+      }
+      refused(await bridgeWrite({ action: "assign", site_id: primary, work_item_id: take, assignee_operator_id: me, expected_revision: 4,
+        reason: "Manager assignment" }, nextKey()), 403, "permission_denied", `${role} assigns another operator`);
+      refused(await bridgeWrite({ action: "release", site_id: primary, work_item_id: held, expected_revision: 1, reason: "Manager release" }, nextKey()),
+        403, "permission_denied", `${role} displaces the holder`);
+      refused(await bridgeRead({ view: "candidates", site_id: primary }), 403, "permission_denied", `${role} lists candidates`);
+    }
+    nVerified.push("no manager writes");
+
+    // Nothing changed a finding or its work: only the assignment of the take work moved, and it ends unassigned.
+    assert.deepEqual(await findingState("site state after"), before, "Finding and work status are unchanged.");
+    const final = accepted(await bridgeRead({ view: "queue", site_id: primary, assignment: "any", state: "all" }), "final assignments");
+    assert.deepEqual(final.items.map(item => [item.work_item_id, item.assignee?.operator_id ?? null, item.revision]).sort(),
+      [[held, me, 1], [take, null, 4]].sort());
+    const finalHistory = accepted(await bridgeRead({ view: "history", site_id: primary, work_item_id: take }), "final history");
+    assert.deepEqual(finalHistory.items.map(event => [event.revision, event.action, event.work_status, event.finding_status]),
+      [[1, "assigned", "open", "active"], [2, "released", "open", "active"], [3, "assigned", "open", "active"], [4, "released", "open", "active"]]);
+    nVerified.push("finding status unchanged");
+    await signOut();
+
+    const bridgeRequests = myWorkBridgeTraffic.filter(entry => entry.kind === "request");
+    const bridgeResponses = myWorkBridgeTraffic.filter(entry => entry.kind === "response");
+    assert.ok(bridgeResponses.length > 0, "The My Work bridge was exercised.");
+    assert.deepEqual(bridgeResponses.filter(entry => !/\bno-store\b/.test(entry.cacheControl) || entry.nosniff !== "nosniff" || entry.cached), [],
+      "Every My Work bridge reply is no-store and nosniff, and none is served from a cache.");
+    assert.deepEqual(bridgeRequests.filter(entry => entry.headerNames.some(name => /^(authorization|x-openassetwatch-.*token)$/.test(name))), []);
+    assert.deepEqual(bridgeRequests.filter(entry => entry.method === "POST"
+      && !(entry.headerNames.includes("x-openassetwatch-csrf") && entry.headerNames.includes("idempotency-key"))), []);
+    assert.equal(interceptedRequests, 0, "No browser request was intercepted or fulfilled synthetically.");
+    nReceipt = { take_work_item_id: take, held_work_item_id: held, bridge_take_event_id: first.event.event_id, final_take_revision: 4,
+      bridge_exchanges: bridgeResponses.length };
+    // Every step ran: a skipped branch can never report acceptance.
+    assert.deepEqual(nVerified, ["signed-in scoped read", "responder self-take and release", "assignment history", "replay and conflicts",
+      "foreign site refused", "viewer refusal", "no manager writes", "finding status unchanged"]);
   }
   if (useFixtures) {
     // Duplicate review, the retest queue and remediation notifications through their real pages and same-origin bridges.
@@ -1508,7 +1855,11 @@ try {
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  if (bcdSeed) {
+  if (nSeed) {
+    assert.ok(nReceipt, "The real-API My Work check completed.");
+    console.log(JSON.stringify({ result: "PASS", check: "real-API My Work", api: "seeded synthetic loopback backend", site, foreignSite: nSeed.manifest.sites.foreign,
+      width: 1280, roles: ["responder", "viewer", "reviewer", "administrator"], intercepted: 0, receipt: nReceipt, verified: nVerified }));
+  } else if (bcdSeed) {
     console.log(JSON.stringify({ result: "PASS", check: "real-API B/C/D", api: "seeded synthetic loopback backend", site, foreignSite: bcdSeed.manifest.sites.foreign,
       widths: [1280, 390], roles: ["administrator", "viewer", "responder", "reviewer"], intercepted: 0, receipt: bcdReceipt,
       verified: "seed binding, grant-scoped navigation, ungranted-site fallback, role-appropriate read-only views, backend write refusals, retest form request and active-retest refusal, idempotent bridge create/replay, foreign-site and actor refusal, unchanged notification history, administrator duplicate refresh within one site, settings change with audit, no dispatch, no-store bridge replies" }));

@@ -59,7 +59,8 @@ export function authorizedOperatorTarget(target: string, session: OperatorSessio
   if (!internal) return "/";
   const url = new URL(internal, internalOrigin);
   if (url.origin !== internalOrigin) return "/";
-  const sites = url.searchParams.getAll("site");
+  // My Work names its site filter site_id; every other route names it site.
+  const sites = url.searchParams.getAll(url.pathname === "/my-work" ? "site_id" : "site");
   if (sites.length > 1) return "/";
   if (sites.length && !session.administrator && !session.sites.some(site => site.site_id === sites[0])) return "/";
   const permission = url.pathname === "/asset-duplicates" ? "inventory.read"

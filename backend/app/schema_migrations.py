@@ -599,6 +599,11 @@ def schema_contract(
         check_set = check_constraints.setdefault(table_name, set())
         for item in _split_sql_items(match.group("body")):
             normalized = " ".join(item.split())
+            # A named table-level UNIQUE constraint has the same column contract as an unnamed one.
+            named_unique = re.fullmatch(r"CONSTRAINT\s+[a-z_][a-z0-9_]*\s+(UNIQUE\s+\([^)]*\))",
+                                        normalized, re.IGNORECASE)
+            if named_unique:
+                normalized = named_unique.group(1)
             upper = normalized.upper()
             if upper.startswith("PRIMARY KEY "):
                 values = re.search(r"\(([^)]+)\)", normalized)
