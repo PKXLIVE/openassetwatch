@@ -4,7 +4,7 @@
 # hashed requirements.txt after changing a constraint; see backend/README.md.
 fastapi>=0.165.1,<1
 uvicorn[standard]>=0.54.0,<1
-sqlalchemy>=2.0.52,<3
+sqlalchemy>=2.1.10,<3
 psycopg2-binary>=2.9.13,<3
 pydantic>=2.14.4,<3
 pydantic-settings>=2.16.4,<3
