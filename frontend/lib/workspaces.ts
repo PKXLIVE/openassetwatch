@@ -1,6 +1,7 @@
 import { assetIdPattern, siteIdPattern } from "./asset-owners.ts";
 import { collectorState, dashboardUrl, timestamp, type Scope } from "./dashboard.ts";
 import { myWorkEntry, myWorkPath } from "./my-work.ts";
+import { suppressionReviewEntry } from "./suppression-review.ts";
 
 type Cell = string | number | boolean | null;
 export type WorkbenchField = { key: string; label: string; format?: "date" | "status"; detail?: true };
@@ -180,6 +181,9 @@ export function sectionRoutes(section: string, scope: Pick<Scope, "site">) {
 
 export function operatorReturnPath(value: string) {
   if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
+  // Suppression review is admitted only in its one canonical link form; its `site` is then checked against the
+  // session's grants like every other protected route.
+  if (value.startsWith("/suppression-review")) return suppressionReviewEntry(value);
   const path = value.split(/[?#]/, 1)[0];
   if (path === myWorkPath) return myWorkEntry(value);
   if (path === "/asset-owners") return assetOwnersReturnPath(value);

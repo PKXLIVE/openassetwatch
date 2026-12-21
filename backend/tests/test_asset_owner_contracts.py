@@ -342,15 +342,17 @@ class MountedApplicationTests(unittest.TestCase):
 
 
 class MigrationTests(unittest.TestCase):
-    """The ownership migration through the existing framework: version 25, after the current-main chain 1..24."""
+    """The ownership migration through the existing framework: version 25, after the current-main chain 1..24. The
+    serially placed suppression review migration 26 follows it and changes nothing it declares."""
 
     def test_the_framework_discovers_it_as_the_next_contiguous_version(self) -> None:
         from app.schema_migrations import discover_migrations
 
         migrations = discover_migrations()
-        self.assertEqual([item.version for item in migrations], list(range(1, 26)))
-        self.assertEqual(migrations[-1].identifier, "0025_asset_ownership")
-        self.assertEqual(migrations[-2].identifier, "0024_my_work")
+        self.assertEqual([item.version for item in migrations], list(range(1, 27)))
+        self.assertEqual(migrations[24].identifier, "0025_asset_ownership")
+        self.assertEqual(migrations[23].identifier, "0024_my_work")
+        self.assertEqual(migrations[25].identifier, "0026_suppression_review")
         self.assertEqual([item.identifier for item in migrations if "asset_owner" in item.sql], ["0025_asset_ownership"])
 
     def test_it_is_additive_and_writes_no_existing_row(self) -> None:
@@ -365,9 +367,13 @@ class MigrationTests(unittest.TestCase):
         self.assertNotRegex(ownership.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
         self.assertNotRegex(ownership.sql, r"(?i)\bGRANT\b|\bREVOKE\b")
         previous = schema_contract(migrations[:24])
-        contract = schema_contract(migrations)
+        contract = schema_contract(migrations[:25])
         self.assertEqual(set(contract.columns) - set(previous.columns),
                          {"asset_owner_sets", "asset_owner_links", "asset_owner_events"})
+        # The later migration leaves every ownership table exactly as declared here.
+        latest = schema_contract(migrations)
+        for table in ("asset_owner_sets", "asset_owner_links", "asset_owner_events"):
+            self.assertEqual(latest.columns[table], contract.columns[table], table)
         for table, columns in previous.columns.items():
             self.assertEqual(contract.columns[table], columns, table)
         self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})

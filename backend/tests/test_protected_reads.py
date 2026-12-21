@@ -119,6 +119,19 @@ SITE_SCOPED = {
 # Every answer on an ownership path is no-store from request entry, including the 405 and 307 given before the gate.
 OWNERSHIP_READS = {path for path in SITE_SCOPED if "/asset-owners" in path}
 
+# Reviewed suppression: each read enters suppression_review_api._read_store once, which refuses a site the session
+# cannot read (findings.read) and, for the preview, a readable site without findings.suppress, before the store is
+# built; the store then proves the session in its own transaction. Every answer on these paths is no-store from
+# request entry. The proof is ReadMappingTests.test_suppression_review_reads_enter_their_site_gate_first.
+_SUPPRESSION_BASE = "/api/v1/sites/{site_id}/suppression-reviews"
+SUPPRESSION_READS = {
+    _SUPPRESSION_BASE: "findings.read",
+    _SUPPRESSION_BASE + "/finding": "findings.read",
+    _SUPPRESSION_BASE + "/preview": "findings.read,findings.suppress",
+    _SUPPRESSION_BASE + "/{review_id}": "findings.read",
+    _SUPPRESSION_BASE + "/{review_id}/history": "findings.read",
+}
+
 ADMINISTRATOR = {
     "/api/v1/admin/agent-enrollments": "identity.manage",
     "/api/v1/admin/agent-enrollments/{enrollment_id}": "identity.manage",
@@ -210,6 +223,7 @@ SAMPLE_PATH = {
     "run_id": "afrun_" + "e" * 32,
     "candidate_id": "adc_" + "a" * 32,
     "merge_id": "adm_" + "b" * 32,
+    "review_id": "srv_" + "b" * 32,
 }
 
 SAMPLE_QUERY = {
@@ -225,6 +239,7 @@ SAMPLE_QUERY = {
     "source_id": "fixture-feed",
     "blinded": "true",
     "survivor_asset_id": "asset-1",
+    "finding_id": "fnd_" + "a" * 32,
 }
 
 # Enrollment identifiers differ by kind.
@@ -449,7 +464,8 @@ def _constant_gate(request, site_id):
 
 class ReadMappingTests(unittest.TestCase):
     def test_every_read_route_has_exactly_one_accepted_kind(self) -> None:
-        kinds = (set(SITE_SCOPED), set(ADMINISTRATOR), HELD, set(DELEGATING), PUBLIC_LEGACY, EXEMPT)
+        kinds = (set(SITE_SCOPED), set(ADMINISTRATOR), HELD, set(DELEGATING), PUBLIC_LEGACY, EXEMPT,
+                 set(SUPPRESSION_READS))
         for index, kind in enumerate(kinds):
             for other in kinds[index + 1:]:
                 self.assertFalse(kind & other)
@@ -494,6 +510,59 @@ class ReadMappingTests(unittest.TestCase):
             with self.subTest(unsafe=unsafe.__name__), self.assertRaises(AssertionError):
                 _direct_protection(unsafe)
 
+    def test_suppression_review_reads_enter_their_site_gate_first(self) -> None:
+        from app import suppression_review_api as api
+        from app import suppression_review_contracts as contracts
+
+        routes = get_routes()
+        self.assertEqual(len(SUPPRESSION_READS), 5)
+        self.assertEqual({path for path in routes if "/suppression-reviews" in path}, set(SUPPRESSION_READS))
+        self.assertEqual((contracts.READ_PERMISSION, contracts.WRITE_PERMISSION),
+                         ("findings.read", "findings.suppress"))
+        gate = api._read_store
+        self.assertEqual(inspect.signature(gate).parameters["permission"].default, contracts.READ_PERMISSION)
+        body = [statement for statement in _source_tree(gate).body[0].body
+                if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))]
+        self.assertEqual([type(statement) for statement in body], [ast.With, ast.If, ast.Return])
+        self.assertEqual(ast.unparse(body[1].test), "permission != c.READ_PERMISSION")
+        self.assertEqual(len(body[1].body), 1)
+        # Both gates bind the visible sites and refuse an invisible site before anything else; the store is built only
+        # after both, and the second gate's permission is the caller's.
+        for block, expected in ((body[0], "c.READ_PERMISSION"), (body[1].body[0], "permission")):
+            self.assertIsInstance(block, ast.With)
+            self.assertEqual(len(block.items), 1)
+            item = block.items[0]
+            self.assertTrue(_is_name(item.context_expr.func, "operator_read_sites"))
+            self.assertEqual([ast.unparse(argument) for argument in item.context_expr.args], ["request", expected])
+            self.assertFalse(item.context_expr.keywords)
+            self.assertIsInstance(item.optional_vars, ast.Name)
+            self.assertEqual(len(block.body), 1)
+            self.assertTrue(_refuses_invisible(gate, block.body[0], item.optional_vars.id))
+        self.assertIs(_captured(gate, "operator_read_sites"), operator_read_sites)
+        self.assertEqual(_resolved_permission(gate, body[0].items[0].context_expr.args[1]), "findings.read")
+        for path, permissions in sorted(SUPPRESSION_READS.items()):
+            with self.subTest(path=path):
+                endpoint = routes[path].endpoint
+                self.assertEqual(protection(routes[path]), ("none", None), "not mistaken for another accepted gate")
+                self.assertIs(_captured(endpoint, "_read_store"), gate)
+                # The endpoint is one answer taken from the store the gate returned.
+                statements = _source_tree(endpoint).body[0].body
+                self.assertEqual(len(statements), 1)
+                self.assertIsInstance(statements[0], ast.Return)
+                answer = statements[0].value
+                self.assertIsInstance(answer, ast.Call)
+                self.assertIsInstance(answer.func, ast.Attribute)
+                entry = answer.func.value
+                self.assertIsInstance(entry, ast.Call)
+                self.assertTrue(_is_name(entry.func, "_read_store"))
+                self.assertEqual([ast.unparse(argument) for argument in entry.args[:2]], ["request", "site_id"])
+                self.assertFalse(entry.keywords)
+                self.assertEqual(sum(isinstance(node, ast.Call) and _is_name(node.func, "_read_store")
+                                     for node in ast.walk(statements[0])), 1)
+                granted = {contracts.READ_PERMISSION} | {_resolved_permission(endpoint, argument)
+                                                         for argument in entry.args[2:]}
+                self.assertEqual(",".join(sorted(granted)), permissions)
+
     def test_my_work_reads_are_exempt_only_because_they_enter_the_operator_session_gate(self) -> None:
         from app import my_work_api
 
@@ -532,7 +601,7 @@ class ReadRefusalTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.server = cls.enterClassContext(LiveServer(main.app))
         cls.routes = get_routes()
-        cls.protected = sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING))
+        cls.protected = sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING) | set(SUPPRESSION_READS))
 
     def get(self, path: str, *, session: bool, token: str | None = None) -> tuple[int, object]:
         return self.server.request("GET", url(self.routes[path]), session=session, token=token)
@@ -579,11 +648,12 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
         declared_writes = {(route.path, method) for route in main.app.routes
                            if isinstance(route, APIRoute) for method in route.methods if method != "GET"}
         with operator_session():
-            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
+            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING) | set(SUPPRESSION_READS)):
                 target = url(self.routes[path])
                 base, _, query = target.partition("?")
-                # Answered before the gate, with no data; an ownership path is still no-store from request entry.
-                cache = "no-store" if path in OWNERSHIP_READS else None
+                # Answered before the gate, with no data; an ownership or suppression review path is still no-store
+                # from request entry.
+                cache = "no-store" if path in OWNERSHIP_READS or path in SUPPRESSION_READS else None
                 for method in ("HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "POST"):
                     if (path, method) in declared_writes:
                         continue  # A declared write keeps its own rules; checkpoint 3 owns it.
@@ -614,9 +684,9 @@ class NoStoreTests(unittest.TestCase):
 
     def test_every_protected_read_refusal_is_no_store(self) -> None:
         with operator_session(administrator=False, sites={"site-a": "viewer"}):
-            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
+            for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING) | set(SUPPRESSION_READS)):
                 for session in (False, True):
-                    if session and (path in SITE_SCOPED or path in DELEGATING):
+                    if session and (path in SITE_SCOPED or path in DELEGATING or path in SUPPRESSION_READS):
                         continue  # Not sent: a permitted read would reach the store. See the gated sweep.
                     with self.subTest(path=path, session=session):
                         status, headers, _ = self.server.exchange("GET", url(self.routes[path]), session=session)

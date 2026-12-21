@@ -5,6 +5,7 @@ import { ModuleLinks } from "./session-guard";
 import { useContext, useId, useState } from "react";
 import { dashboardUrl, type Scope } from "../lib/dashboard";
 import { myWorkHref } from "../lib/my-work";
+import { suppressionReviewHref } from "../lib/suppression-review";
 import { sectionRoutes, workspaceHref, workspaceSections } from "../lib/workspaces";
 
 const sectionIcons: Record<string, string> = {
@@ -32,6 +33,8 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
   const id = useId();
   const links = useContext(ModuleLinks);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  // Suppression review is reviewed per site, so it is offered only once one site is selected.
+  const reviewHref = scope.site ? suppressionReviewHref(scope.site) : undefined;
 
   return <div className={`workspace-navigation-tree ${className}`}>
     {workspaceSections.map(section => {
@@ -69,6 +72,9 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
             <Link href={dashboardUrl(scope, { view: link.view })} prefetch={false} title={link.label}
               aria-current={activeShortcut === link.view ? "page" : undefined} onNavigate={onNavigate}>{link.label}</Link>
           </li>)}
+          {section.id === "findings" && reviewHref && <li>
+            <Link href={reviewHref} prefetch={false} title="Suppression review" onNavigate={onNavigate}>Suppression review</Link>
+          </li>}
         </ul>
       </div>;
     })}
