@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
@@ -26,13 +26,25 @@ assert.ok(process.env.OAW_N_REAL_API === undefined || process.env.OAW_N_REAL_API
 // backend/tests/test_remediation_notification_postgres.py, and refuses any other target before signing in.
 // Each real-API check has its own seeded backend and trusted frontend port, so at most one runs per invocation.
 assert.ok(!(process.env.OAW_N_REAL_API === "1" && process.env.OAW_BCD_REAL_API === "1"), "Run the real-API My Work and B/C/D checks separately.");
-// The real-API ownership check also has its own seeded backend and trusted frontend port: never with another one.
-assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API"].filter(name => process.env[name] === "1").length <= 1,
-  "Run the real-API ownership, My Work and B/C/D checks separately.");
+// Opt-in real-API acceptance of reviewed suppression (EXPERIMENTAL). It needs a disposable, laboratory-declared backend
+// on 127.0.0.1 seeded by l_browser_standalone_seed in backend/tests/test_suppression_review_postgres.py, refuses any
+// other target before signing in, and intercepts nothing. Any value other than unset or "1" is refused, so the check
+// is never skipped silently.
+assert.ok(process.env.OAW_L_REAL_API === undefined || process.env.OAW_L_REAL_API === "1", "OAW_L_REAL_API is either unset or exactly 1.");
+const L_CONTRACT = "oaw.l-suppression-review-browser-seed.v1";
+const L_ROLES = {
+  administrator: [null, null], reviewer: ["l-browser-a", "reviewer"], second_reviewer: ["l-browser-a", "reviewer"],
+  viewer: ["l-browser-a", "viewer"], responder: ["l-browser-a", "responder"], foreign: ["l-browser-b", "reviewer"], unentitled: [null, null],
+};
+// The real-API ownership and suppression review checks also have their own seeded backend and trusted frontend port:
+// never with another one.
+assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API", "OAW_L_REAL_API"].filter(name => process.env[name] === "1").length <= 1,
+  "Run the real-API ownership, My Work, B/C/D and suppression review checks separately.");
 const fSeed = process.env.OAW_F_REAL_API === "1" ? await loadFSeed() : undefined;
 const nSeed = process.env.OAW_N_REAL_API === "1" ? await loadNSeed() : undefined;
 const bcdSeed = process.env.OAW_BCD_REAL_API === "1" ? await loadBcdSeed() : undefined;
-const realSeed = fSeed ?? nSeed ?? bcdSeed;
+const lSeed = process.env.OAW_L_REAL_API === "1" ? await loadLSeed() : undefined;
+const realSeed = fSeed ?? nSeed ?? bcdSeed ?? lSeed;
 const site = realSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
 const secondSite = "second-fixture-site";
 const assetKey = "fixture asset & #key";
@@ -624,6 +636,71 @@ async function loadBcdSeed() {
   return { api: api.origin, port, manifest, credentials };
 }
 
+// Reads the suppression review seed manifest and credentials; passwords are only typed into the sign-in form, never
+// printed, logged or sent anywhere else.
+async function loadLSeed() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API suppression review check never runs against fixtures.");
+  const configured = process.env.OAW_API_ORIGIN;
+  assert.ok(configured, "Set OAW_API_ORIGIN to the seeded loopback validation backend.");
+  const api = new URL(configured);
+  assert.ok(api.protocol === "http:" && api.hostname === "127.0.0.1" && /^[1-9][0-9]{0,4}$/.test(api.port) && Number(api.port) <= 65535
+    && configured === api.origin, "OAW_API_ORIGIN must be exactly http://127.0.0.1:<port>; the real-API suppression check never targets a shared deployment.");
+  const portText = process.env.OAW_L_FRONTEND_PORT ?? "";
+  const port = Number(portText);
+  assert.ok(/^[1-9][0-9]{0,4}$/.test(portText) && port <= 65535, "OAW_L_FRONTEND_PORT must be the frontend port the seeded backend trusts.");
+  assert.notEqual(portText, api.port, "The frontend and the backend listen on different ports.");
+  const files = {};
+  for (const [name, file] of [["OAW_L_SEED_MANIFEST", "manifest.json"], ["OAW_L_CREDENTIALS", "credentials.json"]]) {
+    const configuredPath = process.env[name];
+    assert.ok(configuredPath && isAbsolute(configuredPath), `Set ${name} to the absolute path the seed printed.`);
+    const link = await lstat(configuredPath);
+    assert.ok(link.isFile() && !link.isSymbolicLink(), `${name} must name a regular file, not a link.`);
+    const resolved = await realpath(configuredPath);
+    assert.equal(basename(resolved), file, `${name} must name the seed's ${file}.`);
+    const inside = relative(await realpath(repository), resolved);
+    assert.ok(inside.startsWith("..") || isAbsolute(inside), `${name} must be outside the repository.`);
+    const info = await stat(resolved);
+    if (process.platform !== "win32") {
+      assert.equal(info.mode & 0o077, 0, `${name} must be readable by its owner only.`);
+      assert.equal((await stat(dirname(resolved))).mode & 0o077, 0, "The seed directory must be private to its owner.");
+    }
+    files[name] = resolved;
+  }
+  assert.equal(dirname(files.OAW_L_SEED_MANIFEST), dirname(files.OAW_L_CREDENTIALS), "The manifest and credentials come from one seed run.");
+  const manifest = JSON.parse(await readFile(files.OAW_L_SEED_MANIFEST, "utf8"));
+  assert.equal(manifest.contract, L_CONTRACT);
+  assert.equal(manifest.synthetic, true);
+  assert.equal(manifest.api_base, api.origin, "OAW_API_ORIGIN must be the backend the seed ran against.");
+  assert.equal(manifest.frontend_origin, `http://127.0.0.1:${port}`, "OAW_L_FRONTEND_PORT must match the frontend origin the seed trusts.");
+  assert.deepEqual(manifest.sites, { primary: "l-browser-a", foreign: "l-browser-b" }, "Only the synthetic seeded sites are accepted.");
+  assert.equal(manifest.reviews, 0, "The seed recorded no suppression review.");
+  const credentials = JSON.parse(await readFile(files.OAW_L_CREDENTIALS, "utf8"));
+  assert.deepEqual(Object.keys(credentials).sort(), Object.keys(L_ROLES).sort(), "The credentials name exactly the seeded roles.");
+  assert.deepEqual(Object.keys(manifest.operators).sort(), Object.keys(L_ROLES).sort(), "The manifest names exactly the seeded roles.");
+  for (const [role, [siteId, siteRole]] of Object.entries(L_ROLES)) {
+    const entry = manifest.operators[role];
+    assert.ok(credentials[role]?.username === entry.username && typeof credentials[role].password === "string"
+      && credentials[role].password.length >= 12 && /^opr_[0-9a-f]{32}$/.test(entry.operator_id), `The seed names the ${role} account.`);
+    if (role === "administrator") assert.equal(entry.administrator, true, "The administrator is the bootstrap administrator.");
+    else assert.deepEqual([entry.site_id, entry.role, typeof entry.display_name], [siteId, siteRole, "string"], `The ${role} grant is exact.`);
+  }
+  assert.equal(new Set(Object.values(manifest.operators).map(entry => entry.operator_id)).size, 7, "Every seeded role is a distinct account.");
+  assert.equal(new Set(Object.values(credentials).map(entry => entry.password)).size, 7, "Every seeded role has its own password.");
+  for (const [key, siteId, evidence] of [["primary", "l-browser-a", ["l-ev-1", "l-ev-2"]], ["foreign", "l-browser-b", ["l-ev-b"]]]) {
+    const entry = manifest.findings?.[key];
+    assert.ok(entry && /^fnd_[0-9a-f]{32}$/.test(entry.finding_id) && entry.site_id === siteId && entry.status === "active"
+      && typeof entry.title === "string" && entry.title.length > 0, `The seed names the ${key} finding.`);
+    assert.deepEqual(entry.evidence.map(item => item.evidence_ref), evidence, `The ${key} finding has its seeded evidence.`);
+    assert.deepEqual(entry.decision, { action_band: "plan", prioritization_excluded: false }, `The ${key} finding has its seeded decision.`);
+  }
+  assert.match(manifest.findings.unknown?.finding_id ?? "", /^fnd_[0-9a-f]{32}$/);
+  const today = new Date().toISOString().slice(0, 10);
+  const { review_by: reviewBy, expires_at: expiresAt } = manifest.window ?? {};
+  assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(reviewBy) && /^\d{4}-\d{2}-\d{2}$/.test(expiresAt) && today < reviewBy && reviewBy < expiresAt,
+    "The seed window is a future review date before a later expiry.");
+  return { api: api.origin, port, manifest, credentials };
+}
+
 async function waitFor(check, label) {
   for (let attempt = 0; attempt < 150; attempt++) {
     const result = await check();
@@ -661,6 +738,10 @@ const failures = [];
 const unexpectedBrowserRequests = [];
 const ownerBridgeBrowserRequests = [];
 const ownerBridgeBrowserResponses = [];
+// Real-API suppression check bookkeeping: every same-origin bridge exchange the page made, any request leaving
+// 127.0.0.1, and (counted below with every other mode) each intercepted request: Fetch is never enabled in that mode, so it stays zero.
+const lBridge = new Map();
+const externalRequests = [];
 let chrome, next, ws, fixtureApi;
 try {
   if (useFixtures) fixtureApi = await startFixtureApi();
@@ -735,7 +816,21 @@ try {
         ((request.method !== "GET" && !approvedFixturePost) || Object.keys(request.headers).some(key => /^(authorization|x-openassetwatch-.*token)$/i.test(key)))) {
         unexpectedBrowserRequests.push(request.method);
       }
+      const target = new URL(request.url);
+      if (/^(https?|wss?):$/.test(target.protocol) && target.hostname !== "127.0.0.1") externalRequests.push(target.protocol);
+      if (target.origin === origin && target.pathname === "/suppression-review/bridge") {
+        let siteId = target.searchParams.get("site_id");
+        if (request.method === "POST") {
+          try { siteId = JSON.parse(request.postData ?? "{}").site_id ?? null; } catch { siteId = null; }
+        }
+        lBridge.set(message.params.requestId, { method: request.method, site: siteId, status: undefined, cache: undefined });
+      }
     } else if (message.method === "Network.responseReceived") {
+      const exchange = lBridge.get(message.params.requestId);
+      if (exchange) {
+        exchange.status = message.params.response.status;
+        exchange.cache = Object.entries(message.params.response.headers).find(([name]) => name.toLowerCase() === "cache-control")?.[1] ?? "";
+      }
       const { response } = message.params;
       if (response.url.startsWith(origin) && new URL(response.url).pathname === "/asset-owners/bridge") {
         const headers = Object.fromEntries(Object.entries(response.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
@@ -2734,6 +2829,353 @@ try {
     bcdReceipt = { retest_requests: { form: uiRequest, bridge: created.body.request.request_id }, bridge_exchanges: bridgeResponses.length,
       settings_revision: notice.settings_revision + 1, work_item_id: manifest.work_item_id };
   }
+  const lSteps = [];
+  let lReceipt, lFinal, lRoles, lWidths;
+  if (lSeed) {
+    // Real-API reviewed suppression acceptance (EXPERIMENTAL): the seeded synthetic backend under the product role
+    // mapping, real sessions per role, the real entry gate, page and same-origin bridge, and real backend answers.
+    // Nothing is intercepted. The only writes the backend accepts are made through the rendered form and buttons;
+    // every bridge call made directly is a refusal control and must change nothing.
+    const { manifest, credentials } = lSeed;
+    const primary = manifest.sites.primary;
+    const foreign = manifest.sites.foreign;
+    const target = manifest.findings.primary;
+    const foreignFinding = manifest.findings.foreign;
+    const unknownFinding = manifest.findings.unknown.finding_id;
+    const operatorId = role => manifest.operators[role].operator_id;
+    const displayName = role => manifest.operators[role].display_name;
+    const runId = randomBytes(4).toString("hex");
+    const newKey = () => `l-browser-${runId}-${randomBytes(8).toString("hex")}`;
+    const rationale = `L browser acceptance ${runId}: the synthetic build banner is misread on this appliance.`;
+    const targetPath = `/suppression-review?${new URLSearchParams({ site: primary, finding_id: target.finding_id })}`;
+    const findingRead = { op: "finding", site_id: primary, finding_id: target.finding_id };
+    const panel = 'section[aria-label="Suppression review"]';
+    const card = `${panel} article[aria-label^="Suppression review srv_"]`;
+    const proposalForm = `${panel} form[aria-label="Suppression proposal"]`;
+    const exercised = [];
+    const widths = [];
+    const viewport = async width => {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
+      if (!widths.includes(width)) widths.push(width);
+    };
+    const routeNow = () => evaluate("location.pathname + location.search");
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const inPage = async expression => {
+      const result = await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+      assert.ok(!result.exceptionDetails, "Browser request failed.");
+      return result.result.value;
+    };
+    // The page's own same-origin bridge, called as the page calls it: the session CSRF token only on writes, never an actor.
+    const bridgeRead = query => inPage(`(async () => {
+      const response = await fetch(${JSON.stringify(`/suppression-review/bridge?${new URLSearchParams(query)}`)}, { cache: "no-store", redirect: "error" });
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const bridgeWrite = (body, { csrf = true } = {}) => inPage(`(async () => {
+      const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json().catch(() => ({}));
+      const headers = { "Content-Type": "application/json" };
+      if (${csrf} && typeof session.csrf_token === "string") headers["X-OpenAssetWatch-CSRF"] = session.csrf_token;
+      const response = await fetch("/suppression-review/bridge", { method: "POST", cache: "no-store", redirect: "error", headers,
+        body: ${JSON.stringify(JSON.stringify(body))} });
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const answered = (reply, label) => {
+      assert.equal(reply.status, 200, `${label}: answered`);
+      assert.match(reply.cache, /\bno-store\b/, `${label}: answer is no-store`);
+      return reply.body;
+    };
+    const refused = (reply, status, code, label, withheld = []) => {
+      assert.deepEqual([reply.status, reply.body?.code], [status, code], `${label}: refused`);
+      assert.match(reply.cache, /\bno-store\b/, `${label}: refusal is no-store`);
+      assert.deepEqual(Object.keys(reply.body ?? {}).filter(name => name !== "detail" && name !== "code"), [], `${label}: only a refusal is returned`);
+      const text = JSON.stringify(reply.body);
+      for (const value of [target.title, foreignFinding.title, "srv_", "opr_", ...withheld]) assert.equal(text.includes(value), false, `${label}: nothing is disclosed`);
+    };
+    const proposal = (digest, revision) => ({ action: "propose", site_id: primary, idempotency_key: newKey(), finding_id: target.finding_id,
+      expected_subject_digest: digest, expected_revision: revision, rationale, owner_id: operatorId("reviewer"),
+      review_by: `${manifest.window.review_by}T23:59:59Z`, expires_at: `${manifest.window.expires_at}T23:59:59Z`,
+      citations: [{ evidence_ref: target.evidence[0].evidence_ref, evidence_type: target.evidence[0].evidence_type, source: target.evidence[0].source }] });
+    const anyDigest = `sha256:${"0".repeat(64)}`;
+    const sessionOperator = () => inPage(`(async () => {
+      const response = await fetch("/api/operator/session", { cache: "no-store" });
+      return response.ok ? (await response.json()).account?.operator_id : response.status;
+    })()`);
+    const atSignIn = () => evaluate('document.querySelector("main.operator-entry h1")?.textContent === "Operator sign-in"');
+    const assertNothingProtected = async (label, withheld = []) => {
+      assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(panel)}))`), false, `${label}: no suppression review markup`);
+      const html = await evaluate("document.documentElement.outerHTML");
+      for (const value of [target.title, ...target.evidence.map(item => item.evidence_ref), rationale, ...withheld]) {
+        assert.equal(html.includes(value), false, `${label}: no protected value in the document`);
+      }
+    };
+    const findButton = (scope, label) => `[...document.querySelectorAll(${JSON.stringify(`${scope} button`)})]
+      .find(button => button.textContent.trim() === ${JSON.stringify(label)} && !button.disabled && button.getClientRects().length)`;
+    const pressButton = async (scope, label) => {
+      await waitFor(() => evaluate(`Boolean(${findButton(scope, label)})`), `${label} button`);
+      await evaluate(`${findButton(scope, label)}.focus()`);
+      await key("Enter", 13);
+    };
+    // A real pointer click at the element's centre.
+    const click = async expression => {
+      const box = await evaluate(`(() => {
+        const node = ${expression};
+        node.scrollIntoView({ block: "center" });
+        const rect = node.getBoundingClientRect();
+        return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+      })()`);
+      for (const type of ["mousePressed", "mouseReleased"]) await call("Input.dispatchMouseEvent", { type, x: box.x, y: box.y, button: "left", clickCount: 1 });
+    };
+    const statusText = () => evaluate(`document.querySelector(${JSON.stringify(`${panel} > p[role=status]`)})?.textContent ?? null`);
+    const panelState = () => evaluate(`(() => {
+      const root = document.querySelector(${JSON.stringify(panel)});
+      if (!root) return null;
+      const part = label => root.querySelector('section[aria-label="' + label + '"]')?.textContent ?? null;
+      return { finding: part("Finding state"), decision: part("Risk decision"), verification: part("Technical verification"),
+        disposition: part("Suppression disposition"), text: root.textContent,
+        prepare: [...root.querySelectorAll("button")].some(button => button.textContent.trim() === "Prepare a false-positive proposal"),
+        cards: [...document.querySelectorAll(${JSON.stringify(card)})].map(node => ({ id: node.getAttribute("aria-label").slice(19),
+          status: node.querySelector("h4")?.textContent ?? "", details: node.querySelector("dl")?.textContent ?? "",
+          buttons: [...node.querySelectorAll("button")].map(button => button.textContent.trim()) })) };
+    })()`);
+    const waitForPanel = (disposition, statuses, label) => waitFor(async () => {
+      const state = await panelState();
+      return state?.disposition?.includes(disposition) && JSON.stringify(state.cards.map(item => item.status)) === JSON.stringify(statuses)
+        ? state : false;
+    }, label);
+    // The finding's own state, its risk decision and its technical verification never change with a suppression, and
+    // nothing is presented as verified.
+    const authoritativeShown = (state, label) => {
+      assert.ok(state.finding.includes(target.title) && state.finding.includes("Status: active"), `${label}: finding state unchanged`);
+      assert.ok(state.decision.includes("Band: plan; prioritization included."), `${label}: risk decision unchanged`);
+      assert.ok(state.verification.includes("Current technical verification: unknown.") && state.verification.includes("No recorded outcome."),
+        `${label}: technical verification unknown`);
+      assert.equal(/\bverified\b/i.test(state.text), false, `${label}: nothing is claimed verified`);
+    };
+    const signIn = async (role, landing = targetPath) => {
+      await navigateFresh(origin + targetPath);
+      await waitFor(atSignIn, `${role} sign-in entry`);
+      await assertNoShell(`before ${role} signs in`);
+      await assertNothingProtected(`before ${role} signs in`);
+      await entryFill("username", credentials[role].username);
+      await entryFill("password", credentials[role].password);
+      await activate(entrySubmit);
+      await waitFor(async () => !await atEntry() && await routeNow() === landing, `${role} lands on ${landing}`);
+      assert.equal(await sessionOperator(), operatorId(role), `The ${role} session belongs to the seeded account.`);
+      assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
+      if (!exercised.includes(role)) exercised.push(role);
+    };
+    // Sign-out through the shared shell: Overview, Account, Operator account, Sign out, Confirm sign-out.
+    const signOut = async role => {
+      await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+      await navigateFresh(`${origin}/`);
+      await activate("button.account-control");
+      await activate('#header-account a[href*="tab=account"]');
+      await waitFor(() => evaluate('Boolean(document.querySelector(".operator-settings"))'), `${role} account page`);
+      await pressButton(".operator-settings .workspace-controls", "Sign out");
+      await pressButton("body", "Confirm sign-out");
+      await waitFor(async () => await evaluate("location.pathname") === "/" && await atEntry(), `entry after ${role} signs out`);
+      await assertNoShell(`after ${role} signs out`);
+      assert.equal(await sessionOperator(), 401, `The ${role} session ended.`);
+    };
+
+    // Anonymous: the protected route renders only the entry, and the bridge refuses without a session.
+    await viewport(1280);
+    await navigateFresh(origin + targetPath);
+    await waitFor(atSignIn, "anonymous sign-in entry");
+    await assertNoShell("for an anonymous request");
+    await assertNothingProtected("for an anonymous request");
+    refused(await bridgeRead(findingRead), 401, "authentication_required", "anonymous read");
+    refused(await bridgeWrite(proposal(anyDigest, 0)), 401, "authentication_required", "anonymous write");
+    lSteps.push("anonymous entry without protected markup");
+
+    // An operator without any grant is returned to Overview and refused like an unknown site.
+    await signIn("unentitled", "/");
+    await assertNothingProtected("for the unentitled operator");
+    refused(await bridgeRead(findingRead), 404, undefined, "unentitled finding");
+    refused(await bridgeRead({ op: "preview", site_id: primary, finding_id: target.finding_id }), 404, undefined, "unentitled preview");
+    refused(await bridgeRead({ op: "list", site_id: primary }), 404, undefined, "unentitled list");
+    refused(await bridgeWrite(proposal(anyDigest, 0)), 404, undefined, "unentitled proposal");
+    await navigateFresh(origin + targetPath);
+    await waitFor(async () => await routeNow() === "/", "unentitled request returns to Overview");
+    await assertNothingProtected("after the unentitled operator asks for the review");
+    await signOut("unentitled");
+    lSteps.push("unentitled refused without disclosure");
+
+    // Another site's reviewer: the primary site and finding are indistinguishable from unknown ones.
+    await signIn("foreign", "/");
+    await assertNothingProtected("for the foreign reviewer");
+    refused(await bridgeRead(findingRead), 404, undefined, "foreign reviewer on the primary site");
+    refused(await bridgeRead({ op: "finding", site_id: foreign, finding_id: target.finding_id }), 404, undefined, "primary finding through the foreign site");
+    refused(await bridgeRead({ op: "preview", site_id: foreign, finding_id: target.finding_id }), 404, undefined, "primary preview through the foreign site");
+    refused(await bridgeRead({ op: "finding", site_id: foreign, finding_id: unknownFinding }), 404, undefined, "unknown finding");
+    refused(await bridgeWrite(proposal(anyDigest, 0)), 404, undefined, "foreign proposal on the primary site");
+    const own = answered(await bridgeRead({ op: "finding", site_id: foreign, finding_id: foreignFinding.finding_id }), "foreign reviewer's own finding");
+    assert.deepEqual([own.finding.status, own.suppression.state, own.records.length], ["active", "none", 0]);
+    await signOut("foreign");
+    lSteps.push("foreign reviewer refused without disclosure");
+
+    // Viewer and responder read the separate states and get no review controls; a forced write is refused.
+    for (const role of ["viewer", "responder"]) {
+      await signIn(role);
+      const state = await waitForPanel("No reviewed suppression applies.", [], `${role} view`);
+      authoritativeShown(state, `${role} before any review`);
+      assert.equal(state.prepare, false, `A ${role} is offered no proposal.`);
+      refused(await bridgeRead({ op: "preview", site_id: primary, finding_id: target.finding_id }), 403, "permission_denied", `${role} preview`);
+      refused(await bridgeWrite(proposal(anyDigest, 0)), 403, "permission_denied", `${role} proposal`);
+      await signOut(role);
+    }
+    lSteps.push("viewer and responder read-only");
+
+    // The reviewer proposes through the rendered form, citing current evidence with an owner and a future window.
+    await signIn("reviewer");
+    let state = await waitForPanel("No reviewed suppression applies.", [], "reviewer view");
+    authoritativeShown(state, "before the proposal");
+    assert.ok(state.prepare, "A reviewer is offered a proposal.");
+    const preview = answered(await bridgeRead({ op: "preview", site_id: primary, finding_id: target.finding_id }), "reviewer preview");
+    assert.deepEqual([preview.evidence.map(item => item.evidence_ref), preview.subject_revision, preview.proposal_allowed],
+      [target.evidence.map(item => item.evidence_ref), 0, true]);
+    refused(await bridgeWrite(proposal(preview.subject_digest, preview.subject_revision), { csrf: false }), 403, "csrf_failed", "proposal without the CSRF token");
+    assert.equal(answered(await bridgeRead(findingRead), "finding after the refused write").records.length, 0, "A refused write records nothing.");
+    await pressButton(panel, "Prepare a false-positive proposal");
+    await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(proposalForm)}))`), "proposal form");
+    const cited = target.evidence[0].evidence_ref;
+    const citation = `[...document.querySelectorAll(${JSON.stringify(`${proposalForm} fieldset label`)})]
+      .find(label => label.textContent.trim().startsWith(${JSON.stringify(`${cited} (`)})).querySelector('input[type="checkbox"]')`;
+    await click(citation);
+    await waitFor(() => evaluate(`${citation}.checked && [...document.querySelectorAll(${JSON.stringify(`${proposalForm} input[type="checkbox"]`)})]
+      .filter(input => input.checked).length === 1`), "one cited evidence record");
+    await evaluate(`document.querySelector(${JSON.stringify(`${proposalForm} textarea`)}).focus()`);
+    await call("Input.insertText", { text: rationale });
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(`${proposalForm} input[pattern]`)}).value`), operatorId("reviewer"),
+      "The owner defaults to the signed-in reviewer.");
+    const dateField = label => `[...document.querySelectorAll(${JSON.stringify(`${proposalForm} label`)})]
+      .find(node => node.textContent.startsWith(${JSON.stringify(label)})).querySelector('input[type="date"]')`;
+    for (const [label, value] of [["Review by", manifest.window.review_by], ["Expires", manifest.window.expires_at]]) {
+      await evaluate(`(() => {
+        const input = ${dateField(label)};
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, ${JSON.stringify(value)});
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      })()`);
+      await waitFor(async () => await evaluate(`${dateField(label)}.value`) === value, `${label} date kept`);
+    }
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(`${proposalForm} textarea`)}).value`), rationale);
+    await activate(`${proposalForm} button[type="submit"]`);
+    await waitFor(async () => await statusText() === "Suppression review saved.", "proposal saved");
+    state = await waitForPanel("No reviewed suppression applies.", ["proposed"], "proposed review shown");
+    authoritativeShown(state, "after the proposal");
+    const reviewId = state.cards[0].id;
+    assert.match(reviewId, /^srv_[0-9a-f]{32}$/);
+    assert.equal(state.cards[0].buttons.includes("Approve as second reviewer"), false, "The issuer is not offered approval.");
+    assert.ok(state.cards[0].details.includes(rationale) && state.cards[0].details.includes(displayName("reviewer")), "The proposal shows its rationale and issuer.");
+    const proposed = answered(await bridgeRead({ op: "detail", site_id: primary, review_id: reviewId }), "proposed detail");
+    assert.deepEqual([proposed.status, proposed.revision, proposed.issuer.operator_id, proposed.owner.operator_id, proposed.citations.map(item => item.evidence_ref),
+      proposed.review_by.slice(0, 10), proposed.expires_at.slice(0, 10)],
+    ["proposed", 1, operatorId("reviewer"), operatorId("reviewer"), [cited], manifest.window.review_by, manifest.window.expires_at]);
+    const approve = revision => ({ action: "approve", site_id: primary, review_id: reviewId, idempotency_key: newKey(), expected_revision: revision });
+    refused(await bridgeWrite(approve(1)), 403, "self_approval", "self-approval", [reviewId]);
+    refused(await bridgeWrite(approve(2)), 409, "revision_conflict", "stale revision", [reviewId]);
+    assert.deepEqual((({ status, revision }) => [status, revision])(answered(await bridgeRead({ op: "detail", site_id: primary, review_id: reviewId }),
+      "detail after refusals")), ["proposed", 1], "Refused approvals change nothing.");
+    await signOut("reviewer");
+    lSteps.push("reviewer proposal through the form with current evidence", "self-approval and stale revision refused");
+
+    // A second reviewer approves through the rendered button; the immutable history records both actions.
+    await signIn("second_reviewer");
+    state = await waitForPanel("No reviewed suppression applies.", ["proposed"], "second reviewer sees the proposal");
+    assert.ok(state.cards[0].buttons.includes("Approve as second reviewer"), "A second reviewer is offered approval.");
+    refused(await bridgeWrite(approve(1), { csrf: false }), 403, "csrf_failed", "approval without the CSRF token", [reviewId]);
+    await pressButton(card, "Approve as second reviewer");
+    await waitFor(async () => await statusText() === "Suppression review saved.", "approval saved");
+    state = await waitForPanel("Reviewed false positive (applies now).", ["effective"], "approved review applies");
+    authoritativeShown(state, "after approval");
+    assert.ok(state.cards[0].details.includes(displayName("second_reviewer")), "The approver is shown.");
+    await pressButton(card, "Show history");
+    const historyLines = await waitFor(async () => {
+      const lines = await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${card} ol[aria-label="Immutable history"] li`)})]
+        .map(item => item.textContent.replace(/ on [^ ]+$/, ""))`);
+      return lines.length === 2 ? lines : false;
+    }, "immutable history");
+    assert.deepEqual(historyLines, [`Revision 2: approved by ${displayName("second_reviewer")} (reviewer)`,
+      `Revision 1: proposed by ${displayName("reviewer")} (reviewer)`]);
+    refused(await bridgeWrite(approve(1)), 409, "revision_conflict", "replayed approval", [reviewId]);
+    await signOut("second_reviewer");
+    lSteps.push("second reviewer approval through the button", "immutable history shown");
+
+    // The viewer on a narrow screen sees the effective disposition beside the unchanged states, without controls.
+    await viewport(390);
+    await signIn("viewer");
+    state = await waitForPanel("Reviewed false positive (applies now).", ["effective"], "viewer on a narrow screen");
+    authoritativeShown(state, "viewer on a narrow screen");
+    assert.deepEqual([state.prepare, state.cards[0].buttons], [false, ["Show history"]], "A viewer gets no review controls.");
+    refused(await bridgeWrite({ action: "revoke", site_id: primary, review_id: reviewId, idempotency_key: newKey(), expected_revision: 2,
+      reason: "Viewer attempt" }), 403, "permission_denied", "viewer revoke", [reviewId]);
+    await signOut("viewer");
+    lSteps.push("viewer narrow-screen read without controls");
+
+    // The administrator reads the final state; sign-out then hides every protected value.
+    await signIn("administrator");
+    state = await waitForPanel("Reviewed false positive (applies now).", ["effective"], "administrator view");
+    authoritativeShown(state, "administrator view");
+    const view = answered(await bridgeRead(findingRead), "final finding view");
+    const detail = answered(await bridgeRead({ op: "detail", site_id: primary, review_id: reviewId }), "final detail");
+    const history = answered(await bridgeRead({ op: "history", site_id: primary, review_id: reviewId }), "final history");
+    lFinal = {
+      review: { status: detail.status, stored_state: detail.stored_state, revision: detail.revision,
+        issuer: detail.issuer.operator_id === operatorId("reviewer") ? "reviewer" : "unexpected",
+        approver: detail.approver?.operator_id === operatorId("second_reviewer") ? "second_reviewer" : "unexpected",
+        citations: detail.citations.map(item => item.evidence_ref) },
+      history: history.items.map(item => [item.revision, item.action, item.actor_role]),
+      suppression: view.suppression.state,
+      finding: view.finding.status,
+      decision: { action_band: view.decision.action_band, prioritization_excluded: view.decision.prioritization_excluded },
+      verification: { state: view.verification.state, last_recorded: view.verification.last_recorded },
+    };
+    assert.deepEqual(lFinal, {
+      review: { status: "effective", stored_state: "approved", revision: 2, issuer: "reviewer", approver: "second_reviewer", citations: [cited] },
+      history: [[2, "approved", "reviewer"], [1, "proposed", "reviewer"]],
+      suppression: "reviewed_false_positive", finding: "active", decision: { action_band: "plan", prioritization_excluded: false },
+      verification: { state: "unknown", last_recorded: null },
+    });
+    assert.equal(view.suppression.applicable?.review_id, reviewId);
+    await signOut("administrator");
+    await navigateFresh(origin + targetPath);
+    await waitFor(atSignIn, "entry after sign-out");
+    await assertNoShell("after sign-out");
+    await assertNothingProtected("after sign-out", [reviewId]);
+    refused(await bridgeRead(findingRead), 401, "authentication_required", "read after sign-out", [reviewId]);
+    lSteps.push("administrator final read", "sign-out hides state");
+
+    // Every bridge exchange the page made was answered, no-store, and scoped to a seeded site; the only accepted
+    // writes are the form proposal and the button approval.
+    const exchanges = await waitFor(() => {
+      const list = [...lBridge.values()];
+      return list.every(item => item.status !== undefined) ? list : false;
+    }, "bridge answers");
+    for (const exchange of exchanges) {
+      assert.match(exchange.cache, /\bno-store\b/, "Every bridge answer is no-store.");
+      assert.ok([primary, foreign].includes(exchange.site), "Every bridge exchange names a seeded site.");
+    }
+    const count = list => list.reduce((counts, item) => ({ ...counts, [item]: (counts[item] ?? 0) + 1 }), {});
+    const accepted = exchanges.filter(item => item.method === "POST" && item.status === 200).length;
+    assert.equal(accepted, 2, "Exactly the form proposal and the button approval were accepted.");
+    lReceipt = {
+      bridge: count(exchanges.map(item => item.method)),
+      statuses: Object.fromEntries(Object.entries(count(exchanges.map(item => `${item.method} ${item.status}`))).sort(([a], [b]) => a.localeCompare(b))),
+      accepted_writes: accepted,
+      no_store: exchanges.length,
+    };
+    lRoles = exercised;
+    lWidths = widths;
+    assert.deepEqual([...lRoles].sort(), Object.keys(L_ROLES).sort(), "Every seeded role was exercised.");
+    assert.deepEqual(lWidths, [1280, 390]);
+    assert.deepEqual(lSteps, ["anonymous entry without protected markup", "unentitled refused without disclosure",
+      "foreign reviewer refused without disclosure", "viewer and responder read-only", "reviewer proposal through the form with current evidence",
+      "self-approval and stale revision refused", "second reviewer approval through the button", "immutable history shown",
+      "viewer narrow-screen read without controls", "administrator final read", "sign-out hides state"]);
+  }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
   if (fSeed) {
@@ -2749,6 +3191,17 @@ try {
     console.log(JSON.stringify({ result: "PASS", check: "real-API B/C/D", api: "seeded synthetic loopback backend", site, foreignSite: bcdSeed.manifest.sites.foreign,
       widths: [1280, 390], roles: ["administrator", "viewer", "responder", "reviewer"], intercepted: 0, receipt: bcdReceipt,
       verified: "seed binding, grant-scoped navigation, ungranted-site fallback, role-appropriate read-only views, backend write refusals, retest form request and active-retest refusal, idempotent bridge create/replay, foreign-site and actor refusal, unchanged notification history, administrator duplicate refresh within one site, settings change with audit, no dispatch, no-store bridge replies" }));
+  } else if (lSeed) {
+    assert.ok(lReceipt && lFinal, "The real-API suppression review check completed.");
+    assert.equal(interceptedRequests, 0, "Nothing was intercepted.");
+    assert.deepEqual(externalRequests, [], "No request left 127.0.0.1.");
+    const record = { result: "PASS", check: "real-API suppression review (EXPERIMENTAL)", contract: L_CONTRACT,
+      api: "seeded synthetic loopback backend", site, foreignSite: lSeed.manifest.sites.foreign, widths: lWidths, roles: lRoles,
+      steps: lSteps, exchanges: lReceipt, finalState: lFinal, intercepted: interceptedRequests, external: externalRequests.length };
+    // The PASS record's schema is fixed; an independent profile binds to exactly these keys.
+    assert.deepEqual(Object.keys(record), ["result", "check", "contract", "api", "site", "foreignSite", "widths", "roles", "steps",
+      "exchanges", "finalState", "intercepted", "external"]);
+    console.log(JSON.stringify(record));
   } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, local Software, Findings and Vulnerabilities views, and site-scoped Asset owners (navigation, viewer read-only, reviewer and administrator changes, stale revision, safe retry, cross-site denial, expiry)" : undefined,
     modules: useFixtures ? "duplicate review, retest queue and remediation notifications: grant-scoped navigation, ungranted-site fallback, revoked and expired entry, backend refusal, retest create/duplicate/replay and foreign-site and actor refusal, one queued notification with text-only preview, administrator candidate refresh, foreign-site reply withheld, no-store bridge replies" : undefined }));
 } finally {
