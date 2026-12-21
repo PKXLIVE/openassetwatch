@@ -253,6 +253,8 @@ from .remediation_retest_api import mount_remediation_retest_routes
 from .remediation_notification_api import build_remediation_notification_router
 from .sbom_history import sbom_history
 from .exclusion_api import exclusions, current_adjustments
+from .suppression_review_api import SuppressionReviewNoStoreMiddleware, build_suppression_review_router
+from .suppression_review_contracts import DISPOSITION_WRITE_PATH, MAX_DISPOSITION_BODY_BYTES
 from .sbom_service import configured_pins
 from .advisory_feed_registry import RegistryError
 from .advisory_sync_contracts import (
@@ -472,6 +474,8 @@ class BoundedRequestBodyMiddleware:
         limit = self.LIMITS.get(path)
         if scope.get("method") == "POST" and re.fullmatch(r"/api/v1/sites/[^/]+/exclusions", path):
             limit = 32 << 10
+        if scope.get("method") == "POST" and DISPOSITION_WRITE_PATH.fullmatch(path):
+            limit = MAX_DISPOSITION_BODY_BYTES
         if (path.endswith("/sbom/preview") and scope.get("method") == "POST"
                 and re.fullmatch(r"/api/v1/sites/[^/]+/sbom/preview", path)):
             limit = 2 << 20
@@ -538,6 +542,8 @@ app.add_middleware(BoundedRequestBodyMiddleware)
 app.add_middleware(ProtectedReadNoStoreMiddleware)
 # Outside the body limit, so My Work refusals decided before routing are no-store too.
 app.add_middleware(MyWorkNoStoreMiddleware)
+# Outside the body limit, so suppression review refusals sent before routing are no-store as well.
+app.add_middleware(SuppressionReviewNoStoreMiddleware)
 
 
 CONTROL_TOWER_VERSION = os.getenv("OPENASSETWATCH_CONTROL_TOWER_VERSION", "0.1.0")
@@ -1917,6 +1923,12 @@ def _sbom_approved_imports(site_id: str):
 
 
 app.add_api_route("/api/v1/sites/{site_id}/exclusions", exclusions, methods=["POST"])
+# Reviewed false-positive suppression: a separate human disposition that never writes findings, decisions,
+# verification, risk or remediation. Each route is mounted directly, like the other routers here, and keeps its
+# dependencies, which include the router's protected-request marker.
+for _route in build_suppression_review_router().routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      status_code=_route.status_code, dependencies=list(_route.dependencies))
 app.add_api_route("/api/v1/sites/{site_id}/sbom/{asset}/history", sbom_history, methods=["POST"])
 for _route in build_sbom_router(store=_advisory_store(), approved_imports=_sbom_approved_imports).routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name)
