@@ -247,6 +247,7 @@ from .my_work_api import MyWorkNoStoreMiddleware, build_my_work_router, request_
 from .my_work_api import WRITE_BODY_BYTES as MY_WORK_WRITE_BODY_BYTES
 from .my_work_api import WRITE_PATH as MY_WORK_WRITE_PATH
 from .sbom_api import build_sbom_router, current_imports
+from .asset_owner_api import AssetOwnerNoStoreMiddleware, build_asset_owner_router
 from .asset_duplicate_api import build_asset_duplicate_router
 from .remediation_retest_api import mount_remediation_retest_routes
 from .remediation_notification_api import build_remediation_notification_router
@@ -564,6 +565,9 @@ app.add_middleware(
         "X-OpenAssetWatch-Admin-Token",
     ],
 )
+
+# Outermost, so every answer on an ownership path is no-store, including refusals given before routing.
+app.add_middleware(AssetOwnerNoStoreMiddleware)
 
 if UI_STATIC_DIR.exists():
     app.mount("/ui/static", StaticFiles(directory=UI_STATIC_DIR), name="control-tower-static")
@@ -1930,6 +1934,11 @@ mount_remediation_retest_routes(app)
 for _route in build_remediation_notification_router(transport=None).routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
                       status_code=_route.status_code, dependencies=list(_route.dependencies))
+
+# Site-scoped asset ownership. Each route keeps its own dependencies, including the protected no-store mark.
+for _route in build_asset_owner_router().routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      dependencies=list(_route.dependencies))
 
 
 def _vulnerability_store() -> SqlVulnerabilityStore:

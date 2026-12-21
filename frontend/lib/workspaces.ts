@@ -1,3 +1,4 @@
+import { assetIdPattern, siteIdPattern } from "./asset-owners.ts";
 import { collectorState, dashboardUrl, timestamp, type Scope } from "./dashboard.ts";
 import { myWorkEntry, myWorkPath } from "./my-work.ts";
 
@@ -152,10 +153,36 @@ export function workspaceHref(scope: Scope, section: string, tab?: string) {
   return `/workspaces/${encodeURIComponent(section)}${query.size ? "?" + query.toString() : ""}`;
 }
 
+// The asset ownership route: optionally one valid site, then optionally one asset on that site, in this exact
+// order and encoding. `site` is the shared scope key, so the server entry gate refuses a site the session is not
+// granted before the page renders. The backend still authorizes every ownership read and change.
+export function assetOwnersHref(site?: string | null, asset?: string | null) {
+  if (!site || !siteIdPattern.test(site)) return "/asset-owners";
+  const query = new URLSearchParams({ site });
+  if (asset && assetIdPattern.test(asset)) query.set("asset_id", asset);
+  return `/asset-owners?${query}`;
+}
+
+function assetOwnersReturnPath(value: string) {
+  const match = /^\/asset-owners(?:\?([^#]+))?$/.exec(value);
+  if (!match) return;
+  if (match[1] === undefined) return value;
+  const site = new URLSearchParams(match[1]).get("site");
+  // Only the canonical form is admitted: no other keys, no repeats, no order or encoding variants.
+  if (site === null || assetOwnersHref(site, new URLSearchParams(match[1]).get("asset_id")) !== value) return;
+  return value;
+}
+
+// Protected routes outside the workspace sections, listed under a section. Each keeps the selected site.
+export function sectionRoutes(section: string, scope: Pick<Scope, "site">) {
+  return section === "inventory" ? [{ id: "asset-owners", label: "Asset owners", href: assetOwnersHref(scope.site) }] : [];
+}
+
 export function operatorReturnPath(value: string) {
   if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
   const path = value.split(/[?#]/, 1)[0];
   if (path === myWorkPath) return myWorkEntry(value);
+  if (path === "/asset-owners") return assetOwnersReturnPath(value);
   const section = /^\/workspaces\/([a-z]+)$/.exec(path)?.[1];
   if (path === "/" || path === "/asset-duplicates" || path === "/remediation/retests"
     || path === "/remediation/notifications" || (section && section !== "settings" && workspacePages(section))) return value;

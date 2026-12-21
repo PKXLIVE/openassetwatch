@@ -109,7 +109,15 @@ SITE_SCOPED = {
     "/api/v1/sites/{site_id}/remediation-notifications/settings": "work.read",
     "/api/v1/sites/{site_id}/remediation-notifications/events": "work.read",
     "/api/v1/sites/{site_id}/remediation-notifications/deliveries": "work.read",
+    # Asset ownership: reads need inventory.read; naming candidates also needs ownership.manage on the same site.
+    "/api/v1/sites/{site_id}/asset-owners": "inventory.read",
+    "/api/v1/sites/{site_id}/asset-owners/asset": "inventory.read",
+    "/api/v1/sites/{site_id}/asset-owners/history": "inventory.read",
+    "/api/v1/sites/{site_id}/asset-owners/candidates": "inventory.read,ownership.manage",
 }
+
+# Every answer on an ownership path is no-store from request entry, including the 405 and 307 given before the gate.
+OWNERSHIP_READS = {path for path in SITE_SCOPED if "/asset-owners" in path}
 
 ADMINISTRATOR = {
     "/api/v1/admin/agent-enrollments": "identity.manage",
@@ -330,6 +338,69 @@ def _wrapped_protection(endpoint) -> tuple[str, str | None]:
     return "site", ",".join(sorted(permissions))
 
 
+def _resolved_permission(function, expression) -> str:
+    # A literal, a captured name, or an attribute of a captured module, read from the running code; never guessed.
+    if isinstance(expression, ast.Attribute) and isinstance(expression.value, ast.Name):
+        owner = _captured(function, expression.value.id)
+        assert inspect.ismodule(owner), "read permission owner is not a resolved module"
+        value = getattr(owner, expression.attr, None)
+        assert isinstance(value, str) and value, "read permission is not a resolved string"
+        return value
+    return _permission(function, expression)
+
+
+def _refuses_invisible(function, statement, sites: str) -> bool:
+    # The statement refuses a site outside `sites` before anything else runs: inline, or through a resolved helper
+    # whose only statement is that refusal.
+    def refusal(owner, node, granted: str, site: str) -> bool:
+        return (isinstance(node, ast.If) and ast.unparse(node.test) == f"not site_visible({granted}, {site})"
+                and _captured(owner, "site_visible") is site_visible and not node.orelse
+                and len(node.body) == 1 and isinstance(node.body[0], ast.Raise))
+
+    if refusal(function, statement, sites, "site_id"):
+        return True
+    call = statement.value if isinstance(statement, ast.Expr) else None
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and not call.keywords
+            and [ast.unparse(argument) for argument in call.args] == [sites, "site_id"]):
+        return False
+    helper = _captured(function, call.func.id)
+    if not inspect.isfunction(helper) or len(inspect.signature(helper).parameters) != 2:
+        return False
+    granted, site = inspect.signature(helper).parameters
+    body = _source_tree(helper).body[0].body
+    return len(body) == 1 and refusal(helper, body[0], granted, site)
+
+
+def _direct_protection(endpoint) -> tuple[str, str] | None:
+    # Reads that enter operator_read_sites themselves, with a permission held in a module constant. Every gate binds
+    # the visible sites and refuses an invisible site first; gates nest, and every answer comes from the innermost.
+    tree = _source_tree(endpoint)
+    gates = [(node, item) for node in ast.walk(tree) if isinstance(node, ast.With) for item in node.items
+             if isinstance(item.context_expr, ast.Call) and _is_name(item.context_expr.func, "operator_read_sites")]
+    if not gates:
+        return None
+    assert _captured(endpoint, "operator_read_sites") is operator_read_sites
+    permissions: set[str] = set()
+    inner = None
+    for block, item in gates:  # ast.walk is breadth-first: the outer gate comes first.
+        gate = item.context_expr
+        assert len(block.items) == 1 and len(gate.args) == 2 and not gate.keywords and _is_name(gate.args[0], "request")
+        assert isinstance(item.optional_vars, ast.Name), "the gate must bind the visible sites"
+        assert block.body and _refuses_invisible(endpoint, block.body[0], item.optional_vars.id), \
+            "each gate must refuse an invisible site before anything else"
+        assert inner is None or any(statement is block for statement in inner.body), "gates must nest"
+        permissions.add(_resolved_permission(endpoint, gate.args[1]))
+        inner = block
+    function = tree.body[0]
+    statements = [statement for statement in function.body
+                  if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))]
+    assert len(statements) == 1 and statements[0] is gates[0][0], "the endpoint does nothing outside its read gate"
+    returns = [node for node in ast.walk(tree) if isinstance(node, ast.Return)]
+    assert returns and all(any(node is statement for statement in inner.body) for node in returns), \
+        "every answer comes from inside the innermost gate"
+    return "site", ",".join(sorted(permissions))
+
+
 def protection(route: APIRoute) -> tuple[str, str | None]:
     source = inspect.getsource(route.endpoint)
     if "operator_read_held(" in source:
@@ -338,7 +409,42 @@ def protection(route: APIRoute) -> tuple[str, str | None]:
         found = re.findall(gate + r'\(request, "([^"]+)"\)', source)
         if found:
             return kind, ",".join(sorted(set(found)))
-    return _wrapped_protection(route.endpoint)
+    return _direct_protection(route.endpoint) or _wrapped_protection(route.endpoint)
+
+
+# Direct gates the analysis must refuse: each differs from an accepted read in one way. Never mounted.
+def _refuses_too_late(request, site_id):
+    with operator_read_sites(request, "inventory.read") as sites:
+        answer = {"sites": sites}
+        if not site_visible(sites, site_id):
+            raise OperatorAccessError(404, None, "site not found")
+        return answer
+
+
+def _never_refuses(request, site_id):
+    with operator_read_sites(request, "inventory.read") as sites:
+        return {"site_id": site_id, "sites": sites}
+
+
+def _unresolved_permission(request, site_id, permission):
+    with operator_read_sites(request, permission) as sites:
+        if not site_visible(sites, site_id):
+            raise OperatorAccessError(404, None, "site not found")
+        return {}
+
+
+def _answers_outside_the_gate(request, site_id):
+    with operator_read_sites(request, "inventory.read") as sites:
+        if not site_visible(sites, site_id):
+            raise OperatorAccessError(404, None, "site not found")
+    return {}
+
+
+def _constant_gate(request, site_id):
+    with operator_read_sites(request, re.__name__) as sites:
+        if not site_visible(sites, site_id):
+            raise OperatorAccessError(404, None, "site not found")
+        return {}
 
 
 class ReadMappingTests(unittest.TestCase):
@@ -368,6 +474,25 @@ class ReadMappingTests(unittest.TestCase):
         for path in EXEMPT | PUBLIC_LEGACY:
             with self.subTest(path=path):
                 self.assertEqual(protection(routes[path])[0], "none")
+
+    def test_ownership_reads_are_classified_from_their_actual_gates(self) -> None:
+        from app import asset_owner_contracts
+
+        routes = get_routes()
+        self.assertEqual((asset_owner_contracts.READ_PERMISSION, asset_owner_contracts.MANAGE_PERMISSION),
+                         ("inventory.read", "ownership.manage"))
+        self.assertEqual(len(OWNERSHIP_READS), 4)
+        self.assertFalse(OWNERSHIP_READS & EXEMPT, "no ownership read is exempt")
+        for path in sorted(OWNERSHIP_READS):
+            with self.subTest(path=path):
+                endpoint = routes[path].endpoint
+                self.assertNotRegex(inspect.getsource(endpoint), r'operator_read_sites\(request, "')
+                self.assertEqual(_direct_protection(endpoint), ("site", SITE_SCOPED[path]))
+                self.assertEqual(_wrapped_protection(endpoint), ("none", None), "the store wrapper is not a gate")
+        self.assertEqual(_direct_protection(_constant_gate), ("site", "re"), "a module attribute resolves to its value")
+        for unsafe in (_refuses_too_late, _never_refuses, _unresolved_permission, _answers_outside_the_gate):
+            with self.subTest(unsafe=unsafe.__name__), self.assertRaises(AssertionError):
+                _direct_protection(unsafe)
 
     def test_my_work_reads_are_exempt_only_because_they_enter_the_operator_session_gate(self) -> None:
         from app import my_work_api
@@ -457,13 +582,15 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
             for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING)):
                 target = url(self.routes[path])
                 base, _, query = target.partition("?")
+                # Answered before the gate, with no data; an ownership path is still no-store from request entry.
+                cache = "no-store" if path in OWNERSHIP_READS else None
                 for method in ("HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "POST"):
                     if (path, method) in declared_writes:
                         continue  # A declared write keeps its own rules; checkpoint 3 owns it.
                     with self.subTest(path=path, method=method):
                         status, sent, body = self.server.exchange(method, target, session=True)
                         self.assertEqual(status, 405, body)
-                        self.assertIsNone(sent["Cache-Control"])  # Answered before the gate; no data.
+                        self.assertEqual(sent["Cache-Control"], cache)
                         # A HEAD response has no body to inspect; its 405 status is the evidence.
                         self.assertEqual(body, None if method == "HEAD" else {"detail": "Method Not Allowed"})
                 # A trailing slash is not a second route: it only redirects to the declared, gated path.
@@ -472,7 +599,7 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
                     status, headers, body = self.server.exchange("GET", alias, session=True,
                                                                  follow_redirects=False)
                     self.assertEqual(status, 307, body)
-                    self.assertIsNone(headers["Cache-Control"])  # Answered before the gate; no data.
+                    self.assertEqual(headers["Cache-Control"], cache)
                     self.assertTrue(headers["location"].endswith(target), headers["location"])
                     self.assertIn(body, (None, ""))
 

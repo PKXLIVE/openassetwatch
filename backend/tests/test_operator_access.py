@@ -223,7 +223,7 @@ class PermissionTests(unittest.TestCase):
     VIEWER = {"inventory.read", "findings.read", "decisions.read", "exposure.read", "scope.read",
               "importance.read", "work.read", "verification.read", "metrics.read"}
     RESPONDER = VIEWER | {"work.update", "findings.acknowledge", "advisor.query"}
-    REVIEWER = RESPONDER | {"findings.suppress", "scope.manage", "exposure.manage", "importance.manage"}
+    REVIEWER = RESPONDER | {"findings.suppress", "scope.manage", "exposure.manage", "importance.manage", "ownership.manage"}
     ADMIN = REVIEWER | {"operators.manage", "sites.manage", "identity.manage", "catalog.manage",
                         "policies.manage", "ingestion.manage", "audit.read"}
 

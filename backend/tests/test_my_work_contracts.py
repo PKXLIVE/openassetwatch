@@ -222,8 +222,8 @@ class MigrationContractTests(unittest.TestCase):
         from app.schema_migrations import discover_migrations
 
         migrations = discover_migrations()
-        self.assertEqual((migrations[-1].version, migrations[-1].name), (24, "my_work"))
-        self.assertEqual(migrations[-1].sql, MIGRATION.read_text(encoding="utf-8"))
+        self.assertEqual((migrations[23].version, migrations[23].name), (24, "my_work"))
+        self.assertEqual(migrations[23].sql, MIGRATION.read_text(encoding="utf-8"))
         self.assertFalse(LANE_LOCAL_SCHEMA.exists())
         self.assertEqual([m.identifier for m in migrations if "my_work" in m.sql], ["0024_my_work"])
 

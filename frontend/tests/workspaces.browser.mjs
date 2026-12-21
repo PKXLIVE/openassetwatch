@@ -6,13 +6,17 @@ import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
 const frontend = fileURLToPath(new URL("../", import.meta.url));
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const useFixtures = process.env.OAW_TEST_FIXTURE_API === "1";
+// Opt-in real-API acceptance of site-scoped asset ownership (EXPERIMENTAL). It needs a disposable, laboratory-declared
+// backend on loopback seeded by f_browser_standalone_seed in backend/tests/test_asset_owner_postgres.py, intercepts
+// nothing, and refuses any other target before signing in. Only a completed run prints its PASS line.
+assert.ok(process.env.OAW_F_REAL_API === undefined || process.env.OAW_F_REAL_API === "1", "Set OAW_F_REAL_API=1, or leave it unset.");
 // Opt-in real-API acceptance of My Work (EXPERIMENTAL). It needs a disposable, laboratory-declared backend on loopback
 // seeded by n_browser_standalone_seed in backend/tests/test_my_work_postgres.py, refuses any other target before
 // signing in, and intercepts nothing. Any value other than unset or "1" is refused, so the check is never skipped silently.
@@ -22,9 +26,13 @@ assert.ok(process.env.OAW_N_REAL_API === undefined || process.env.OAW_N_REAL_API
 // backend/tests/test_remediation_notification_postgres.py, and refuses any other target before signing in.
 // Each real-API check has its own seeded backend and trusted frontend port, so at most one runs per invocation.
 assert.ok(!(process.env.OAW_N_REAL_API === "1" && process.env.OAW_BCD_REAL_API === "1"), "Run the real-API My Work and B/C/D checks separately.");
+// The real-API ownership check also has its own seeded backend and trusted frontend port: never with another one.
+assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API"].filter(name => process.env[name] === "1").length <= 1,
+  "Run the real-API ownership, My Work and B/C/D checks separately.");
+const fSeed = process.env.OAW_F_REAL_API === "1" ? await loadFSeed() : undefined;
 const nSeed = process.env.OAW_N_REAL_API === "1" ? await loadNSeed() : undefined;
 const bcdSeed = process.env.OAW_BCD_REAL_API === "1" ? await loadBcdSeed() : undefined;
-const realSeed = nSeed ?? bcdSeed;
+const realSeed = fSeed ?? nSeed ?? bcdSeed;
 const site = realSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
 const secondSite = "second-fixture-site";
 const assetKey = "fixture asset & #key";
@@ -43,10 +51,21 @@ let temporaryPassword = true;
 const initialFixturePassword = "fixture-password";
 const changedFixturePassword = "fixture-new-password";
 let fixturePassword = initialFixturePassword;
+// Synthetic grants for the one fixture operator. Two independent modes, never both away from "viewer" at once.
+// Ownership mode mirrors the backend mapping: viewers read inventory, reviewers on their sites and administrators
+// (globally) also hold `ownership.manage`. Changed only between full navigations.
+let ownerFixtureGrants = "viewer";
 // "viewer" is the grant every earlier check runs with. The module checks sign in again with remediation work on the
 // primary site only ("remediation"), then as an identity administrator ("identity-admin").
 let fixtureGrantMode = "viewer";
 function fixtureGrants() {
+  if (ownerFixtureGrants !== "viewer" && fixtureGrantMode !== "viewer") throw new Error("Only one fixture grant mode is active at a time.");
+  if (ownerFixtureGrants === "administrator") return { administrator: true, global_permissions: ["inventory.read", "ownership.manage"], sites: [] };
+  if (ownerFixtureGrants === "reviewer") {
+    return { administrator: false, global_permissions: [],
+      sites: [{ site_id: site, name: "Fixture site", role: "reviewer", permissions: ["inventory.read", "ownership.manage"] },
+        { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }] };
+  }
   if (fixtureGrantMode === "viewer") {
     return { administrator: false, global_permissions: [], sites: [{ site_id: site, name: "Fixture site", role: "viewer", permissions: ["inventory.read"] },
       { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }] };
@@ -105,6 +124,172 @@ async function operatorFixture(request, path, response) {
   }
   if (path.endsWith("/logout")) return reply(204, undefined, { "Set-Cookie": cookie("__Host-oaw_session", "", "; Max-Age=0") });
   return reply(404, { detail: "Unknown fixture route" });
+}
+
+// Synthetic site-scoped asset ownership, shaped like the backend contract. The actor always comes from the session,
+// never the body; reads need `inventory.read` and changes `ownership.manage` on a site the session can see, and an
+// ungranted site is refused as not found. Only names, counts and header names are recorded.
+const fixtureOperators = {
+  me: { operator_id: `opr_${"4".repeat(32)}`, display_name: "Fixture operator" },
+  responder: { operator_id: `opr_${"5".repeat(32)}`, display_name: "Fixture responder" },
+  peer: { operator_id: `opr_${"6".repeat(32)}`, display_name: "Fixture peer" },
+  admin: { operator_id: `opr_${"7".repeat(32)}`, display_name: "Fixture administrator" },
+};
+const ownedAsset = "fixture-owned-asset";
+const secondSiteAsset = "second-site-asset";
+const foreignSite = "another-fixture-site";
+const foreignAsset = "other-site-asset";
+const ownerRequests = [];
+const ownerReceipts = new Map();
+let ownerRecords = new Map();
+let ownerSequence = 0;
+let ownerEventSequence = 0;
+let ownerFailNextWrite = false;
+let ownerForeignAnswer = false;
+// When set, the list answer stays on the requested site but carries one extra link that breaks a requested filter:
+// another owner, another asset, another role, or a removed link while removed links were not requested.
+let ownerListStray = null;
+const ownerCandidates = {
+  [site]: [{ ...fixtureOperators.responder, site_role: "responder" }, { ...fixtureOperators.peer, site_role: "viewer" }],
+  [secondSite]: [{ ...fixtureOperators.peer, site_role: "viewer" }],
+  [foreignSite]: [{ ...fixtureOperators.responder, site_role: "reviewer" }],
+};
+const ownerKey = (siteId, assetId) => `${siteId}\n${assetId}`;
+const ownerId = prefix => `${prefix}_${String(++ownerSequence).padStart(32, "0")}`;
+function ownerEvent(record, link, action, actor, actorRole, previousRole = null) {
+  record.revision += 1;
+  record.events.unshift({ event_id: ++ownerEventSequence, site_id: link.site_id, asset_id: link.asset_id, link_id: link.link_id,
+    revision: record.revision, action, role: link.role, previous_role: previousRole, reason: link.reason, owner: link.owner, actor,
+    actor_role: actorRole, occurred_at: new Date().toISOString() });
+}
+function ownerAssign(record, siteId, assetId, owner, role, reason, actor, actorRole) {
+  const link = { link_id: ownerId("aol"), site_id: siteId, asset_id: assetId, role, state: "active", eligibility: "eligible", source: "operator",
+    reason, owner, assigned_by: actor, assigned_at: new Date().toISOString(), removed_by: null, removed_at: null };
+  record.links.push(link);
+  ownerEvent(record, link, "assigned", actor, actorRole);
+}
+function resetOwnerFixture() {
+  ownerRecords = new Map([[site, ownedAsset], [secondSite, secondSiteAsset], [foreignSite, foreignAsset]]
+    .map(([siteId, assetId]) => [ownerKey(siteId, assetId), { site_id: siteId, asset_id: assetId, revision: 0, links: [], events: [] }]));
+  ownerAssign(ownerRecords.get(ownerKey(site, ownedAsset)), site, ownedAsset, fixtureOperators.responder, "responsible",
+    "Synthetic seed owner", fixtureOperators.admin, "administrator");
+  ownerAssign(ownerRecords.get(ownerKey(secondSite, secondSiteAsset)), secondSite, secondSiteAsset, fixtureOperators.peer, "accountable",
+    "Synthetic second-site owner", fixtureOperators.admin, "administrator");
+  ownerReceipts.clear();
+  ownerRequests.length = 0;
+  ownerFailNextWrite = false;
+  ownerForeignAnswer = false;
+  ownerListStray = null;
+}
+// A change made by someone else while the page is open: the page's expected revision becomes stale.
+function ownerExternalRoleChange() {
+  const record = ownerRecords.get(ownerKey(site, ownedAsset));
+  const link = record.links.find(item => item.owner.operator_id === fixtureOperators.responder.operator_id);
+  const previous = link.role;
+  link.role = "stakeholder";
+  ownerEvent(record, link, "role_changed", fixtureOperators.admin, "administrator", previous);
+}
+function ownerDetail(record) {
+  const owners = record.links.map(link => ({ ...link }));
+  const responsibility = !owners.length ? "unowned" : owners.some(link => link.role === "accountable") ? "accountable" : "no_accountable";
+  return { site_id: record.site_id, asset_id: record.asset_id, revision: record.revision, responsibility, owners };
+}
+
+async function ownerFixture(request, siteId, operation, query, response) {
+  const reply = (status, body) => {
+    response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    response.end(JSON.stringify(body));
+  };
+  const chunks = request.method === "POST" ? await Array.fromAsync(request) : [];
+  let body;
+  try { body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined; } catch { body = null; }
+  const header = name => request.headers[name];
+  ownerRequests.push({ method: request.method, site: siteId, operation, query: Object.fromEntries(query),
+    cookieNames: (header("cookie") ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+    extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-forwarded-for"].filter(name => Object.hasOwn(request.headers, name)),
+    csrf: header("x-openassetwatch-csrf") === "session-csrf-fixture", origin: header("origin") === origin,
+    idempotencyKey: header("idempotency-key"), bodyKeys: body && typeof body === "object" ? Object.keys(body).sort() : [] });
+  if (header("cookie") !== "__Host-oaw_session=operator-fixture" || fixtureSessionRevoked || operatorFixtureExpired) {
+    return reply(401, { code: operatorFixtureExpired ? "session_expired" : "authentication_required" });
+  }
+  const grants = fixtureGrants();
+  const grant = grants.sites.find(entry => entry.site_id === siteId);
+  const known = Object.hasOwn(ownerCandidates, siteId);
+  if (!known || (!grants.administrator && !grant)) return reply(404, { detail: "site not found" });
+  const can = permission => grants.administrator ? grants.global_permissions.includes(permission) : grant.permissions.includes(permission);
+  const actorRole = grants.administrator ? "administrator" : grant.role;
+  if (request.method === "GET") {
+    if (!can("inventory.read")) return reply(403, { code: "permission_denied" });
+    const records = [...ownerRecords.values()].filter(record => record.site_id === siteId);
+    const asset = query.get("asset_id");
+    if (operation === "candidates") return reply(200, { site_id: siteId, items: ownerCandidates[siteId] });
+    if (operation === "") {
+      if (ownerForeignAnswer) return reply(200, { site_id: foreignSite, items: [], total: 0, limit: 100, offset: 0 });
+      const items = records.flatMap(record => record.links).filter(link => (!asset || link.asset_id === asset)
+        && (!query.has("owner_id") || link.owner.operator_id === query.get("owner_id")) && (!query.has("role") || link.role === query.get("role")));
+      if (ownerListStray) {
+        const filteredOwner = Object.values(fixtureOperators).find(operator => operator.operator_id === query.get("owner_id"));
+        const filteredRole = query.get("role") ?? "informed";
+        const stray = { link_id: ownerId("aol"), site_id: siteId, asset_id: asset || ownedAsset, role: filteredRole, state: "active",
+          eligibility: "eligible", source: "operator", reason: "Synthetic stray link", owner: { ...(filteredOwner ?? fixtureOperators.peer) },
+          assigned_by: { ...fixtureOperators.admin }, assigned_at: new Date().toISOString(), removed_by: null, removed_at: null };
+        if (ownerListStray === "owner") stray.owner = { ...(filteredOwner === fixtureOperators.responder ? fixtureOperators.peer : fixtureOperators.responder) };
+        if (ownerListStray === "asset") stray.asset_id = "fixture-unrequested-asset";
+        if (ownerListStray === "role") stray.role = filteredRole === "responsible" ? "informed" : "responsible";
+        if (ownerListStray === "removed") Object.assign(stray, { state: "removed", removed_by: { ...fixtureOperators.admin }, removed_at: new Date().toISOString() });
+        items.push(stray);
+      }
+      return reply(200, { site_id: siteId, items, total: items.length, limit: 100, offset: 0 });
+    }
+    const record = ownerRecords.get(ownerKey(siteId, asset));
+    if (!record) return reply(404, { detail: "asset not found" });
+    if (operation === "asset") return reply(200, ownerDetail(record));
+    if (operation === "history") return reply(200, { site_id: siteId, asset_id: asset, items: record.events, total: record.events.length, limit: 50, offset: 0 });
+    return reply(404, { detail: "Unknown fixture route" });
+  }
+  if (request.method !== "POST") return reply(405, { detail: "method not allowed" });
+  if (header("origin") !== origin || header("x-openassetwatch-csrf") !== "session-csrf-fixture") return reply(403, { code: "csrf_failed" });
+  if (!can("ownership.manage")) return reply(403, { code: "permission_denied" });
+  const key = header("idempotency-key");
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(key ?? "")) return reply(400, { code: "idempotency_key_required" });
+  const receipt = ownerReceipts.get(key);
+  if (receipt) return reply(200, { replayed: true, asset: receipt });
+  const [linkId, action] = operation === "assign" ? [undefined, "assign"] : operation.split("/");
+  const fields = { assign: ["asset_id", "expected_revision", "owner_id", "reason", "role"], role: ["expected_revision", "reason", "role"],
+    remove: ["expected_revision", "reason"] }[action];
+  if (!fields || !body || JSON.stringify(Object.keys(body).sort()) !== JSON.stringify(fields)) return reply(422, { detail: "invalid request" });
+  const record = action === "assign" ? ownerRecords.get(ownerKey(siteId, body.asset_id))
+    : [...ownerRecords.values()].find(item => item.site_id === siteId && item.links.some(link => link.link_id === linkId));
+  if (!record) return reply(404, { detail: "not found" });
+  if (body.expected_revision !== record.revision) return reply(409, { code: "revision_conflict" });
+  const actor = fixtureOperators.me;
+  if (action === "assign") {
+    const owner = ownerCandidates[siteId].find(candidate => candidate.operator_id === body.owner_id);
+    if (!owner) return reply(409, { code: "owner_ineligible" });
+    if (record.links.some(link => link.owner.operator_id === owner.operator_id)) return reply(409, { code: "owner_already_assigned" });
+    if (body.role === "accountable" && record.links.some(link => link.role === "accountable")) return reply(409, { code: "accountable_taken" });
+    ownerAssign(record, siteId, record.asset_id, { operator_id: owner.operator_id, display_name: owner.display_name }, body.role, body.reason, actor, actorRole);
+  } else {
+    const link = record.links.find(item => item.link_id === linkId);
+    if (action === "role") {
+      if (link.role === body.role) return reply(409, { code: "no_change" });
+      const previous = link.role;
+      link.role = body.role;
+      link.reason = body.reason;
+      ownerEvent(record, link, "role_changed", actor, actorRole, previous);
+    } else {
+      record.links = record.links.filter(item => item !== link);
+      ownerEvent(record, { ...link, reason: body.reason }, "removed", actor, actorRole);
+    }
+  }
+  const detail = ownerDetail(record);
+  ownerReceipts.set(key, detail);
+  // The change is applied and its receipt kept; only the answer is lost, as after a dropped connection.
+  if (ownerFailNextWrite) {
+    ownerFailNextWrite = false;
+    return reply(502, { detail: "fixture answer lost" });
+  }
+  return reply(200, { replayed: false, asset: detail });
 }
 
 // Synthetic stand-ins for the duplicate review, retest queue and notification backends. They apply the backend's own
@@ -256,6 +441,12 @@ async function startFixtureApi() {
       void operatorFixture(request, path, response).catch(() => { response.writeHead(502); response.end(); });
       return;
     }
+    const owners = /^\/api\/v1\/sites\/([^/]+)\/asset-owners(?:\/(.+))?$/.exec(path);
+    if (owners) {
+      void ownerFixture(request, decodeURIComponent(owners[1]), owners[2] ?? "", searchParams, response)
+        .catch(() => { response.writeHead(502); response.end(); });
+      return;
+    }
     if (/^\/api\/v1\/(sites\/[^/]+\/(asset-duplicates|remediation\/retests|remediation-notifications)(\/|$)|findings\/fnd_[0-9a-f]{32}$)/.test(path)) {
       void moduleFixture(request, path, searchParams, response).catch(() => { response.writeHead(502); response.end(); });
       return;
@@ -305,6 +496,62 @@ async function startFixtureApi() {
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   return server;
+}
+
+// Reads the seed manifest and credentials from private files outside the repository; passwords are only ever typed
+// into the sign-in form, never printed.
+async function loadFSeed() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API ownership check never runs against fixtures.");
+  const configured = process.env.OAW_API_ORIGIN;
+  assert.ok(configured, "Set OAW_API_ORIGIN to the seeded loopback validation backend.");
+  const api = new URL(configured);
+  assert.ok(api.protocol === "http:" && ["127.0.0.1", "localhost"].includes(api.hostname) && api.port !== ""
+    && api.pathname === "/" && !api.search && !api.hash && !api.username && !api.password,
+  "OAW_API_ORIGIN must be an explicit loopback http origin; the real-API ownership check never targets a shared deployment.");
+  const portText = process.env.OAW_F_FRONTEND_PORT ?? "";
+  const port = Number(portText);
+  assert.ok(/^[1-9][0-9]{3,4}$/.test(portText) && port >= 1024 && port <= 65535 && portText !== api.port,
+    "Set OAW_F_FRONTEND_PORT to the loopback frontend port the seeded backend trusts.");
+  const repository = resolve(frontend, "..");
+  const files = {};
+  for (const [label, variable] of [["manifest", "OAW_F_SEED_MANIFEST"], ["credentials", "OAW_F_CREDENTIALS"]]) {
+    const path = process.env[variable];
+    assert.ok(path && isAbsolute(path), `Set ${variable} to an absolute local file path.`);
+    const inside = relative(repository, resolve(path));
+    assert.ok(inside.startsWith("..") || isAbsolute(inside), `${variable} must be outside the repository.`);
+    const info = await stat(path);
+    assert.ok(info.isFile(), `${variable} must name a regular file.`);
+    if (process.platform !== "win32") assert.equal(info.mode & 0o077, 0, `${variable} must be readable by its owner only.`);
+    files[label] = path;
+  }
+  const manifest = JSON.parse(await readFile(files.manifest, "utf8"));
+  assert.equal(manifest.contract, "oaw.f-browser-seed.v1");
+  assert.equal(manifest.synthetic, true);
+  const sites = { primary: "f-browser-a", foreign: "f-browser-b" };
+  assert.deepEqual(manifest.sites, sites, "Only the synthetic seeded sites are accepted.");
+  assert.deepEqual(Object.keys(manifest.assets).sort(), ["foreign", "open", "owned", "replay", "second"]);
+  for (const [name, entry] of Object.entries(manifest.assets)) {
+    assert.deepEqual(entry, { asset_id: `f-asset-${name}`, site_id: name === "foreign" ? sites.foreign : sites.primary }, `Synthetic asset ${name}.`);
+  }
+  assert.deepEqual(manifest.revisions, { owned: 2, second: 1, open: 0, replay: 0, foreign: 1 });
+  assert.deepEqual(manifest.links.map(link => [link.asset_id, link.owner, link.role, link.actor]),
+    [["f-asset-owned", "responder", "responsible", "reviewer"], ["f-asset-owned", "viewer", "informed", "reviewer"],
+      ["f-asset-second", "viewer", "accountable", "reviewer"], ["f-asset-foreign", "foreign", "accountable", "administrator"]]);
+  assert.ok(manifest.links.every(link => /^aol_[0-9a-f]{32}$/.test(link.link_id)));
+  const credentials = JSON.parse(await readFile(files.credentials, "utf8"));
+  assert.deepEqual(Object.keys(credentials).sort(), ["administrator", "responder", "reviewer", "viewer"]);
+  for (const role of ["administrator", "reviewer", "responder", "viewer", "foreign"]) {
+    const account = manifest.operators[role];
+    assert.ok(/^opr_[0-9a-f]{32}$/.test(account?.operator_id ?? ""), `The seed names the ${role} account.`);
+    if (role !== "administrator") {
+      assert.deepEqual([account.site_id, account.role], role === "foreign" ? [sites.foreign, "reviewer"] : [sites.primary, role]);
+    }
+    if (role !== "foreign") {
+      assert.ok(credentials[role]?.username === account.username && typeof credentials[role].password === "string"
+        && credentials[role].password.length > 0, `The credentials name the seeded ${role} account.`);
+    }
+  }
+  return { api: api.origin, port, manifest, credentials };
 }
 
 // Reads the My Work seed manifest and credentials; passwords are only ever typed into the sign-in form, never printed.
@@ -412,6 +659,8 @@ const tempRoot = await realpath(tmpdir());
 const profile = await mkdtemp(join(tempRoot, "oaw-workspace-browser-"));
 const failures = [];
 const unexpectedBrowserRequests = [];
+const ownerBridgeBrowserRequests = [];
+const ownerBridgeBrowserResponses = [];
 let chrome, next, ws, fixtureApi;
 try {
   if (useFixtures) fixtureApi = await startFixtureApi();
@@ -460,6 +709,7 @@ try {
   let nextId = 0;
   const pending = new Map();
   const fixtureQueries = [];
+  // Every request paused for interception is counted; the real-API ownership check requires zero.
   let interceptedRequests = 0;
   let savedViewFixtureActive = false;
   let bridgeCatalogActive = false;
@@ -476,10 +726,21 @@ try {
       failures.push(message.method);
     } else if (message.method === "Network.requestWillBeSent") {
       const request = message.params.request;
+      if (request.url.startsWith(origin) && new URL(request.url).pathname === "/asset-owners/bridge") {
+        ownerBridgeBrowserRequests.push({ method: request.method, headers: Object.keys(request.headers).map(name => name.toLowerCase()).sort(),
+          view: new URL(request.url).searchParams.get("view"), site: new URL(request.url).searchParams.get("site_id") });
+      }
       const approvedFixturePost = request.method === "POST" && /^\/api\/operator\/(login|password|logout)$/.test(new URL(request.url).pathname);
       if (request.url.startsWith(origin) && request.url.includes("/api/") &&
         ((request.method !== "GET" && !approvedFixturePost) || Object.keys(request.headers).some(key => /^(authorization|x-openassetwatch-.*token)$/i.test(key)))) {
         unexpectedBrowserRequests.push(request.method);
+      }
+    } else if (message.method === "Network.responseReceived") {
+      const { response } = message.params;
+      if (response.url.startsWith(origin) && new URL(response.url).pathname === "/asset-owners/bridge") {
+        const headers = Object.fromEntries(Object.entries(response.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+        ownerBridgeBrowserResponses.push({ status: response.status, cacheControl: headers["cache-control"] ?? "", nosniff: headers["x-content-type-options"],
+          cached: Boolean(response.fromDiskCache || response.fromPrefetchCache || response.fromServiceWorker) });
       }
     } else if (message.method === "Fetch.requestPaused") {
       interceptedRequests += 1;
@@ -981,6 +1242,320 @@ try {
       }
     }
     if (useFixtures) {
+      // Asset ownership through the real page, bridge and entry gate. The backend fixture authorizes every read and
+      // change; the page only explains what the session's grant allows.
+      resetOwnerFixture();
+      ownerBridgeBrowserRequests.length = 0;
+      const owners = 'main[aria-label="Asset owners"]';
+      const assetSection = `${owners} section[aria-label^="Owners of"]`;
+      const addForm = `${assetSection} > form`;
+      const route = () => evaluate("location.pathname + location.search");
+      const ownersRoute = (siteId, asset) => `/asset-owners?${new URLSearchParams(asset ? { site: siteId, asset_id: asset } : { site: siteId })}`;
+      const element = selector => `document.querySelector(${JSON.stringify(selector)})`;
+      const rowOf = owner => `[...document.querySelectorAll(${JSON.stringify(`${assetSection} tbody tr`)})].find(row => row.cells[0].textContent === ${JSON.stringify(owner)})`;
+      const ownersText = () => evaluate(`${element(owners)}?.textContent ?? ""`);
+      const ownersStatus = text => waitFor(() => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${owners} [role=status]`)})]
+        .some(node => node.textContent === ${JSON.stringify(text)})`), text);
+      const ownerRows = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${assetSection} tbody tr`)})]
+        .map(row => [row.cells[0].textContent, row.cells[1].textContent])`);
+      const rowsShown = (expected, label) => waitFor(async () => JSON.stringify(await ownerRows()) === JSON.stringify(expected), label);
+      const buttonTexts = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${owners} button`)})].map(button => button.textContent)`);
+      const setSelect = async (select, value) => {
+        await waitFor(() => evaluate(`Boolean(${select})`), `${value} option`);
+        await evaluate(`(() => {
+          const select = ${select};
+          Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, ${JSON.stringify(value)});
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        })()`);
+      };
+      const typeInto = async (input, text) => {
+        await waitFor(() => evaluate(`Boolean(${input})`), "reason field");
+        await evaluate(`${input}.focus()`);
+        await call("Input.insertText", { text });
+      };
+      // Activates, by keyboard, the enabled button with exactly this text inside the given element.
+      const press = async (root, text) => {
+        const button = `[...((${root})?.querySelectorAll("button") ?? [])].find(button => button.textContent === ${JSON.stringify(text)} && !button.disabled)`;
+        await waitFor(() => evaluate(`Boolean(${button})`), `${text} button`);
+        await evaluate(`${button}.focus()`);
+        await key("Enter", 13);
+      };
+      let forgedCount = 0;
+      const bridgeCall = async (method, target, payload) => (await call("Runtime.evaluate", { expression: `fetch(${JSON.stringify(target)}, ${method === "GET"
+        ? "{ cache: \"no-store\" }"
+        : `{ method: "POST", headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": "session-csrf-fixture",
+          "Idempotency-Key": "aok-browser-forged-${++forgedCount}-0000" }, body: ${JSON.stringify(JSON.stringify(payload))} }`})
+        .then(async reply => [reply.status, (await reply.json()).code ?? null])`, awaitPromise: true, returnByValue: true })).result.value;
+      const writes = () => ownerRequests.filter(entry => entry.method === "POST");
+      const revisionOf = (siteId, asset) => ownerRecords.get(ownerKey(siteId, asset)).revision;
+      const signInAt = async (target, label) => {
+        await waitFor(atEntry, `standalone entry ${label}`);
+        await assertNoShell(label);
+        assert.equal(await evaluate(`Boolean(${element(owners)})`), false, `No ownership markup renders ${label}.`);
+        assert.equal(await route(), target, `The entry keeps the requested ownership route ${label}.`);
+        await entryFill("username", "fixture-operator");
+        await entryFill("password", fixturePassword);
+        await activate(entrySubmit);
+        await waitFor(async () => !await atEntry() && await route() === target && await evaluate(`Boolean(${element(owners)})`), `ownership route after sign-in ${label}`);
+      };
+      try {
+        // Navigation: Inventory lists Asset owners, keeping only the selected site.
+        await call("Page.navigate", { url: `${origin}/?${scope}` });
+        const ownerSections = width === 390 ? ".workspace-navigation-drawer" : ".workspace-navigation-desktop";
+        if (width === 390) await activate('button[aria-label="Open navigation"]');
+        await activate(`${ownerSections} button[title="Inventory"]`);
+        const ownersLink = `${ownerSections} a[title="Asset owners"]`;
+        await waitFor(() => evaluate(`Boolean(${element(ownersLink)}?.getClientRects().length)`), "Asset owners navigation link");
+        assert.equal(await evaluate(`${element(ownersLink)}.getAttribute("href")`), ownersRoute(site), "The ownership link keeps only the selected site.");
+        await activate(ownersLink);
+        await waitFor(async () => await route() === ownersRoute(site) && await evaluate(`${element(`${owners} h2`)}?.textContent === "Asset owners"`),
+          "Asset owners page from navigation");
+
+        // Viewer: the site's owner links only, read-only, with no candidate list requested.
+        await waitFor(() => evaluate(`Boolean(${element(`${owners} table a`)})`), "site owner links");
+        assert.deepEqual(await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${owners} tbody tr`)})].map(row => [...row.cells].map(cell => cell.textContent))`),
+          [[ownedAsset, "Fixture responder", "responsible", "Has site access"]]);
+        assert.equal((await ownersText()).includes(secondSiteAsset), false, "Another site's owner links never appear.");
+        const listed = ownerRequests.at(-1);
+        assert.deepEqual([listed.method, listed.site, listed.operation, listed.query], ["GET", site, "", { limit: "100" }]);
+        await activate(`${owners} table a[href=${JSON.stringify(ownersRoute(site, ownedAsset))}]`);
+        await rowsShown([["Fixture responder", "responsible"]], "viewer asset owners");
+        assert.equal(await route(), ownersRoute(site, ownedAsset));
+        assert.ok((await ownersText()).includes("Owners are assigned, but no one is accountable."));
+        assert.ok((await ownersText()).includes("Your access is read-only for ownership on this site."));
+        assert.ok((await ownersText()).includes("Fixture responder as responsible by Fixture administrator (administrator)"), "History names the recorded actor.");
+        assert.deepEqual(await buttonTexts(), [], "A viewer sees no ownership controls.");
+        assert.equal(await evaluate(`Boolean(${element(addForm)})`), false);
+        assert.equal(ownerRequests.some(entry => entry.operation === "candidates"), false, "A viewer never requests the candidate list.");
+        // The backend refuses a viewer's change even when the page is bypassed; a body naming an actor never leaves the bridge.
+        const assign = { action: "assign", site_id: site, asset_id: ownedAsset, owner_id: fixtureOperators.peer.operator_id, role: "informed",
+          reason: "Synthetic forged change", expected_revision: revisionOf(site, ownedAsset) };
+        assert.deepEqual(await bridgeCall("POST", "/asset-owners/bridge", assign), [403, "permission_denied"]);
+        const beforeActor = ownerRequests.length;
+        assert.deepEqual(await bridgeCall("POST", "/asset-owners/bridge", { ...assign, actor: fixtureOperators.admin.operator_id }), [400, null]);
+        assert.equal(ownerRequests.length, beforeActor, "A request carrying an actor is refused before the backend.");
+        assert.deepEqual(await bridgeCall("GET", `/asset-owners/bridge?${new URLSearchParams({ view: "list", site_id: foreignSite })}`), [404, null]);
+        assert.equal(revisionOf(site, ownedAsset), 1, "No refused request changed the owners.");
+
+        // List filters are enforced on the rows returned, not only on the request: a same-site answer carrying a link
+        // outside the requested owner, asset or role, or a removed link when only active links were asked for, is never
+        // shown, and the rows shown for the previous filter are withdrawn.
+        const listTable = `${owners} section[aria-label="Owner links on this site"] table`;
+        const listRows = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${listTable} tbody tr`)})].map(row => [...row.cells].map(cell => cell.textContent))`);
+        const listRowsShown = (expected, label) => waitFor(async () => JSON.stringify(await listRows()) === JSON.stringify(expected), label);
+        const listSelect = element(`${owners} section[aria-label="Owner links on this site"] select`);
+        const listCheckbox = element(`${owners} section[aria-label="Owner links on this site"] input[type=checkbox]`);
+        const bridgeList = async params => (await call("Runtime.evaluate", { expression: `fetch(${JSON.stringify(`/asset-owners/bridge?${new URLSearchParams({ view: "list", site_id: site, ...params })}`)}, { cache: "no-store" })
+          .then(async reply => [reply.status, reply.headers.get("cache-control"), await reply.json()])`, awaitPromise: true, returnByValue: true })).result.value;
+        const unavailableShown = async label => {
+          await ownersStatus("Asset ownership is unavailable. Try again.");
+          assert.equal(await evaluate(`Boolean(${element(listTable)})`), false, `No owner links remain shown ${label}.`);
+        };
+        const viewerWrites = writes().length;
+        await call("Page.navigate", { url: origin + ownersRoute(site) });
+        await listRowsShown([[ownedAsset, "Fixture responder", "responsible", "Has site access"]], "unfiltered list before stray answers");
+        // Role filter: the matching answer is shown, then an answer with another role is refused and the rows withdrawn.
+        await setSelect(listSelect, "responsible");
+        await listRowsShown([[ownedAsset, "Fixture responder", "responsible", "Has site access"]], "role-filtered list");
+        assert.deepEqual(ownerRequests.at(-1).query, { role: "responsible", limit: "100" }, "The role filter reaches the backend; removed links are not asked for.");
+        ownerListStray = "role";
+        await setSelect(listSelect, "accountable");
+        await unavailableShown("after a stray role");
+        assert.deepEqual(ownerRequests.at(-1).query, { role: "accountable", limit: "100" });
+        // Owner filter: an answer naming another owner is refused.
+        ownerListStray = null;
+        await setSelect(listSelect, "");
+        await listRowsShown([[ownedAsset, "Fixture responder", "responsible", "Has site access"]], "list with any role again");
+        ownerListStray = "owner";
+        await evaluate(`${listCheckbox}.click()`);
+        await waitFor(async () => JSON.stringify(ownerRequests.at(-1).query) === JSON.stringify({ owner_id: fixtureOperators.me.operator_id, limit: "100" }), "owner-filtered read");
+        await unavailableShown("after a stray owner");
+        // Default active-only: a removed link in the answer is refused by the page.
+        ownerListStray = "removed";
+        await call("Page.navigate", { url: origin + ownersRoute(site) });
+        await unavailableShown("after a removed link without include_removed");
+        assert.deepEqual(ownerRequests.at(-1).query, { limit: "100" });
+        // The bridge enforces the same filters itself, answering 502 without the stray rows, and never caches.
+        for (const [stray, params] of [["role", { role: "accountable" }], ["owner", { owner_id: fixtureOperators.me.operator_id }],
+          ["asset", { asset_id: ownedAsset }], ["removed", {}], ["removed", { include_removed: "false" }]]) {
+          ownerListStray = stray;
+          const [status, cache, body] = await bridgeList(params);
+          assert.deepEqual([status, cache, body], [502, "no-store", { detail: "Asset ownership is unavailable", code: "ownership_unavailable" }], `Bridge refuses a stray ${stray} link.`);
+        }
+        // Removed links are accepted only when explicitly asked for, and the request says so upstream.
+        ownerListStray = "removed";
+        const [removedStatus, removedCache, removedBody] = await bridgeList({ include_removed: "true" });
+        assert.deepEqual([removedStatus, removedCache], [200, "no-store"]);
+        assert.deepEqual(ownerRequests.at(-1).query, { include_removed: "true", limit: "100" });
+        assert.deepEqual(removedBody.items.map(link => [link.asset_id, link.state]), [[ownedAsset, "active"], [ownedAsset, "removed"]]);
+        // The normal answer for each filter is shown again, through the bridge and the page.
+        ownerListStray = null;
+        for (const params of [{ role: "responsible" }, { owner_id: fixtureOperators.responder.operator_id }, { asset_id: ownedAsset }, {}]) {
+          const [status, cache, body] = await bridgeList(params);
+          assert.deepEqual([status, cache, body.items.map(link => [link.asset_id, link.owner.operator_id, link.role, link.state])],
+            [200, "no-store", [[ownedAsset, fixtureOperators.responder.operator_id, "responsible", "active"]]], `Normal list for ${JSON.stringify(params)}.`);
+        }
+        await call("Page.navigate", { url: origin + ownersRoute(site) });
+        await listRowsShown([[ownedAsset, "Fixture responder", "responsible", "Has site access"]], "unfiltered list after stray answers");
+        await setSelect(listSelect, "accountable");
+        await waitFor(() => evaluate(`${element(`${owners} section[aria-label="Owner links on this site"] p.muted`)}?.textContent === "No matching owner links on this site."`), "empty accountable list");
+        assert.equal(writes().length, viewerWrites, "Filtering the list as a viewer sends no ownership change.");
+
+        // Expiry while the page is open: the next read explains it, and the entry returns to the exact route.
+        await call("Page.navigate", { url: origin + ownersRoute(site) });
+        await waitFor(() => evaluate(`Boolean(${element(`${owners} table a`)})`), "site owner links before expiry");
+        operatorFixtureExpired = true;
+        await evaluate(`${element(`${owners} input[type=checkbox]`)}.click()`);
+        await ownersStatus("Your operator session expired. Sign in again.");
+        assert.equal(await evaluate(`Boolean(${element(`${owners} table`)})`), false, "An expired read shows no owner links.");
+        assert.deepEqual(ownerRequests.at(-1).query, { owner_id: fixtureOperators.me.operator_id, limit: "100" });
+        let count = ownerRequests.length;
+        await call("Page.navigate", { url: origin + ownersRoute(site, ownedAsset) });
+        await waitFor(() => evaluate('document.querySelector("main.operator-entry [role=status]")?.textContent.includes("Your operator session expired.") ?? false'),
+          "expired session at an ownership link");
+        assert.equal(ownerRequests.length, count, "An expired session starts no ownership read.");
+        await signInAt(ownersRoute(site, ownedAsset), "after ownership expiry");
+        await rowsShown([["Fixture responder", "responsible"]], "owners after signing in again");
+
+        // Reviewer on the site: assign, a stale revision, a changed role and a safely retried removal.
+        ownerFixtureGrants = "reviewer";
+        // A reviewer filtering the site list reads only; a stray answer is refused the same way and nothing is cached.
+        const reviewerWrites = writes().length;
+        await call("Page.navigate", { url: origin + ownersRoute(site) });
+        await listRowsShown([[ownedAsset, "Fixture responder", "responsible", "Has site access"]], "reviewer site list");
+        ownerListStray = "role";
+        await setSelect(listSelect, "responsible");
+        await unavailableShown("for a reviewer after a stray role");
+        ownerListStray = null;
+        await setSelect(listSelect, "");
+        await listRowsShown([[ownedAsset, "Fixture responder", "responsible", "Has site access"]], "reviewer site list after a stray role");
+        assert.deepEqual((await bridgeList({ role: "responsible" })).slice(0, 2), [200, "no-store"]);
+        assert.equal(writes().length, reviewerWrites, "Filtering the list as a reviewer sends no ownership change.");
+        await call("Page.navigate", { url: origin + ownersRoute(site, ownedAsset) });
+        await rowsShown([["Fixture responder", "responsible"]], "reviewer asset owners");
+        await waitFor(() => evaluate(`${element(`${addForm} select`)}?.options.length === 2`), "eligible candidates");
+        assert.deepEqual(await evaluate(`[...${element(`${addForm} select`)}.options].map(option => option.textContent)`),
+          ["Choose an operator with access to this site", "Fixture peer (viewer)"], "An existing owner is not offered again.");
+        assert.ok(ownerRequests.some(entry => entry.operation === "candidates" && entry.site === site));
+        await setSelect(element(`${addForm} label:nth-of-type(1) select`), fixtureOperators.peer.operator_id);
+        await setSelect(element(`${addForm} label:nth-of-type(2) select`), "accountable");
+        await typeInto(element(`${addForm} input`), "Synthetic accountable owner");
+        await press(element(addForm), "Add owner");
+        await ownersStatus("Owners saved.");
+        await rowsShown([["Fixture responder", "responsible"], ["Fixture peer", "accountable"]], "assigned accountable owner");
+        assert.ok((await ownersText()).includes("An accountable owner is assigned."));
+        assert.ok((await ownersText()).includes("Fixture peer as accountable by Fixture operator (reviewer)"), "The actor is the signed-in reviewer.");
+        assert.ok((await ownersText()).includes("Every operator with access to this site already owns this asset."));
+        const assigned = writes().at(-1);
+        assert.deepEqual({ ...assigned, idempotencyKey: undefined }, { method: "POST", site, operation: "assign", query: {},
+          cookieNames: ["__Host-oaw_session"], extraHeaders: [], csrf: true, origin: true, idempotencyKey: undefined,
+          bodyKeys: ["asset_id", "expected_revision", "owner_id", "reason", "role"] });
+        assert.match(assigned.idempotencyKey, /^aok-[0-9a-f-]{36}$/);
+        await capture("asset-owners", width);
+
+        ownerExternalRoleChange();
+        await press(rowOf("Fixture peer"), "Change role");
+        await setSelect(`${rowOf("Fixture peer")}?.querySelector("select")`, "responsible");
+        await typeInto(`${rowOf("Fixture peer")}?.querySelector("input")`, "Synthetic role change");
+        await press(rowOf("Fixture peer"), "Confirm role change");
+        await ownersStatus("The owners changed since you loaded them. The current owners are shown; review them and try again.");
+        await rowsShown([["Fixture responder", "stakeholder"], ["Fixture peer", "accountable"]], "current owners after a stale revision");
+        const stale = writes().at(-1);
+        await press(rowOf("Fixture peer"), "Confirm role change");
+        await ownersStatus("Owners saved.");
+        await rowsShown([["Fixture responder", "stakeholder"], ["Fixture peer", "responsible"]], "changed role");
+        assert.notEqual(writes().at(-1).idempotencyKey, stale.idempotencyKey, "A change against a new revision is a new intent.");
+        assert.match(writes().at(-1).operation, /^aol_[0-9]{32}\/role$/);
+
+        // A lost answer: the change was applied, and pressing the same button again replays its receipt.
+        ownerFailNextWrite = true;
+        await press(rowOf("Fixture peer"), "Remove");
+        await typeInto(`${rowOf("Fixture peer")}?.querySelector("input")`, "Synthetic removal");
+        await press(rowOf("Fixture peer"), "Confirm removal");
+        await ownersStatus("Asset ownership is unavailable. Try again.");
+        const lost = writes().at(-1);
+        await press(rowOf("Fixture peer"), "Confirm removal");
+        await ownersStatus("Owners saved.");
+        await rowsShown([["Fixture responder", "stakeholder"]], "removed owner");
+        assert.equal(writes().at(-1).idempotencyKey, lost.idempotencyKey, "Retrying an unknown outcome reuses its key.");
+        assert.equal(ownerRecords.get(ownerKey(site, ownedAsset)).events.filter(event => event.action === "removed").length, 1,
+          "The retried removal was applied once.");
+
+        // Reviewer on a site granted only as viewer: read-only, and the backend refuses a bypassing change.
+        await call("Page.navigate", { url: origin + ownersRoute(secondSite, secondSiteAsset) });
+        await rowsShown([["Fixture peer", "accountable"]], "second-site owners");
+        assert.ok((await ownersText()).includes("Your access is read-only for ownership on this site."));
+        assert.deepEqual(await buttonTexts(), []);
+        assert.equal(ownerRequests.some(entry => entry.operation === "candidates" && entry.site === secondSite), false);
+        assert.deepEqual(await bridgeCall("POST", "/asset-owners/bridge", { action: "assign", site_id: secondSite, asset_id: secondSiteAsset,
+          owner_id: fixtureOperators.peer.operator_id, role: "informed", reason: "Synthetic cross-grant change", expected_revision: 1 }), [403, "permission_denied"]);
+        assert.equal(revisionOf(secondSite, secondSiteAsset), 1);
+
+        // An ungranted site or a non-canonical link never renders: the gate falls back to Overview without a read.
+        count = ownerRequests.length;
+        for (const target of [ownersRoute(foreignSite, foreignAsset), `/asset-owners?${new URLSearchParams({ asset_id: ownedAsset, site })}`]) {
+          await call("Page.navigate", { url: origin + target });
+          await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), `Overview fallback for ${target}`);
+          assert.equal(await evaluate(`Boolean(${element(owners)})`), false);
+        }
+        assert.equal(ownerRequests.length, count, "No ownership read starts for an ungranted site or non-canonical link.");
+        assert.deepEqual(await bridgeCall("GET", `/asset-owners/bridge?${new URLSearchParams({ view: "asset", site_id: foreignSite, asset_id: foreignAsset })}`), [404, null]);
+
+        // An answer for another site is never shown.
+        ownerForeignAnswer = true;
+        await call("Page.navigate", { url: origin + ownersRoute(site) });
+        await ownersStatus("Asset ownership is unavailable. Try again.");
+        assert.equal(await evaluate(`Boolean(${element(`${owners} table`)})`), false);
+        ownerForeignAnswer = false;
+
+        // A reviewer's session expiring before a change: no change is sent and the owners are withdrawn.
+        await call("Page.navigate", { url: origin + ownersRoute(site, ownedAsset) });
+        await rowsShown([["Fixture responder", "stakeholder"]], "owners before a change after expiry");
+        await setSelect(element(`${addForm} label:nth-of-type(1) select`), fixtureOperators.peer.operator_id);
+        await typeInto(element(`${addForm} input`), "Synthetic change after expiry");
+        const writesBefore = writes().length;
+        operatorFixtureExpired = true;
+        await press(element(addForm), "Add owner");
+        await ownersStatus("Your session changed. Reload to check access before changing owners.");
+        assert.deepEqual(await ownerRows(), [], "Owners are withdrawn once the session changed.");
+        assert.equal(writes().length, writesBefore, "An expired session sends no ownership change.");
+        await call("Page.reload");
+        await signInAt(ownersRoute(site, ownedAsset), "after expiry before a change");
+        await rowsShown([["Fixture responder", "stakeholder"]], "reviewer owners after signing in again");
+        assert.equal(writes().length, writesBefore);
+
+        // Administrator: any known site, with changes recorded under the administrator's own role.
+        ownerFixtureGrants = "administrator";
+        await call("Page.navigate", { url: origin + ownersRoute(foreignSite, foreignAsset) });
+        await waitFor(async () => (await ownersText()).includes("No owners are assigned.") && await evaluate(`${element(`${addForm} select`)}?.options.length === 2`),
+          "administrator owners on another site");
+        await setSelect(element(`${addForm} label:nth-of-type(1) select`), fixtureOperators.responder.operator_id);
+        await setSelect(element(`${addForm} label:nth-of-type(2) select`), "accountable");
+        await typeInto(element(`${addForm} input`), "Synthetic administrator assignment");
+        await press(element(addForm), "Add owner");
+        await ownersStatus("Owners saved.");
+        await rowsShown([["Fixture responder", "accountable"]], "administrator assignment");
+        assert.ok((await ownersText()).includes("Fixture responder as accountable by Fixture operator (administrator)"));
+        assert.equal(writes().at(-1).site, foreignSite);
+
+        // Every ownership call carried only the session cookie; the browser sent CSRF and a key only with changes.
+        assert.ok(ownerRequests.every(entry => entry.extraHeaders.length === 0 && JSON.stringify(entry.cookieNames) === '["__Host-oaw_session"]'));
+        assert.ok(ownerRequests.every(entry => entry.method === "POST" ? entry.csrf && entry.origin : !entry.csrf));
+        assert.ok(ownerBridgeBrowserRequests.length > 0);
+        for (const request of ownerBridgeBrowserRequests) {
+          assert.equal(request.headers.some(name => name === "authorization" || /^x-openassetwatch-.*token$/.test(name)), false);
+          if (request.method === "POST") assert.ok(["content-type", "idempotency-key", "x-openassetwatch-csrf"].every(name => request.headers.includes(name)));
+          else assert.equal(request.headers.some(name => name === "idempotency-key" || name === "x-openassetwatch-csrf"), false);
+        }
+      } finally {
+        ownerFixtureGrants = "viewer";
+        operatorFixtureExpired = false;
+        ownerFailNextWrite = false;
+        ownerForeignAnswer = false;
+        ownerListStray = null;
+      }
+    }
+    if (useFixtures) {
       const views = ".workspace-saved-views";
       savedViewFixtureActive = true;
       const scopedInventory = `/workspaces/inventory?${new URLSearchParams({ site, range: "7d", asOf, tab: "software" })}`;
@@ -1080,6 +1655,312 @@ try {
       savedViewFixtureActive = false;
     }
     completed.push(width);
+  }
+  let fReceipt;
+  if (fSeed) {
+    // Real-API asset ownership acceptance: the seeded synthetic backend, a real session per role, and the real page,
+    // bridge and backend answers. Nothing is intercepted or fulfilled synthetically.
+    const { manifest, credentials } = fSeed;
+    const primary = manifest.sites.primary;
+    const foreign = manifest.sites.foreign;
+    const unknownSite = "f-browser-unknown";
+    const assetId = name => manifest.assets[name].asset_id;
+    const operatorId = role => manifest.operators[role].operator_id;
+    const nameOf = role => manifest.operators[role].display_name;
+    const foreignLink = manifest.links.at(-1).link_id;
+    const ownersRoute = (siteId, asset) => `/asset-owners?${new URLSearchParams(asset ? { site: siteId, asset_id: asset } : { site: siteId })}`;
+    const owners = 'main[aria-label="Asset owners"]';
+    const listSection = `${owners} section[aria-label="Owner links on this site"]`;
+    const assetSection = `${owners} section[aria-label^="Owners of"]`;
+    const addForm = `${assetSection} > form`;
+    const element = selector => `document.querySelector(${JSON.stringify(selector)})`;
+    const route = () => evaluate("location.pathname + location.search");
+    const sorted = rows => [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const inPage = async expression => {
+      const result = await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+      assert.ok(!result.exceptionDetails, "Browser request failed.");
+      return result.result.value;
+    };
+    // The page's own same-origin bridge, called as the page calls it: reads carry only the session cookie; writes add the
+    // session's CSRF token and an Idempotency-Key, and never an actor.
+    const bridgeRead = params => inPage(`fetch(${JSON.stringify(`/asset-owners/bridge?${new URLSearchParams(params)}`)}, { cache: "no-store", redirect: "error" })
+      .then(async reply => ({ status: reply.status, cache: reply.headers.get("Cache-Control") ?? "", body: await reply.json().catch(() => null) }))`);
+    const bridgeWrite = (payload, key) => inPage(`(async () => {
+      const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+      const reply = await fetch("/asset-owners/bridge", { method: "POST", cache: "no-store", redirect: "error", body: ${JSON.stringify(JSON.stringify(payload))},
+        headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": session.csrf_token, "Idempotency-Key": ${JSON.stringify(key)} } });
+      return { status: reply.status, cache: reply.headers.get("Cache-Control") ?? "", body: await reply.json().catch(() => null) };
+    })()`);
+    let refusals = 0;
+    const refused = (reply, status, code, label) => {
+      assert.deepEqual([reply.status, reply.body?.code ?? null], [status, code], label);
+      assert.equal(reply.cache, "no-store", `${label}: the refusal is no-store`);
+      refusals += 1;
+    };
+    // A site the operator cannot see is answered exactly like one that does not exist.
+    const sameRefusal = (left, right, label) => {
+      refused(left, 404, null, label);
+      assert.deepEqual([left.status, left.cache, left.body], [right.status, right.cache, right.body], `${label} matches the unknown answer`);
+    };
+    const sessionView = () => inPage(`(async () => {
+      const response = await fetch("/api/operator/session", { cache: "no-store" });
+      const view = response.ok ? await response.json() : null;
+      return { status: response.status, operator: view?.account.operator_id, administrator: view?.administrator,
+        sites: view?.sites.map(grant => [grant.site_id, grant.role, grant.permissions?.includes("ownership.manage") ?? null]) };
+    })()`);
+    const signIn = async role => {
+      await navigateFresh(origin + "/");
+      await enterWorkspace(credentials[role].username, credentials[role].password);
+      const view = await sessionView();
+      assert.equal(view.status, 200);
+      assert.equal(view.operator, operatorId(role), `The ${role} session belongs to the seeded account.`);
+      assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "The session cookie remains HttpOnly.");
+      return view;
+    };
+    const signOut = async () => {
+      const status = await inPage(`(async () => {
+        const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+        return (await fetch("/api/operator/logout", { method: "POST", cache: "no-store", redirect: "error",
+          headers: { "X-OpenAssetWatch-CSRF": session.csrf_token } })).status;
+      })()`);
+      assert.equal(status, 204);
+      await navigateFresh(origin + "/");
+      await waitFor(atEntry, "standalone entry after sign-out");
+    };
+    const listRows = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${listSection} tbody tr`)})].map(row => [...row.cells].map(cell => cell.textContent))`);
+    const listShown = (expected, label) => waitFor(async () => JSON.stringify(sorted(await listRows())) === JSON.stringify(sorted(expected))
+      && (expected.length > 0 || await evaluate(`${element(`${listSection} p.muted`)}?.textContent === "No matching owner links on this site."`)), label);
+    const ownerRows = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${assetSection} tbody tr`)})].map(row => [row.cells[0].textContent, row.cells[1].textContent])`);
+    const ownersText = () => evaluate(`${element(owners)}?.textContent ?? ""`);
+    const ownersStatus = text => waitFor(() => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${owners} [role=status]`)})]
+      .some(node => node.textContent === ${JSON.stringify(text)})`), text);
+    const buttonTexts = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${owners} button`)})].map(button => button.textContent)`);
+    const rowOf = owner => `[...document.querySelectorAll(${JSON.stringify(`${assetSection} tbody tr`)})].find(row => row.cells[0].textContent === ${JSON.stringify(owner)})`;
+    const setSelect = async (select, value) => {
+      await waitFor(() => evaluate(`Boolean(${select})`), `${value} option`);
+      await evaluate(`(() => {
+        const select = ${select};
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, ${JSON.stringify(value)});
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+    };
+    const typeInto = async (input, text) => {
+      await waitFor(() => evaluate(`Boolean(${input})`), "reason field");
+      await evaluate(`${input}.focus()`);
+      await call("Input.insertText", { text });
+    };
+    const press = async (root, text) => {
+      const button = `[...((${root})?.querySelectorAll("button") ?? [])].find(button => button.textContent === ${JSON.stringify(text)} && !button.disabled)`;
+      await waitFor(() => evaluate(`Boolean(${button})`), `${text} button`);
+      await evaluate(`${button}.focus()`);
+      await key("Enter", 13);
+    };
+    const openList = async (target, expected) => {
+      await navigateFresh(origin + ownersRoute(target));
+      await listShown(expected, `owner links for ${target}`);
+    };
+    const openAsset = async (name, expected) => {
+      await navigateFresh(origin + ownersRoute(primary, assetId(name)));
+      await waitFor(() => evaluate(`Boolean(${element(`${assetSection} [role=note]`)})`), `owners of ${name}`);
+      await waitFor(async () => JSON.stringify(sorted(await ownerRows())) === JSON.stringify(sorted(expected)), `owner rows of ${name}`);
+    };
+    const linkRow = (asset, ownerRole, role) => [assetId(asset), nameOf(ownerRole), role, "Has site access"];
+    const seededRows = [linkRow("owned", "responder", "responsible"), linkRow("owned", "viewer", "informed"), linkRow("second", "viewer", "accountable")];
+    const ownedRows = [[nameOf("responder"), "responsible"], [nameOf("viewer"), "informed"]];
+    const listedRows = items => sorted(items.map(link => [link.asset_id, link.owner.display_name, link.role,
+      link.eligibility === "eligible" ? "Has site access" : "No longer has site access"]));
+    const actorText = (ownerRole, role) => `${nameOf(ownerRole)} as ${role} by ${nameOf("reviewer")} (reviewer)`;
+    const assignOpen = { action: "assign", site_id: primary, asset_id: assetId("open"), owner_id: operatorId("responder"), role: "accountable",
+      reason: "Synthetic refused change", expected_revision: 0 };
+    // Read-only roles: the page offers no change and the real backend refuses every bypassing change.
+    const readOnly = async role => {
+      const mark = ownerBridgeBrowserRequests.length;
+      await openAsset("owned", ownedRows);
+      const text = await ownersText();
+      assert.ok(text.includes("Owners are assigned, but no one is accountable."));
+      assert.ok(text.includes("Your access is read-only for ownership on this site."), `${role} is told the page is read-only.`);
+      assert.ok(text.includes(actorText("viewer", "informed")) && text.includes(actorText("responder", "responsible")), "History names the recorded actor.");
+      assert.deepEqual(await buttonTexts(), [], `A ${role} sees no ownership controls.`);
+      assert.equal(await evaluate(`Boolean(${element(addForm)})`), false);
+      assert.ok(ownerBridgeBrowserRequests.slice(mark).some(entry => entry.view === "asset"), `The ${role}'s page read the asset.`);
+      assert.equal(ownerBridgeBrowserRequests.slice(mark).some(entry => entry.view === "candidates"), false, `The page never asks for candidates for a ${role}.`);
+      refused(await bridgeWrite(assignOpen, `f-browser-${role}-0001`), 403, "permission_denied", `${role} assignment`);
+      refused(await bridgeWrite({ action: "remove", site_id: primary, link_id: manifest.links[0].link_id, reason: "Synthetic refused removal",
+        expected_revision: manifest.revisions.owned }, `f-browser-${role}-0002`), 403, "permission_denied", `${role} removal`);
+      refused(await bridgeWrite({ action: "role", site_id: primary, link_id: manifest.links[0].link_id, role: "stakeholder", reason: "Synthetic refused role",
+        expected_revision: manifest.revisions.owned }, `f-browser-${role}-0003`), 403, "permission_denied", `${role} role change`);
+      refused(await bridgeRead({ view: "candidates", site_id: primary }), 403, "permission_denied", `${role} candidates`);
+    };
+    // Another site: no ownership page renders and no ownership request starts; every bridge answer equals an unknown site's.
+    const crossSite = async role => {
+      const before = ownerBridgeBrowserRequests.length;
+      for (const target of [ownersRoute(foreign), ownersRoute(foreign, assetId("foreign"))]) {
+        await navigateFresh(origin + target);
+        await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), `${role}: Overview fallback for ${target}`);
+        assert.equal(await evaluate(`Boolean(${element(owners)})`), false);
+      }
+      assert.equal(ownerBridgeBrowserRequests.length, before, "No ownership request starts for an ungranted site.");
+      for (const [view, extra] of [["list", {}], ["asset", { asset_id: assetId("foreign") }], ["history", { asset_id: assetId("foreign") }], ["candidates", {}]]) {
+        sameRefusal(await bridgeRead({ view, site_id: foreign, ...extra }), await bridgeRead({ view, site_id: unknownSite, ...extra }), `${role} ${view} on another site`);
+      }
+      sameRefusal(await bridgeRead({ view: "asset", site_id: primary, asset_id: assetId("foreign") }),
+        await bridgeRead({ view: "asset", site_id: primary, asset_id: "f-asset-unknown" }), `${role} reads another site's asset`);
+      const assignForeign = { ...assignOpen, asset_id: assetId("foreign"), reason: "Synthetic cross-site change" };
+      sameRefusal(await bridgeWrite({ ...assignForeign, site_id: foreign }, `f-browser-${role}-cross-01`),
+        await bridgeWrite({ ...assignForeign, site_id: unknownSite }, `f-browser-${role}-cross-02`), `${role} assigns on another site`);
+      const removeForeign = { action: "remove", link_id: foreignLink, reason: "Synthetic cross-site removal", expected_revision: manifest.revisions.foreign };
+      sameRefusal(await bridgeWrite({ ...removeForeign, site_id: foreign }, `f-browser-${role}-cross-03`),
+        await bridgeWrite({ ...removeForeign, site_id: unknownSite }, `f-browser-${role}-cross-04`), `${role} removes on another site`);
+    };
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+
+    // Binding before any change: the seeded administrator, a catalog of only the synthetic sites, every asset at its seeded revision.
+    const binding = await signIn("administrator");
+    assert.equal(binding.administrator, true);
+    assert.deepEqual(binding.sites.map(([id]) => id).sort(), [primary, foreign], "The backend holds only the synthetic seeded sites.");
+    for (const [name, revision] of Object.entries(manifest.revisions)) {
+      const reply = await bridgeRead({ view: "asset", site_id: manifest.assets[name].site_id, asset_id: assetId(name) });
+      assert.deepEqual([reply.status, reply.cache, reply.body?.revision], [200, "no-store", revision], `${name} is at its seeded revision.`);
+    }
+    await signOut();
+
+    // Viewer: navigation, the site's links with real filters, the seeded history, and read-only refusals.
+    const viewer = await signIn("viewer");
+    assert.deepEqual(viewer.sites, [[primary, "viewer", false]]);
+    await navigateFresh(`${origin}/workspaces/inventory?${new URLSearchParams({ site: primary, tab: "assets" })}`);
+    const ownersLink = '.workspace-navigation-desktop a[title="Asset owners"]';
+    const linkShown = () => evaluate(`Boolean(${element(ownersLink)}?.getClientRects().length)`);
+    await waitFor(() => evaluate('Boolean(document.querySelector(".workspace-navigation-desktop button[title=\\"Inventory\\"]"))'), "Inventory section");
+    if (!await linkShown()) await activate('.workspace-navigation-desktop button[title="Inventory"]');
+    await waitFor(linkShown, "Asset owners navigation link");
+    assert.equal(await evaluate(`${element(ownersLink)}.getAttribute("href")`), ownersRoute(primary), "The ownership link keeps only the granted site.");
+    await activate(ownersLink);
+    await waitFor(async () => await route() === ownersRoute(primary), "Asset owners page from navigation");
+    await listShown(seededRows, "viewer site owner links");
+    assert.equal((await ownersText()).includes(assetId("foreign")), false, "Another site's links never appear.");
+    const listSelect = element(`${listSection} select`);
+    const listCheckbox = element(`${listSection} input[type=checkbox]`);
+    await setSelect(listSelect, "responsible");
+    await listShown([seededRows[0]], "role filter");
+    await setSelect(listSelect, "accountable");
+    await listShown([seededRows[2]], "accountable filter");
+    await setSelect(listSelect, "stakeholder");
+    await listShown([], "no stakeholder links");
+    await setSelect(listSelect, "");
+    await listShown(seededRows, "any role again");
+    await evaluate(`${listCheckbox}.click()`);
+    await listShown(seededRows.slice(1), "only the viewer's own links");
+    await evaluate(`${listCheckbox}.click()`);
+    await listShown(seededRows, "every link again");
+    for (const [params, expected] of [[{}, seededRows], [{ role: "responsible" }, [seededRows[0]]], [{ owner_id: operatorId("viewer") }, seededRows.slice(1)],
+      [{ asset_id: assetId("second") }, [seededRows[2]]], [{ owner_id: operatorId("foreign") }, []], [{ include_removed: "true" }, seededRows]]) {
+      const reply = await bridgeRead({ view: "list", site_id: primary, ...params });
+      assert.deepEqual([reply.status, reply.cache, reply.body.site_id], [200, "no-store", primary], `bridge list ${JSON.stringify(params)}`);
+      assert.deepEqual(listedRows(reply.body.items), sorted(expected), `bridge list rows for ${JSON.stringify(params)}`);
+      assert.ok(reply.body.items.every(link => link.site_id === primary && link.state === "active"));
+    }
+    const ownedHistory = await bridgeRead({ view: "history", site_id: primary, asset_id: assetId("owned") });
+    assert.deepEqual([ownedHistory.status, ownedHistory.cache], [200, "no-store"]);
+    assert.deepEqual(ownedHistory.body.items.map(e => [e.action, e.revision, e.owner.operator_id, e.role, e.actor.operator_id, e.actor_role]), [
+      ["assigned", 2, operatorId("viewer"), "informed", operatorId("reviewer"), "reviewer"],
+      ["assigned", 1, operatorId("responder"), "responsible", operatorId("reviewer"), "reviewer"]]);
+    await readOnly("viewer");
+    refused(await bridgeWrite({ ...assignOpen, actor: operatorId("reviewer") }, "f-browser-viewer-actor"), 400, null, "a body naming an actor");
+    await crossSite("viewer");
+    await signOut();
+
+    // Responder: the same links, read-only, and the same cross-site answers.
+    const responder = await signIn("responder");
+    assert.deepEqual(responder.sites, [[primary, "responder", false]]);
+    await openList(primary, seededRows);
+    await readOnly("responder");
+    await crossSite("responder");
+    await signOut();
+
+    // Reviewer: nothing was written by the refusals; an assignment and removal through the page; an idempotent bridge replay.
+    const reviewer = await signIn("reviewer");
+    assert.deepEqual(reviewer.sites, [[primary, "reviewer", true]]);
+    await openList(primary, seededRows);
+    for (const name of ["open", "replay"]) {
+      assert.equal((await bridgeRead({ view: "asset", site_id: primary, asset_id: assetId(name) })).body.revision, 0, `${name} is unchanged by refusals.`);
+    }
+    await openAsset("open", []);
+    assert.ok((await ownersText()).includes("No owners are assigned."));
+    await waitFor(() => evaluate(`${element(`${addForm} select`)}?.options.length === 4`), "eligible candidates");
+    assert.deepEqual(await evaluate(`[...${element(`${addForm} select`)}.options].map(option => option.textContent)`),
+      ["Choose an operator with access to this site", `${nameOf("responder")} (responder)`, `${nameOf("reviewer")} (reviewer)`, `${nameOf("viewer")} (viewer)`],
+      "Only operators granted on this site are offered.");
+    await setSelect(element(`${addForm} label:nth-of-type(1) select`), operatorId("responder"));
+    await setSelect(element(`${addForm} label:nth-of-type(2) select`), "accountable");
+    await typeInto(element(`${addForm} input`), "Synthetic browser accountable owner");
+    await press(element(addForm), "Add owner");
+    await ownersStatus("Owners saved.");
+    await waitFor(async () => JSON.stringify(await ownerRows()) === JSON.stringify([[nameOf("responder"), "accountable"]]), "assigned accountable owner");
+    assert.ok((await ownersText()).includes("An accountable owner is assigned."));
+    assert.ok((await ownersText()).includes(actorText("responder", "accountable")), "The actor is the signed-in reviewer.");
+    const pageWrite = ownerBridgeBrowserRequests.filter(entry => entry.method === "POST").at(-1);
+    assert.ok(["content-type", "idempotency-key", "x-openassetwatch-csrf"].every(name => pageWrite.headers.includes(name)));
+    const assigned = await bridgeRead({ view: "asset", site_id: primary, asset_id: assetId("open") });
+    assert.deepEqual([assigned.body.revision, assigned.body.owners.map(o => [o.owner.operator_id, o.role, o.assigned_by.operator_id])],
+      [1, [[operatorId("responder"), "accountable", operatorId("reviewer")]]]);
+    const uiLink = assigned.body.owners[0].link_id;
+    await press(rowOf(nameOf("responder")), "Remove");
+    await typeInto(`${rowOf(nameOf("responder"))}?.querySelector("input")`, "Synthetic browser removal");
+    await press(rowOf(nameOf("responder")), "Confirm removal");
+    await ownersStatus("Owners saved.");
+    await waitFor(async () => (await ownersText()).includes("No owners are assigned.") && (await ownerRows()).length === 0, "removed owner");
+    assert.ok((await ownersText()).includes(`removed ${actorText("responder", "accountable")}`), "History records the removal by the reviewer.");
+    const kept = await bridgeRead({ view: "list", site_id: primary, asset_id: assetId("open"), include_removed: "true" });
+    assert.deepEqual(kept.body.items.map(link => [link.link_id, link.state, link.removed_by?.operator_id]), [[uiLink, "removed", operatorId("reviewer")]]);
+    const openHistory = await bridgeRead({ view: "history", site_id: primary, asset_id: assetId("open") });
+    assert.deepEqual(openHistory.body.items.map(e => [e.action, e.revision, e.actor.operator_id, e.actor_role]),
+      [["removed", 2, operatorId("reviewer"), "reviewer"], ["assigned", 1, operatorId("reviewer"), "reviewer"]]);
+    // One key, one change: an identical retry replays the original receipt, and a different request with the key is refused.
+    const replayWrite = { action: "assign", site_id: primary, asset_id: assetId("replay"), owner_id: operatorId("viewer"), role: "informed",
+      reason: "Synthetic browser replay", expected_revision: 0 };
+    const created = await bridgeWrite(replayWrite, "f-browser-replay-0001");
+    assert.deepEqual([created.status, created.cache, created.body.replayed, created.body.asset.revision], [200, "no-store", false, 1]);
+    const [replayLink] = created.body.asset.owners;
+    assert.deepEqual([replayLink.owner.operator_id, replayLink.assigned_by.operator_id], [operatorId("viewer"), operatorId("reviewer")]);
+    const replayed = await bridgeWrite(replayWrite, "f-browser-replay-0001");
+    assert.deepEqual([replayed.status, replayed.cache, replayed.body.replayed, replayed.body.asset.revision, replayed.body.asset.owners.map(o => o.link_id)],
+      [200, "no-store", true, 1, [replayLink.link_id]], "A replayed key returns the recorded change instead of making another.");
+    refused(await bridgeWrite({ ...replayWrite, reason: "Synthetic different change" }, "f-browser-replay-0001"), 409, "idempotency_key_reused", "reused key");
+    const replayHistory = await bridgeRead({ view: "history", site_id: primary, asset_id: assetId("replay") });
+    assert.deepEqual([replayHistory.body.total, replayHistory.body.items[0].actor.operator_id], [1, operatorId("reviewer")], "The replay recorded one change.");
+    refused(await bridgeWrite({ ...replayWrite, asset_id: assetId("second"), actor_id: operatorId("viewer") }, "f-browser-reviewer-actor"), 400, null,
+      "a reviewer body naming an actor");
+    await crossSite("reviewer");
+    // On the granted site, another site's link is answered exactly like a link that does not exist.
+    const removeOnPrimary = { action: "remove", site_id: primary, reason: "Synthetic cross-site link", expected_revision: 0 };
+    sameRefusal(await bridgeWrite({ ...removeOnPrimary, link_id: foreignLink }, "f-browser-reviewer-link-01"),
+      await bridgeWrite({ ...removeOnPrimary, link_id: `aol_${"0".repeat(32)}` }, "f-browser-reviewer-link-02"), "reviewer removes another site's link");
+    // The final state, read back through the page and at the narrow width.
+    const finalRows = [...seededRows, linkRow("replay", "viewer", "informed")];
+    await openList(primary, finalRows);
+    await call("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: false });
+    await openList(primary, finalRows);
+    await capture("asset-owners-real", 390);
+    await openAsset("owned", ownedRows);
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 844, deviceScaleFactor: 1, mobile: false });
+    await signOut();
+
+    assert.equal(interceptedRequests, 0, "No browser request was intercepted or fulfilled synthetically.");
+    assert.ok(ownerBridgeBrowserResponses.length > 0 && ownerBridgeBrowserRequests.length > 0);
+    assert.deepEqual(ownerBridgeBrowserResponses.filter(entry => entry.cacheControl !== "no-store" || entry.nosniff !== "nosniff" || entry.cached), [],
+      "Every ownership bridge reply is no-store and nosniff, and none is served from a cache.");
+    for (const request of ownerBridgeBrowserRequests) {
+      assert.equal(request.headers.some(name => name === "authorization" || /^x-openassetwatch-.*token$/.test(name)), false);
+      if (request.method === "POST") assert.ok(["content-type", "idempotency-key", "x-openassetwatch-csrf"].every(name => request.headers.includes(name)));
+      else assert.equal(request.headers.some(name => name === "idempotency-key" || name === "x-openassetwatch-csrf"), false);
+    }
+    fReceipt = { ui_link: uiLink, replay_link: replayLink.link_id, refusals, bridge_requests: ownerBridgeBrowserRequests.length,
+      bridge_responses: ownerBridgeBrowserResponses.length, intercepted: interceptedRequests };
   }
   let nReceipt;
   const nVerified = [];
@@ -1855,7 +2736,12 @@ try {
   }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
-  if (nSeed) {
+  if (fSeed) {
+    assert.ok(fReceipt && fReceipt.refusals > 0 && fReceipt.intercepted === 0, "The real-API ownership check ran to completion.");
+    console.log(JSON.stringify({ result: "PASS", check: "real-API asset ownership", api: "seeded synthetic loopback backend", site,
+      foreignSite: fSeed.manifest.sites.foreign, widths: [1280, 390], roles: ["administrator", "viewer", "responder", "reviewer"], intercepted: 0, receipt: fReceipt,
+      verified: "seed binding, grant-scoped navigation, real list/filter/history reads, viewer and responder read-only with backend refusals, reviewer page assignment and removal under the session actor, idempotent bridge replay and reused-key refusal, actor-bearing body refusal, cross-site answers identical to unknown, ungranted-site fallback, no-store bridge replies" }));
+  } else if (nSeed) {
     assert.ok(nReceipt, "The real-API My Work check completed.");
     console.log(JSON.stringify({ result: "PASS", check: "real-API My Work", api: "seeded synthetic loopback backend", site, foreignSite: nSeed.manifest.sites.foreign,
       width: 1280, roles: ["responder", "viewer", "reviewer", "administrator"], intercepted: 0, receipt: nReceipt, verified: nVerified }));
@@ -1863,7 +2749,7 @@ try {
     console.log(JSON.stringify({ result: "PASS", check: "real-API B/C/D", api: "seeded synthetic loopback backend", site, foreignSite: bcdSeed.manifest.sites.foreign,
       widths: [1280, 390], roles: ["administrator", "viewer", "responder", "reviewer"], intercepted: 0, receipt: bcdReceipt,
       verified: "seed binding, grant-scoped navigation, ungranted-site fallback, role-appropriate read-only views, backend write refusals, retest form request and active-retest refusal, idempotent bridge create/replay, foreign-site and actor refusal, unchanged notification history, administrator duplicate refresh within one site, settings change with audit, no dispatch, no-store bridge replies" }));
-  } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, and local Software, Findings and Vulnerabilities views" : undefined,
+  } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, local Software, Findings and Vulnerabilities views, and site-scoped Asset owners (navigation, viewer read-only, reviewer and administrator changes, stale revision, safe retry, cross-site denial, expiry)" : undefined,
     modules: useFixtures ? "duplicate review, retest queue and remediation notifications: grant-scoped navigation, ungranted-site fallback, revoked and expired entry, backend refusal, retest create/duplicate/replay and foreign-site and actor refusal, one queued notification with text-only preview, administrator candidate refresh, foreign-site reply withheld, no-store bridge replies" : undefined }));
 } finally {
   ws?.close();

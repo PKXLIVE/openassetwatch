@@ -69,7 +69,10 @@ _VIEWER = (
     "importance.read", "work.read", "verification.read", "metrics.read",
 )
 _RESPONDER = _VIEWER + ("work.update", "findings.acknowledge", "advisor.query")
-_REVIEWER = _RESPONDER + ("findings.suppress", "scope.manage", "exposure.manage", "importance.manage")
+# ``ownership.manage`` records who is accountable for an asset. It sits with the other site-record managers and
+# grants nothing: access is decided only by site grants and these role permissions, never by ownership.
+_REVIEWER = _RESPONDER + ("findings.suppress", "scope.manage", "exposure.manage", "importance.manage",
+                          "ownership.manage")
 _ADMINISTRATOR = _REVIEWER + (
     "operators.manage", "sites.manage", "identity.manage", "catalog.manage",
     "policies.manage", "ingestion.manage", "audit.read",
