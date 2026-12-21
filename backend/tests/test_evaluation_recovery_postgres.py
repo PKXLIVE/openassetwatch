@@ -1151,7 +1151,7 @@ class EvaluationRecoveryPostgresTests(OperatorAccessPostgresTests):
                 connection.execute(text("DROP TABLE finding_obligation_events"))
             # Restart: the upgrade completes and a rerun changes nothing.
             upgraded = migrate_database_schema(engine, migrations=migrations)
-            self.assertEqual(upgraded.current_version, 24)
+            self.assertEqual(upgraded.current_version, 25)
             self.assertEqual(migrate_database_schema(engine, migrations=migrations), upgraded)
             with engine.connect() as connection:
                 units = [dict(row) for row in connection.execute(text(

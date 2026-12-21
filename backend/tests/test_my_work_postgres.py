@@ -444,14 +444,14 @@ class MigrationTests(MyWorkPostgresTests):
     def test_the_canonical_runner_applied_my_work_and_the_verifier_accepts_it(self) -> None:
         from app.schema_migrations import discover_migrations, verify_database_schema
 
-        latest = discover_migrations()[-1]
-        self.assertEqual(latest.identifier, "0024_my_work")
+        my_work = discover_migrations()[23]
+        self.assertEqual(my_work.identifier, "0024_my_work")
         recorded = self.rows("SELECT version, name, checksum FROM oaw_schema_migrations WHERE version = 24")
         self.assertEqual([(r["version"], r["name"], r["checksum"]) for r in recorded],
-                         [(24, "my_work", latest.checksum)])
+                         [(24, "my_work", my_work.checksum)])
         status = verify_database_schema(self.database_engine)
         self.assertEqual((status.current_version, status.pending_migration_count, status.compatibility_state),
-                         (24, 0, "compatible"))
+                         (25, 0, "compatible"))
 
     def test_the_mounted_routes_are_served_by_the_product_application(self) -> None:
         from app.main import app

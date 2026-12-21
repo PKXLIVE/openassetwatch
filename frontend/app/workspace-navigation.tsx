@@ -5,7 +5,7 @@ import { ModuleLinks } from "./session-guard";
 import { useContext, useId, useState } from "react";
 import { dashboardUrl, type Scope } from "../lib/dashboard";
 import { myWorkHref } from "../lib/my-work";
-import { workspaceHref, workspaceSections } from "../lib/workspaces";
+import { sectionRoutes, workspaceHref, workspaceSections } from "../lib/workspaces";
 
 const sectionIcons: Record<string, string> = {
   inventory: "◇", findings: "⚑", exposure: "◎", work: "☷", insights: "▥", operations: "⌁", settings: "⚙",
@@ -61,6 +61,9 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
           </li>)}
           {links.filter(link => link.section === section.id).map(link => <li key={link.href}>
             <Link href={link.href} prefetch={false} onNavigate={onNavigate}>{link.label}</Link>
+          </li>)}
+          {sectionRoutes(section.id, scope).map(route => <li key={route.id}>
+            <Link href={route.href} prefetch={false} title={route.label} onNavigate={onNavigate}>{route.label}</Link>
           </li>)}
           {shortcuts.map(link => <li key={link.view}>
             <Link href={dashboardUrl(scope, { view: link.view })} prefetch={false} title={link.label}
