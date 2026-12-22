@@ -732,13 +732,34 @@ class WebMonitoringPostgresTests(unittest.TestCase):
             scratch = tempfile.TemporaryDirectory()
             self.addCleanup(scratch.cleanup)
 
+            def private_file(path: Path, data: str) -> None:
+                # Created exclusively and owner-only: never replaces, follows or widens an existing path.
+                descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                try:
+                    handle = os.fdopen(descriptor, "w", encoding="utf-8", newline="\n")
+                except BaseException:
+                    os.close(descriptor)
+                    raise
+                with handle:
+                    handle.write(data)
+                created = os.lstat(path)
+                self.assertTrue(stat.S_ISREG(created.st_mode))
+                self.assertEqual((stat.S_IMODE(created.st_mode), created.st_uid), (0o600, os.geteuid()))
+
             def seed_dir(name: str) -> Path:
                 directory = Path(scratch.name) / name
                 directory.mkdir(mode=0o700)
-                (directory / "administrator-password").write_text(ADMIN_PASSWORD + "\n", "utf-8")
+                private_file(directory / "administrator-password", ADMIN_PASSWORD + "\n")
                 return directory
 
             first = seed_dir("first")
+            # The fixture password file is owner-only, and a second creation is refused with its bytes intact.
+            password_path = first / "administrator-password"
+            password_status, password_bytes = os.lstat(password_path), password_path.read_bytes()
+            self.assertEqual((stat.S_IMODE(password_status.st_mode), password_status.st_uid), (0o600, os.geteuid()))
+            with self.assertRaises(FileExistsError):
+                private_file(password_path, "replacement\n")
+            self.assertEqual(password_path.read_bytes(), password_bytes)
             env = {X_BROWSER_STANDALONE_FLAG: "1", "DATABASE_URL": database_url, "OAW_X_API_BASE": pg.server.base,
                    "OAW_X_FRONTEND_ORIGIN": frontend, "OAW_X_ADMINISTRATOR": "admin", "OAW_X_SEED_DIR": str(first)}
 
