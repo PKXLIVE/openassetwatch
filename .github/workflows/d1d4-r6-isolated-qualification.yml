@@ -42,6 +42,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          printf 'actual candidate=%s expected=%s\nactual tree=%s expected=%s\n' "$(git rev-parse HEAD)" "$EXPECTED_CANDIDATE" "$(git rev-parse 'HEAD^{tree}')" "$EXPECTED_TREE"
+          printf 'actual machine=%s expected=%s system=%s\n' "$(uname -m)" "$EXPECTED_MACHINE" "$(uname -s)"
+          git status --porcelain
+          git diff --name-status
           test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
           test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
           test -z "$(git status --porcelain)"
@@ -78,6 +82,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          printf 'actual candidate=%s expected=%s\nactual tree=%s expected=%s\n' "$(git rev-parse HEAD)" "$EXPECTED_CANDIDATE" "$(git rev-parse 'HEAD^{tree}')" "$EXPECTED_TREE"
+          printf 'actual machine=%s expected=%s system=%s\n' "$(uname -m)" "$EXPECTED_MACHINE" "$(uname -s)"
+          git status --porcelain
+          git diff --name-status
           test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
           test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
           test -z "$(git status --porcelain)"
