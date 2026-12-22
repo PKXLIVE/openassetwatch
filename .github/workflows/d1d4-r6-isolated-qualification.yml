@@ -1,0 +1,83 @@
+name: D1D4 R6 isolated qualification
+
+on:
+  push:
+    branches:
+      - "qualification/d1d4-r6-29744a21"
+
+permissions:
+  contents: read
+
+jobs:
+  sensor-native:
+    name: Sensor native and race (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+            machine: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            machine: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: "1"
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      EXPECTED_CANDIDATE: 29744a21daf5edf94e85f083acc2feb1b515aa24
+      EXPECTED_TREE: c700a56f615f7aa2084f20fa4897b2ed2b2e6b87
+      EXPECTED_ARCH: ${{ matrix.arch }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+    steps:
+      - name: Checkout immutable reviewed candidate, not qualification branch
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # verified v4
+        with:
+          ref: 29744a21daf5edf94e85f083acc2feb1b515aa24
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Verify exact immutable source and native architecture
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
+          test "$(uname -m)" = "$EXPECTED_MACHINE"
+          test "$(uname -s)" = Linux
+          printf 'candidate=%s\ntree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
+          uname -m
+      - name: Setup exact candidate Go version
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # verified v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Verify Go and cgo
+        shell: bash
+        run: |
+          set -euo pipefail
+          go version
+          test "$(go env GOVERSION)" = 'go1.26.11'
+          test "$(go env GOOS)" = linux
+          test "$(go env GOARCH)" = "$EXPECTED_ARCH"
+          test "$(go env GOHOSTARCH)" = "$EXPECTED_ARCH"
+          test "$(go env CGO_ENABLED)" = 1
+          command -v cc
+          cc --version
+          go mod verify
+      - name: Native Linux sensor tests
+        shell: bash
+        run: go test -count=1 -v ./cmd/oaw-sensor ./internal/sensor/...
+      - name: Native Linux race tests
+        shell: bash
+        run: go test -race -count=1 -v ./cmd/oaw-sensor ./internal/sensor/...
+      - name: Verify candidate remains unchanged
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
+          test -z "$(git status --porcelain)"
