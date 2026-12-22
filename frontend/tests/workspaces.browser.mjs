@@ -311,6 +311,9 @@ const fixtureOperator = `opr_${"4".repeat(32)}`;
 const fixtureFinding = `fnd_${"1".repeat(32)}`;
 const fixtureFindingUpdatedAt = new Date(Date.now() - 3_600_000).toISOString();
 const moduleRequests = [];
+// The reply status of each recorded module request, by the same index, once its exchange closes ("aborted" if it
+// closed unanswered). Kept apart so the recorded requests keep their shape.
+const moduleReplies = [];
 const fixtureRetests = [];
 let denyModuleSite = false;
 let leakForeignDuplicates = false;
@@ -345,6 +348,8 @@ async function moduleFixture(request, path, query, response) {
     origin: request.headers.origin === undefined ? "none" : request.headers.origin === origin ? "frontend" : "other",
     extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-forwarded-for"].filter(name => Object.hasOwn(request.headers, name)),
     bodyKeys: body && typeof body === "object" ? Object.keys(body).sort() : [] });
+  const index = moduleRequests.length - 1;
+  response.once("close", () => { moduleReplies[index] = response.writableFinished ? response.statusCode : "aborted"; });
   const reply = (status, value) => {
     response.writeHead(status, { "Content-Type": "application/json" });
     response.end(JSON.stringify(value));
@@ -2488,10 +2493,26 @@ try {
     assert.equal(await evaluate("window.__oawPreviewInjected === undefined"), true, "Preview HTML is never inserted as markup.");
 
     // Duplicate review for an inventory reader: read-only, nothing refreshed or merged.
+    let shown = [duplicatesRoute, moduleRequests.length];
     await navigateFresh(origin + duplicatesRoute);
     await waitFor(async () => (await evaluate('document.querySelector("main").innerText')).includes("No duplicate candidates in this state."), "read-only duplicate list");
     assert.ok((await evaluate('document.querySelector("main").innerText')).includes("Your access is read-only. Merging and dismissal need an administrator."));
     assert.equal(await hasButton("Refresh candidates"), false);
+
+    // A module page's ready marker can render before its own reads are sent or answered (the duplicate heading renders
+    // first), so a read the signed-in page started could otherwise reach the backend just after the session ends and be
+    // counted against the next entry page. Before ending a session, wait until every read the shown page made since it
+    // opened was answered, including its authorized reads with 200, and no module request is still open.
+    const authorizedReads = new Map([
+      [duplicatesRoute, ["GET asset-duplicates", "GET asset-duplicates/merges"]],
+      [retestRoute, ["POST remediation/retests/query"]],
+      [notificationsRoute, ["GET remediation-notifications/settings", "GET remediation-notifications/events", "GET remediation-notifications/deliveries"]],
+    ]);
+    const readsAnswered = ([route, since], label) => waitFor(() => {
+      const answered = moduleRequests.slice(since).map((entry, offset) => [`${entry.method} ${entry.route}`, moduleReplies[since + offset]]);
+      return moduleRequests.every((entry, index) => moduleReplies[index] !== undefined)
+        && authorizedReads.get(route).every(read => answered.some(([made, reply]) => made === read && reply === 200));
+    }, label);
 
     // Revoked and expired sessions show the standalone entry in place of every module, with no module read.
     for (const [route, ready] of [[duplicatesRoute, duplicatesReady], [retestRoute, retestReady], [notificationsRoute, notificationsReady]]) {
@@ -2499,6 +2520,7 @@ try {
         ["revoked", () => { fixtureSessionRevoked = true; }, "Sign in to open the OpenAssetWatch workspace."],
         ["expired", () => { operatorFixtureExpired = true; }, "Your operator session expired."],
       ]) {
+        await readsAnswered(shown, `authorized reads answered at ${shown[0]} before the ${label} session`);
         end();
         const count = moduleRequests.length;
         await navigateFresh(origin + route);
@@ -2508,9 +2530,30 @@ try {
         assert.equal(await routeNow(), route, "The entry renders at the requested module route.");
         assert.equal(moduleRequests.length, count, `A ${label} session starts no module read.`);
         await signInAt(route, ready, `${route} after signing in again (${label})`);
+        shown = [route, count];
         assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
       }
     }
+
+    // Control for the count above: waiting for the shown page's reads does not hide a later one. A module read sent
+    // after revocation reaches the backend, is counted, and is refused without being stored.
+    await readsAnswered(shown, "authorized reads answered before the revoked-read control");
+    fixtureSessionRevoked = true;
+    const revokedCount = moduleRequests.length;
+    await navigateFresh(origin + duplicatesRoute);
+    await waitFor(() => evaluate('document.querySelector("main.operator-entry [role=status]")?.textContent.includes("Sign in to open the OpenAssetWatch workspace.") ?? false'),
+      "revoked entry before the revoked-read control");
+    assert.equal(moduleRequests.length, revokedCount, "The revoked entry page starts no module read.");
+    const revokedRead = (await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression: `(async () => {
+      const response = await fetch(${JSON.stringify(`/asset-duplicates/api?${new URLSearchParams({ view: "candidates", site_id: site, state: "open" })}`)}, { cache: "no-store", redirect: "error" });
+      return { status: response.status, cache: response.headers.get("Cache-Control") };
+    })()` })).result.value;
+    assert.equal(revokedRead.status, 401, "A module read after revocation is refused.");
+    assert.match(revokedRead.cache, /no-store/);
+    await waitFor(() => moduleReplies[revokedCount] !== undefined, "revoked-read control answered");
+    assert.deepEqual(moduleRequests.slice(revokedCount).map(entry => [entry.method, entry.route]), [["GET", "asset-duplicates"]],
+      "The count observes a module read made after revocation.");
+    assert.equal(moduleReplies[revokedCount], 401, "The backend refuses the revoked read.");
 
     // An identity administrator refreshes candidates from evidence; the refreshed pair is listed for review, not merged.
     fixtureGrantMode = "identity-admin";
