@@ -44,11 +44,89 @@ jobs:
           set -euo pipefail
           printf 'actual candidate=%s expected=%s\nactual tree=%s expected=%s\n' "$(git rev-parse HEAD)" "$EXPECTED_CANDIDATE" "$(git rev-parse 'HEAD^{tree}')" "$EXPECTED_TREE"
           printf 'actual machine=%s expected=%s system=%s\n' "$(uname -m)" "$EXPECTED_MACHINE" "$(uname -s)"
-          git status --porcelain
-          git diff --name-status
           test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
           test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
-          test -z "$(git status --porcelain)"
+          cat > "$RUNNER_TEMP/d1d4-verify-exact.py" <<'PY'
+          import hashlib
+          import pathlib
+          import stat
+          import subprocess
+          import sys
+
+          # These seven immutable baseline blobs predate D1D4 and contain CRLF
+          # despite the candidate's LF attributes. Git's clean filter makes
+          # checkout report them as modified even when raw bytes match HEAD.
+          historical = {
+              "backend/app/authoritative_exclusions.py": "c23136ed0991a07b7f5cee11c78f02cdcd520297",
+              "backend/app/exclusion_binding.py": "6caf6a37669f57da8ad03fa490d4451d37408206",
+              "backend/app/exclusion_journal.py": "e4066d5d9a2763df82dade9862b0279b6f739868",
+              "backend/app/migration_sql/0020_exclusion_events.sql": "001a44236457df1e19f5a3de32a71de3ca42620a",
+              "backend/tests/test_exclusion_binding.py": "33eea1cc898107edaff302312fb9511d6d961b16",
+              "backend/tests/test_sbom_history.py": "bfb28dee38d5160e1083425bd81d9da1c6100c6a",
+              "backend/tests/test_sbom_import.py": "1aa313135d8be5df582006465268bccb2badabcd",
+          }
+
+          def git(*args):
+              return subprocess.check_output(["git", *args])
+
+          def blob_id(raw):
+              return hashlib.sha1(b"blob " + str(len(raw)).encode() + bytes([0]) + raw).hexdigest()
+
+          # Verify the index, all tracked paths and file modes, and raw committed
+          # bytes, not text-filtered equivalents. No code mismatch is permitted.
+          subprocess.run(["git", "diff", "--cached", "--quiet", "HEAD", "--"], check=True)
+          entries = {}
+          for entry in git("ls-tree", "-r", "-z", "HEAD").split(bytes([0])):
+              if not entry:
+                  continue
+              meta, name = entry.split(bytes([9]), 1)
+              mode, kind, oid = meta.decode().split()
+              path = name.decode()
+              assert kind == "blob" and mode in {"100644", "100755"}, (path, kind, mode)
+              assert path not in entries, path
+              entries[path] = (mode, oid)
+          for path, oid in historical.items():
+              assert entries[path][1] == oid, (path, entries[path][1], oid)
+          checked = 0
+          restored = []
+          for path, (mode, oid) in entries.items():
+              p = pathlib.Path(path)
+              info = p.lstat()
+              assert stat.S_ISREG(info.st_mode), (path, "not a regular file")
+              assert bool(info.st_mode & stat.S_IXUSR) == (mode == "100755"), (path, "mode mismatch")
+              raw = p.read_bytes()
+              if blob_id(raw) != oid:
+                  # Only before tests, permit restoring a known checkout-filtered
+                  # historical baseline file to its exact immutable raw blob.
+                  assert sys.argv[1:] == ["before"] and historical.get(path) == oid, (path, "raw blob mismatch")
+                  committed = git("cat-file", "blob", oid)
+                  normalized = committed.replace(bytes([13, 10]), bytes([10]))
+                  assert blob_id(committed) == oid and raw == normalized and raw != committed, (path, "not known CRLF normalization")
+                  p.write_bytes(committed)
+                  restored.append(path)
+              assert blob_id(p.read_bytes()) == oid, (path, "exact source verification failed")
+              checked += 1
+          unexpected = []
+          apparent = []
+          for status in git("status", "--porcelain=v1", "-z", "--untracked-files=all").split(bytes([0])):
+              if not status:
+                  continue
+              path = status[3:].decode()
+              if status[:3] == b" M " and path in historical:
+                  apparent.append(path)
+              else:
+                  unexpected.append(status.decode())
+          assert not unexpected, ("unexpected dirty paths", unexpected)
+          # Prove any apparent dirty path was caused by the committed CRLF blob,
+          # not by a staged delta or raw worktree change.
+          for path in apparent:
+              raw = pathlib.Path(path).read_bytes()
+              assert blob_id(raw) == historical[path] and bytes([13, 10]) in raw
+          print(f"Verified {checked} exact tracked raw blobs and modes, no unexpected dirty paths or staged differences")
+          print(f"Known baseline CRLF-only apparent Git status: {sorted(apparent)}")
+          print(f"Restored exact immutable baseline checkout bytes (before only): {sorted(restored)}")
+          PY
+          python "$RUNNER_TEMP/d1d4-verify-exact.py" before
           test "$(uname -m)" = "$EXPECTED_MACHINE"
           test "$(uname -s)" = Linux
           printf 'candidate=%s\ntree=%s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')"
@@ -84,8 +162,6 @@ jobs:
           set -euo pipefail
           printf 'actual candidate=%s expected=%s\nactual tree=%s expected=%s\n' "$(git rev-parse HEAD)" "$EXPECTED_CANDIDATE" "$(git rev-parse 'HEAD^{tree}')" "$EXPECTED_TREE"
           printf 'actual machine=%s expected=%s system=%s\n' "$(uname -m)" "$EXPECTED_MACHINE" "$(uname -s)"
-          git status --porcelain
-          git diff --name-status
           test "$(git rev-parse HEAD)" = "$EXPECTED_CANDIDATE"
           test "$(git rev-parse 'HEAD^{tree}')" = "$EXPECTED_TREE"
-          test -z "$(git status --porcelain)"
+          python "$RUNNER_TEMP/d1d4-verify-exact.py" after
