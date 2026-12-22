@@ -62,7 +62,7 @@ func TestSendAcceptsExactBackendAcknowledgement(t *testing.T) {
 			t.Error("request omitted evidence")
 		}
 		writer.Header().Set("Content-Type", "application/json")
-		_, _ = writer.Write([]byte(`{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"normalized outbound observation batch accepted"}`))
+		_, _ = writer.Write([]byte(`{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"normalized outbound observation batch accepted","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"authenticated-passive-sensor","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}`))
 	}))
 	defer server.Close()
 
@@ -83,7 +83,7 @@ func TestSendAcceptsDuplicateAcknowledgement(t *testing.T) {
 	batch := testBatch()
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
-		_, _ = writer.Write([]byte(`{"status":"duplicate","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"observation batch was already stored; no duplicate asset evidence was added"}`))
+		_, _ = writer.Write([]byte(`{"status":"duplicate","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"observation batch was already stored; no duplicate asset evidence was added","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}`))
 	}))
 	defer server.Close()
 	client, err := New(server.URL, "", time.Second)
@@ -98,9 +98,14 @@ func TestSendAcceptsDuplicateAcknowledgement(t *testing.T) {
 
 func TestSendRejectsMismatchedOrIncompleteAcknowledgement(t *testing.T) {
 	for name, response := range map[string]string{
-		"wrong batch":              `{"status":"accepted","observation_batch_id":"other-batch","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok"}`,
+		"wrong batch":              `{"status":"accepted","observation_batch_id":"other-batch","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}`,
 		"missing documented field": `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1}`,
-		"unknown field":            `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","future_field":true}`,
+		"pre-166 shape only":       `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok"}`,
+		"bad collection id":        `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_XYZ","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}`,
+		"bad adapter type":         `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"other","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}`,
+		"bad evaluation state":     `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"done","warnings":[]}`,
+		"too many warnings":        `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":["a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a","a"]}`,
+		"trailing document":        `{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}{}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
@@ -117,10 +122,151 @@ func TestSendRejectsMismatchedOrIncompleteAcknowledgement(t *testing.T) {
 				t.Fatal("Send() unexpectedly succeeded")
 			}
 			var delivery *DeliveryError
-			if !errors.As(err, &delivery) || delivery.Class != "protocol" {
-				t.Fatalf("error = %T %v", err, err)
+			if !errors.As(err, &delivery) || delivery.Class != "protocol" || !delivery.Retryable {
+				t.Fatalf("error = %T %v (protocol errors must stay queued and retry)", err, err)
 			}
 		})
+	}
+}
+
+// D1: a compatible hub release may add acknowledgement fields; accepted evidence
+// must not be stranded in the queue because of them.
+func TestSendToleratesAdditiveAcknowledgementFields(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[],"future_field":{"nested":true}}`))
+	}))
+	defer server.Close()
+	client, err := New(server.URL, "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack, err := client.Send(context.Background(), testBatch())
+	if err != nil || ack.CanonicalCollectionID != "col_0123456789abcdef0123456789abcdef" || ack.EvaluationState != "queued" {
+		t.Fatalf("Send() = %+v, %v", ack, err)
+	}
+}
+
+func TestSendRejectsUntrustedAuthorityForCredentialedSensor(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"status":"accepted","observation_batch_id":"sensor-home:20260720T120000Z:0001","storage_id":7,"site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":"ok","canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}`))
+	}))
+	defer server.Close()
+	client, err := New(server.URL, boundCredential, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Send(context.Background(), testBatch()); err == nil {
+		t.Fatal("credentialed sensor accepted an untrusted-transitional acknowledgement")
+	}
+	// The development-shared collector token is not a bound credential; the hub
+	// answers it as untrusted-transitional and that must be accepted (review #2).
+	shared, err := New(server.URL, "collector-test-token", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shared.Send(context.Background(), testBatch()); err != nil {
+		t.Fatalf("development-shared token acknowledgement refused: %v", err)
+	}
+	if shared.HasCredential() {
+		t.Fatal("development-shared token treated as a bound credential")
+	}
+}
+
+func TestSendClassifiesContentConflictAsNonRetryable(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		http.Error(writer, `{"detail":"observation batch content conflict"}`, http.StatusConflict)
+	}))
+	defer server.Close()
+	client, err := New(server.URL, "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Send(context.Background(), testBatch())
+	retryable, class := Retryable(err)
+	if err == nil || retryable || class != "conflict" {
+		t.Fatalf("Send() = %v retryable=%v class=%q", err, retryable, class)
+	}
+}
+
+const boundCredential = "oaw_sensor_v1.0123456789abcdef0123456789abcdef.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+func checkInRequest() CheckInRequest {
+	return CheckInRequest{SiteID: "home-site", SensorID: "sensor-home", SensorName: "Home Sensor",
+		SensorType: "passive-network-sensor", SensorVersion: "0.1.0", Status: "healthy"}
+}
+
+// D2: authenticated check-in on the bound credential against the hub route.
+func TestCheckInUsesBoundCredentialAndValidatesResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.URL.Path != CheckInPath || request.Method != http.MethodPost {
+			t.Errorf("check-in request = %s %s", request.Method, request.URL.Path)
+		}
+		if request.Header.Get(CollectorTokenHeader) != boundCredential {
+			t.Errorf("check-in credential header missing")
+		}
+		var body map[string]any
+		decoder := json.NewDecoder(request.Body)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&body); err != nil {
+			t.Errorf("decode check-in: %v", err)
+		}
+		for _, key := range []string{"site_id", "sensor_id", "sensor_name", "sensor_type", "sensor_version", "status"} {
+			if _, ok := body[key]; !ok {
+				t.Errorf("check-in omitted %s", key)
+			}
+		}
+		if len(body) != 6 {
+			t.Errorf("check-in sent unexpected fields: %v", body)
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"status":"accepted","site_id":"home-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","message":"sensor check-in accepted"}`))
+	}))
+	defer server.Close()
+	client, err := New(server.URL, boundCredential, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := client.CheckIn(context.Background(), checkInRequest())
+	if err != nil || result.Status != "accepted" {
+		t.Fatalf("CheckIn() = %+v, %v", result, err)
+	}
+}
+
+func TestCheckInRefusesWrongCredentialMismatchAndMissingCredential(t *testing.T) {
+	respond := func(status int, body string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+			writer.Header().Set("Content-Type", "application/json")
+			writer.WriteHeader(status)
+			_, _ = writer.Write([]byte(body))
+		}))
+	}
+	wrong := respond(http.StatusUnauthorized, `{"detail":"valid sensor credential required"}`)
+	defer wrong.Close()
+	client, _ := New(wrong.URL, boundCredential, time.Second)
+	_, err := client.CheckIn(context.Background(), checkInRequest())
+	if retryable, class := Retryable(err); err == nil || retryable || class != "authentication" || !strings.Contains(err.Error(), "check-in") {
+		t.Fatalf("wrong credential = %v (%v %s)", err, retryable, class)
+	}
+	mismatch := respond(http.StatusOK, `{"status":"accepted","site_id":"other-site","sensor_id":"sensor-home","received_at":"2026-07-20T12:00:01Z","message":"sensor check-in accepted"}`)
+	defer mismatch.Close()
+	client, _ = New(mismatch.URL, boundCredential, time.Second)
+	if _, err := client.CheckIn(context.Background(), checkInRequest()); err == nil {
+		t.Fatal("check-in accepted a response for another site")
+	}
+	unauthenticated, _ := New(mismatch.URL, "", time.Second)
+	if _, err := unauthenticated.CheckIn(context.Background(), checkInRequest()); err == nil {
+		t.Fatal("check-in ran without a sensor credential")
+	}
+	shared, _ := New(mismatch.URL, "collector-test-token", time.Second)
+	if _, err := shared.CheckIn(context.Background(), checkInRequest()); err == nil {
+		t.Fatal("check-in ran on the development-shared token")
+	}
+	invalid := checkInRequest()
+	invalid.Status = "compromised"
+	if _, err := client.CheckIn(context.Background(), invalid); err == nil {
+		t.Fatal("check-in accepted an unsupported status")
 	}
 }
 
@@ -137,6 +283,9 @@ func TestSendRejectsOversizedResponseWithoutEchoingBody(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "exceeds size limit") || strings.Contains(err.Error(), "secret-token") {
 		t.Fatalf("unexpected error = %v", err)
 	}
+	if retryable, _ := Retryable(err); !retryable {
+		t.Fatal("oversized acknowledgement must retry, not block the queue head (review #4)")
+	}
 }
 
 func TestSendClassifiesPermanentAndRetryableStatuses(t *testing.T) {
@@ -147,8 +296,10 @@ func TestSendClassifiesPermanentAndRetryableStatuses(t *testing.T) {
 	}{
 		"unauthorized":  {http.StatusUnauthorized, "authentication", false},
 		"forbidden":     {http.StatusForbidden, "authentication", false},
-		"bad request":   {http.StatusBadRequest, "validation", false},
-		"unprocessable": {http.StatusUnprocessableEntity, "validation", false},
+		"bad request":   {http.StatusBadRequest, "rejected", true},
+		"unprocessable": {http.StatusUnprocessableEntity, "rejected", true},
+		"not found":     {http.StatusNotFound, "rejected", true},
+		"conflict":      {http.StatusConflict, "conflict", false},
 		"timeout":       {http.StatusRequestTimeout, "timeout", true},
 		"rate limit":    {http.StatusTooManyRequests, "rate-limit", true},
 		"server":        {http.StatusServiceUnavailable, "server", true},

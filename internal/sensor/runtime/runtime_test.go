@@ -84,11 +84,12 @@ func TestRunnerReportsQueueOverflowAndRetainsUnacknowledgedBatch(t *testing.T) {
 		t.Fatalf("Run() = %v, want ErrFull", err)
 	}
 	state := tracker.Snapshot()
-	if !state.QueueOverflow || state.BatchesQueued != 1 {
+	// A 422 is retried with backoff, never held or discarded (review #1).
+	if !state.QueueOverflow || state.BatchesQueued != 1 || state.BatchesHeld != 0 {
 		t.Fatalf("queue overflow health = %+v", state)
 	}
 	stats, err := queue.Stats()
-	if err != nil || stats.Items != 1 {
+	if err != nil || stats.Items != 1 || stats.Held != 0 {
 		t.Fatalf("unacknowledged queue stats = %+v, %v", stats, err)
 	}
 }

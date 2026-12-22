@@ -306,7 +306,7 @@ func TestRunDemoUsesSyntheticSourceAndHub(t *testing.T) {
 		writer.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(
 			writer,
-			`{"status":%q,"observation_batch_id":%q,"storage_id":1,"site_id":"site-demo","sensor_id":"sensor-demo","received_at":"2026-07-21T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":%q}`,
+			`{"status":%q,"observation_batch_id":%q,"storage_id":1,"site_id":"site-demo","sensor_id":"sensor-demo","received_at":"2026-07-21T12:00:01Z","observed_asset_count":1,"normalized_asset_count":1,"message":%q,"canonical_collection_id":"col_0123456789abcdef0123456789abcdef","source_authority":"untrusted-transitional","adapter_type":"passive-sensor","compatibility_status":"canonical","evaluation_state":"queued","warnings":[]}`,
 			status, body.ObservationBatchID, message,
 		)
 	}))
