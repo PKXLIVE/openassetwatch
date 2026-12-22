@@ -33,11 +33,16 @@ export function operatorAuthority(session: OperatorSession) {
 const internalOrigin = "https://openassetwatch.invalid";
 
 const settingsPath = "/workspaces/settings";
+// Web page monitoring (EXPERIMENTAL): one exact page; its bridge and any longer path are not entry routes.
+const webMonitoringPath = "/web-monitoring";
 
-// A protected route the entry gate may render or return to: Overview, a known workspace section, or Settings.
+// A protected route the entry gate may render or return to: Overview, a known workspace section, Settings or
+// web monitoring.
 function entryRoute(value: string) {
-  // Settings is validated exactly like Overview, so its query and fragment pass the same character checks.
-  if (value.split(/[?#]/, 1)[0] === settingsPath) return operatorReturnPath("/" + value.slice(settingsPath.length)) && value;
+  // Settings and web monitoring are validated exactly like Overview, so their query and fragment pass the same
+  // character checks.
+  const path = value.split(/[?#]/, 1)[0];
+  if (path === settingsPath || path === webMonitoringPath) return operatorReturnPath("/" + value.slice(path.length)) && value;
   return operatorReturnPath(value);
 }
 

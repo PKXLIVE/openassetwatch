@@ -70,7 +70,7 @@ class AssetImportancePostgresTests(unittest.TestCase):
                 f"ALTER DATABASE \"{self.database_name}\" SET openassetwatch.isolation = 'isolated-laboratory'"
             )
         self.database_engine = create_engine(parsed.set(database=self.database_name), poolclass=NullPool)
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 26)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 27)
         self.patchers = [
             patch("app.database.get_engine", return_value=self.database_engine),
             patch("app.database.ensure_database_schema"),

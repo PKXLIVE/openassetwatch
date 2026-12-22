@@ -6,6 +6,7 @@ import { useContext, useId, useState } from "react";
 import { dashboardUrl, type Scope } from "../lib/dashboard";
 import { myWorkHref } from "../lib/my-work";
 import { suppressionReviewHref } from "../lib/suppression-review";
+import { webMonitoringHref } from "../lib/web-monitoring";
 import { sectionRoutes, workspaceHref, workspaceSections } from "../lib/workspaces";
 
 const sectionIcons: Record<string, string> = {
@@ -74,6 +75,10 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
           </li>)}
           {section.id === "findings" && reviewHref && <li>
             <Link href={reviewHref} prefetch={false} title="Suppression review" onNavigate={onNavigate}>Suppression review</Link>
+          </li>}
+          {section.id === "exposure" && <li>
+            <Link href={webMonitoringHref(scope.site)} prefetch={false} title="Web monitoring (experimental)"
+              onNavigate={onNavigate}>Web monitoring (experimental)</Link>
           </li>}
         </ul>
       </div>;
