@@ -179,6 +179,19 @@ export function sectionRoutes(section: string, scope: Pick<Scope, "site">) {
   return section === "inventory" ? [{ id: "asset-owners", label: "Asset owners", href: assetOwnersHref(scope.site) }] : [];
 }
 
+// EXPERIMENTAL source retirement: one exact site per page, entered from the Operations navigation.
+export const sourceRetirementPath = "/source-retirement";
+
+export function sourceRetirementHref(site: string) {
+  if (siteIdPattern.test(site)) return `${sourceRetirementPath}?${new URLSearchParams({ site })}`;
+}
+
+// The page's only parameter is exactly one valid site; anything else selects no site.
+export function sourceRetirementSite(params: URLSearchParams) {
+  const sites = params.getAll("site");
+  if ([...params.keys()].every(key => key === "site") && sites.length === 1 && siteIdPattern.test(sites[0])) return sites[0];
+}
+
 export function operatorReturnPath(value: string) {
   if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
   // Suppression review is admitted only in its one canonical link form; its `site` is then checked against the
@@ -189,7 +202,8 @@ export function operatorReturnPath(value: string) {
   if (path === "/asset-owners") return assetOwnersReturnPath(value);
   const section = /^\/workspaces\/([a-z]+)$/.exec(path)?.[1];
   if (path === "/" || path === "/asset-duplicates" || path === "/remediation/retests"
-    || path === "/remediation/notifications" || (section && section !== "settings" && workspacePages(section))) return value;
+    || path === "/remediation/notifications" || path === sourceRetirementPath
+    || (section && section !== "settings" && workspacePages(section))) return value;
 }
 
 export function operatorSignInHref(accountHref: string, current: string, expired: boolean) {

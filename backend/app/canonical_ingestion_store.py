@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Iterator
 
 from sqlalchemy import text
 
@@ -127,6 +128,51 @@ def _verify_bound_credential(connection: Any, *, envelope: Any) -> None:
             raise CanonicalAuthorizationRejected(
                 "bound passive-sensor credential is no longer active"
             )
+
+
+# Refusal journal names for the authenticated canonical admission routes that check source retirement.
+RETIREMENT_ROUTE_NAMES = {
+    "authenticated-endpoint": "agents.inventory",
+    "authenticated-passive-sensor": "observations.batches",
+}
+
+
+def _check_source_retirement(connection: Any, *, envelope: Any) -> None:
+    """Refuse new data from a retired source, holding the source until commit.
+
+    Only authenticated envelopes are checked: their site and source identity derive from the credential verified
+    in this transaction. Legacy and transitional identities are claimed by the submitter and are not checked.
+    """
+
+    if not envelope.source_authenticated:
+        return
+    from . import source_retirement_store as retirement
+
+    retirement.check_admission(
+        connection,
+        envelope.site_id,
+        retirement.IngestionSource(kind="ingestion", source_id=envelope.source_id),
+    )
+
+
+@contextmanager
+def _journal_retired_source(envelope: Any) -> Iterator[None]:
+    """After a retired source's admission rolled back, journal the refusal in its own transaction and re-raise."""
+
+    from . import source_retirement_store as retirement
+
+    try:
+        yield
+    except retirement.SourceRetired as refused:
+        with db.get_engine().begin() as connection:
+            retirement.journal_refusal(
+                connection,
+                refused,
+                route_name=RETIREMENT_ROUTE_NAMES[envelope.source_authority],
+                submission_sha256=envelope.payload_sha256,
+                item_count=len(envelope.assets),
+            )
+        raise
 
 
 def _upsert_source(connection: Any, *, envelope: Any) -> None:
@@ -429,10 +475,10 @@ def _persist_asset(
     return True
 
 
-def _existing_replay(connection: Any, *, envelope: Any) -> dict[str, Any] | None:
-    from .canonical_ingestion import CanonicalReplayConflict
+def _stored_collection(connection: Any, *, envelope: Any) -> Any:
+    """Read the collection already stored under this source and idempotency key. Never writes."""
 
-    existing = connection.execute(
+    return connection.execute(
         text(
             """
             SELECT canonical_collection_id, payload_sha256,
@@ -449,13 +495,22 @@ def _existing_replay(connection: Any, *, envelope: Any) -> dict[str, Any] | None
             "idempotency_key": envelope.idempotency_key,
         },
     ).mappings().one_or_none()
+
+
+def _is_identical(existing: Any, *, envelope: Any) -> bool:
+    return (
+        str(existing["canonical_collection_id"]) == envelope.canonical_collection_id
+        and str(existing["payload_sha256"]) == envelope.payload_sha256
+    )
+
+
+def _existing_replay(connection: Any, *, envelope: Any) -> dict[str, Any] | None:
+    from .canonical_ingestion import CanonicalReplayConflict
+
+    existing = _stored_collection(connection, envelope=envelope)
     if existing is None:
         return None
-    if (
-        str(existing["canonical_collection_id"])
-        != envelope.canonical_collection_id
-        or str(existing["payload_sha256"]) != envelope.payload_sha256
-    ):
+    if not _is_identical(existing, envelope=envelope):
         raise CanonicalReplayConflict("canonical idempotency content conflict")
     replay_updated = False
     # Retain bounded replay audit evidence without allowing an identical
@@ -483,6 +538,30 @@ def _existing_replay(connection: Any, *, envelope: Any) -> dict[str, Any] | None
                 outcome="success",
                 metadata={"replay_state": "identical"},
             )
+    return _replay_acknowledgement(connection, envelope=envelope, existing=existing)
+
+
+def _retired_identical_replay(connection: Any, *, envelope: Any) -> dict[str, Any] | None:
+    """The original acknowledgement for an exact redelivery of a collection a now-retired source already had accepted.
+
+    Read-only: it preserves data accepted before retirement and admits nothing. Call it only after the bound
+    credential was re-verified and the retirement was found under the same site, credential and source locks.
+    Anything other than the identical stored collection returns None and stays refused.
+    """
+
+    existing = _stored_collection(connection, envelope=envelope)
+    if (
+        existing is None
+        or existing["compatibility_collection_id"] is None
+        or not _is_identical(existing, envelope=envelope)
+    ):
+        return None
+    return _replay_acknowledgement(connection, envelope=envelope, existing=existing)
+
+
+def _replay_acknowledgement(connection: Any, *, envelope: Any, existing: Any) -> dict[str, Any]:
+    """Rebuild the stored acknowledgement and its original identifiers. Never writes."""
+
     endpoint_storage_id = None
     if envelope.adapter_type == "endpoint-agent":
         endpoint_storage_id = connection.execute(
@@ -754,6 +833,8 @@ def _finalize_mappings(
 def persist_canonical_inventory(*, envelope: Any) -> dict[str, Any]:
     """Atomically accept canonical collection, asset authority, and projections."""
 
+    from . import source_retirement_store as retirement
+
     db.ensure_database_schema()
     payload = envelope.persistence_payload()
     normalized_assets = db.normalize_local_inventory_assets(
@@ -761,7 +842,8 @@ def persist_canonical_inventory(*, envelope: Any) -> dict[str, Any]:
         site_id=envelope.site_id,
         received_at=envelope.ingested_at,
     )
-    with db.get_engine().begin() as connection:
+    # The outer manager sees a retirement refusal only after the write transaction has rolled back.
+    with _journal_retired_source(envelope), db.get_engine().begin() as connection:
         if (
             envelope.adapter_type == "python-collector"
             and envelope.site_id == "legacy-collector-default"
@@ -793,6 +875,15 @@ def persist_canonical_inventory(*, envelope: Any) -> dict[str, Any]:
                 "canonical ingestion site is not configured"
             )
         _verify_bound_credential(connection, envelope=envelope)
+        try:
+            _check_source_retirement(connection, envelope=envelope)
+        except retirement.SourceRetired:
+            # Nothing has been written yet. An exact redelivery of already accepted data keeps its original
+            # acknowledgement, read-only; anything else rolls back and is journaled by the outer manager.
+            historical = _retired_identical_replay(connection, envelope=envelope)
+            if historical is None:
+                raise
+            return historical
         _upsert_source(connection, envelope=envelope)
         _update_sensor_status(connection, envelope=envelope)
         if envelope.source_authenticated:

@@ -49,7 +49,7 @@ class TemporalPostgresTests(unittest.TestCase):
             poolclass=NullPool,
         )
         migration = migrate_database_schema(self.database_engine)
-        self.assertEqual(migration.current_version, 27)
+        self.assertEqual(migration.current_version, 28)
         self._seed_authoritative_history()
 
     def tearDown(self) -> None:

@@ -1095,13 +1095,14 @@ class MountedProductTests(SuppressionReviewPostgresTests):
         from app.schema_migrations import MIGRATION_DIRECTORY, verify_database_schema
 
         ledger = self.rows("SELECT version, name, checksum FROM oaw_schema_migrations ORDER BY version")
-        self.assertEqual([entry["version"] for entry in ledger], list(range(1, 28)))
+        self.assertEqual([entry["version"] for entry in ledger], list(range(1, 29)))
         row = ledger[25]
         self.assertEqual((row["version"], row["name"]), (26, "suppression_review"))
         self.assertEqual(row["checksum"], hashlib.sha256((MIGRATION_DIRECTORY / MIGRATION).read_bytes()).hexdigest())
         self.assertEqual((ledger[26]["version"], ledger[26]["name"]), (27, "web_monitoring"))
+        self.assertEqual((ledger[27]["version"], ledger[27]["name"]), (28, "source_retirement"))
         # Every declared table, index and check matches what PostgreSQL holds.
-        self.assertEqual(verify_database_schema(self.database_engine).current_version, 27)
+        self.assertEqual(verify_database_schema(self.database_engine).current_version, 28)
 
     def test_authenticated_refusals_are_no_store_and_each_site_sees_only_its_own_subjects(self) -> None:
         from app import suppression_review_contracts as c

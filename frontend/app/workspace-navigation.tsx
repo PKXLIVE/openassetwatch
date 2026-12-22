@@ -7,7 +7,7 @@ import { dashboardUrl, type Scope } from "../lib/dashboard";
 import { myWorkHref } from "../lib/my-work";
 import { suppressionReviewHref } from "../lib/suppression-review";
 import { webMonitoringHref } from "../lib/web-monitoring";
-import { sectionRoutes, workspaceHref, workspaceSections } from "../lib/workspaces";
+import { sectionRoutes, sourceRetirementHref, workspaceHref, workspaceSections } from "../lib/workspaces";
 
 const sectionIcons: Record<string, string> = {
   inventory: "◇", findings: "⚑", exposure: "◎", work: "☷", insights: "▥", operations: "⌁", settings: "⚙",
@@ -34,6 +34,8 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
   const id = useId();
   const links = useContext(ModuleLinks);
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  // Source retirement acts on one exact site, so its entry appears only once a site is selected.
+  const retirementHref = sourceRetirementHref(scope.site);
   // Suppression review is reviewed per site, so it is offered only once one site is selected.
   const reviewHref = scope.site ? suppressionReviewHref(scope.site) : undefined;
 
@@ -73,6 +75,9 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
             <Link href={dashboardUrl(scope, { view: link.view })} prefetch={false} title={link.label}
               aria-current={activeShortcut === link.view ? "page" : undefined} onNavigate={onNavigate}>{link.label}</Link>
           </li>)}
+          {section.id === "operations" && retirementHref && <li>
+            <Link href={retirementHref} prefetch={false} title="Source retirement" onNavigate={onNavigate}>Source retirement</Link>
+          </li>}
           {section.id === "findings" && reviewHref && <li>
             <Link href={reviewHref} prefetch={false} title="Suppression review" onNavigate={onNavigate}>Suppression review</Link>
           </li>}

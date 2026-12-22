@@ -41,17 +41,22 @@ const L_ROLES = {
 // backend/tests/test_web_monitoring_postgres.py, refuses any other target before signing in, intercepts nothing and
 // never requests a watched page or script host. Any other value than unset, empty, 0 or 1 is refused, never skipped.
 assert.ok([undefined, "", "0", "1"].includes(process.env.OAW_X_REAL_API), "Set OAW_X_REAL_API=1 to opt in, or leave it unset.");
-// The real-API ownership and suppression review checks also have their own seeded backend and trusted frontend port:
-// never with another one.
-assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API", "OAW_L_REAL_API", "OAW_X_REAL_API"]
+// Opt-in real-API acceptance of source retirement (EXPERIMENTAL). It needs a disposable, laboratory-declared backend on
+// loopback seeded by r_browser_standalone_seed in backend/tests/test_source_retirement_postgres.py, and refuses any
+// other target before signing in. Nothing is intercepted or fulfilled synthetically in this mode.
+assert.ok(process.env.OAW_R_REAL_API === undefined || process.env.OAW_R_REAL_API === "1", "OAW_R_REAL_API is either unset or exactly 1.");
+// The real-API ownership, suppression review, web monitoring and source retirement checks also have their own seeded
+// backend and trusted frontend port: never with another one.
+assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API", "OAW_L_REAL_API", "OAW_X_REAL_API", "OAW_R_REAL_API"]
   .filter(name => process.env[name] === "1").length <= 1,
-  "Run the real-API ownership, My Work, B/C/D, suppression review and web monitoring checks separately.");
+  "Run the real-API ownership, My Work, B/C/D, suppression review, web monitoring and source retirement checks separately.");
 const fSeed = process.env.OAW_F_REAL_API === "1" ? await loadFSeed() : undefined;
 const nSeed = process.env.OAW_N_REAL_API === "1" ? await loadNSeed() : undefined;
 const bcdSeed = process.env.OAW_BCD_REAL_API === "1" ? await loadBcdSeed() : undefined;
 const lSeed = process.env.OAW_L_REAL_API === "1" ? await loadLSeed() : undefined;
 const xSeed = process.env.OAW_X_REAL_API === "1" ? await loadXSeed() : undefined;
-const realSeed = fSeed ?? nSeed ?? bcdSeed ?? lSeed ?? xSeed;
+const rSeed = process.env.OAW_R_REAL_API === "1" ? await loadRSeed() : undefined;
+const realSeed = fSeed ?? nSeed ?? bcdSeed ?? lSeed ?? xSeed ?? rSeed;
 const site = realSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
 const secondSite = "second-fixture-site";
 const assetKey = "fixture asset & #key";
@@ -78,10 +83,28 @@ let ownerFixtureGrants = "viewer";
 // "viewer" is the grant every earlier check runs with. The module checks sign in again with remediation work on the
 // primary site only ("remediation"), then as an identity administrator ("identity-admin").
 let fixtureGrantMode = "viewer";
+// Source retirement signs the same synthetic account in as a site reviewer and as an administrator (the backend's
+// administrator permission set).
+let fixtureRole = "viewer";
+const fixtureOperatorId = `opr_${"4".repeat(32)}`;
+const administratorPermissions = ["audit.read", "catalog.manage", "decisions.read", "exposure.manage", "exposure.read",
+  "findings.acknowledge", "findings.read", "findings.suppress", "identity.manage", "importance.manage", "importance.read",
+  "ingestion.manage", "inventory.read", "metrics.read", "operators.manage", "ownership.manage", "policies.manage", "scope.manage",
+  "scope.read", "sites.manage", "verification.read", "work.read", "work.update", "advisor.query"].sort();
 function fixtureGrants() {
-  if (ownerFixtureGrants !== "viewer" && fixtureGrantMode !== "viewer") throw new Error("Only one fixture grant mode is active at a time.");
-  if (Object.keys(monitoringGrants).length && (ownerFixtureGrants !== "viewer" || fixtureGrantMode !== "viewer")) {
+  if ([ownerFixtureGrants, fixtureGrantMode, fixtureRole].filter(mode => mode !== "viewer").length > 1) {
     throw new Error("Only one fixture grant mode is active at a time.");
+  }
+  if (Object.keys(monitoringGrants).length && (ownerFixtureGrants !== "viewer" || fixtureGrantMode !== "viewer"
+    || fixtureRole !== "viewer")) {
+    throw new Error("Only one fixture grant mode is active at a time.");
+  }
+  if (fixtureRole !== "viewer") {
+    const administrator = fixtureRole === "administrator";
+    const permissions = ["findings.suppress", "inventory.read", "scope.manage"];
+    return { administrator, global_permissions: administrator ? administratorPermissions : [],
+      sites: [{ site_id: site, name: "Fixture site", role: "reviewer", permissions },
+        { site_id: secondSite, name: "Second fixture site", role: "reviewer", permissions }] };
   }
   if (ownerFixtureGrants === "administrator") return { administrator: true, global_permissions: ["inventory.read", "ownership.manage"], sites: [] };
   if (ownerFixtureGrants === "reviewer") {
@@ -601,6 +624,112 @@ async function moduleFixture(request, path, query, response) {
   return notFound();
 }
 
+// Synthetic source retirement API with the backend's authority rules: administrator-only ingestion.manage, session
+// CSRF and origin on writes, a recent sign-in for changes, the shown revision and one request identifier per change.
+// Only the connector and the bound-credential source are enforced; the legacy source's identity is claimed by its
+// submitter, so retiring it records the decision only ("not-wired").
+const retirementObserved = new Date(Date.now() - 3600_000).toISOString();
+const retirementRequests = [];
+const retirementState = { failNextChangeAfterCommit: false, events: new Map(), refusals: new Map(), attempts: new Map() };
+const retirementEffect = { new_data: "refused-and-journaled-where-guarded", historical_evidence: "preserved", findings: "unchanged",
+  finding_attribution: "not-established", credentials: "unchanged", dispatch: "not-enforced" };
+const enforcedIngestion = `src_${"a".repeat(32)}`;
+const legacyIngestion = `src_${"b".repeat(32)}`;
+const retirementSources = new Map([
+  [`${site}|connector:fixture-scanner:zap`, { kind: "connector", connector_id: "fixture-scanner", tool: "zap", credentials: { active: 1, total: 2 }, records: 3 }],
+  [`${site}|ingestion:${enforcedIngestion}`, { kind: "ingestion", source_id: enforcedIngestion, source_type: "endpoint-agent",
+    adapter_type: "endpoint-agent", authentication_class: "bound-credential", records: 4 }],
+  [`${site}|ingestion:${legacyIngestion}`, { kind: "ingestion", source_id: legacyIngestion, source_type: "legacy-collector",
+    adapter_type: "python-collector", authentication_class: "legacy-shared", records: 2 }],
+]);
+const retirementKey = source => source?.kind === "ingestion" ? `ingestion:${source.source_id}` : `connector:${source?.connector_id}:${source?.tool}`;
+const retirementEvents = scoped => retirementState.events.get(scoped) ?? [];
+const retirementStatus = scoped => {
+  const last = retirementEvents(scoped).at(-1);
+  return last ? [last.action === "retired" ? "retired" : "active", last.revision] : ["active", 0];
+};
+// Another administrator's change, recorded directly so the page's shown revision becomes stale.
+function recordRetirementEvent(target, key, action, requestId) {
+  const scoped = `${target}|${key}`;
+  const event = { revision: retirementStatus(scoped)[1] + 1, action, reason: "Recorded by another fixture administrator.",
+    actor_id: `opr_${"5".repeat(32)}`, recorded_at: new Date().toISOString(), request_id: requestId };
+  retirementState.events.set(scoped, [...retirementEvents(scoped), event]);
+}
+function recordRetirementRefusal(target, key) {
+  const scoped = `${target}|${key}`;
+  const refusal = { retirement_revision: retirementStatus(scoped)[1], route_name: "connectors.evidence", submission_sha256: "c".repeat(64),
+    item_count: 1, refused_at: new Date().toISOString() };
+  retirementState.refusals.set(scoped, [refusal, ...(retirementState.refusals.get(scoped) ?? [])]);
+}
+function retirementPreview(target, key, found) {
+  const scoped = `${target}|${key}`;
+  const [state, revision] = retirementStatus(scoped);
+  const source = found.kind === "connector"
+    ? { kind: "connector", connector_id: found.connector_id, tool: found.tool, source_key: key, credentials: found.credentials }
+    : { kind: "ingestion", source_id: found.source_id, source_key: key, source_type: found.source_type, adapter_type: found.adapter_type,
+      authentication_class: found.authentication_class, first_seen_at: retirementObserved, last_seen_at: retirementObserved };
+  const enforced = found.kind === "connector" || found.authentication_class === "bound-credential";
+  const refusals = retirementState.refusals.get(scoped) ?? [];
+  return { site_id: target, source, evidence: { records: found.records, first_recorded_at: retirementObserved, last_recorded_at: retirementObserved },
+    state, revision, effect: { ...retirementEffect, admission_enforcement: enforced ? "enforced" : "not-wired" },
+    history: retirementEvents(scoped), history_total: retirementEvents(scoped).length, refusals, refusals_total: refusals.length, refusals_capped: false };
+}
+async function retirementFixture(request, path, response) {
+  const [, encodedSite, previewPath] = /^\/api\/v1\/sites\/([^/]+)\/source-retirements(\/preview)?$/.exec(path);
+  const target = decodeURIComponent(encodedSite);
+  const reply = (status, body) => {
+    response.writeHead(status, { "Content-Type": "application/json" });
+    response.end(body === undefined ? undefined : JSON.stringify(body));
+  };
+  const text = request.method === "POST" ? Buffer.concat(await Array.fromAsync(request)).toString() : "";
+  const body = text ? JSON.parse(text) : undefined;
+  // Only names and shapes are recorded: which cookies and headers arrived and which body fields were forwarded.
+  retirementRequests.push({
+    method: request.method, operation: request.method === "GET" ? "list" : previewPath ? "preview" : "change", site: target,
+    cookieNames: (request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+    extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-forwarded-for"].filter(name => Object.hasOwn(request.headers, name)),
+    bodyKeys: body ? Object.keys(body).sort() : [], requestId: body?.request_id, expectedRevision: body?.expected_revision,
+  });
+  const active = !operatorFixtureExpired && !fixtureSessionRevoked && request.headers.cookie === "__Host-oaw_session=operator-fixture";
+  if (!active) return reply(401, { code: operatorFixtureExpired ? "session_expired" : "authentication_required" });
+  const administrator = fixtureRole === "administrator";
+  const known = [site, secondSite, "another-fixture-site"].includes(target);
+  if (request.method === "GET") {
+    if (previewPath || !administrator || !known) return reply(404, { detail: "site not found" });
+    const items = [...retirementState.events].filter(([scoped]) => scoped.startsWith(`${target}|`)).map(([scoped, events]) => ({
+      source_key: scoped.slice(target.length + 1), state: retirementStatus(scoped)[0], revision: events.at(-1).revision,
+      changed_at: events.at(-1).recorded_at, refused_submissions: (retirementState.refusals.get(scoped) ?? []).length, refusals_capped: false,
+    }));
+    return reply(200, { site_id: target, truncated: false, items });
+  }
+  if (request.headers.origin !== origin || request.headers["x-openassetwatch-csrf"] !== "session-csrf-fixture") return reply(403, { code: "csrf_failed" });
+  if (!administrator) return reply(403, { code: "permission_denied", detail: "this action is not allowed" });
+  if (!known) return reply(404, { detail: "site not found" });
+  const key = retirementKey(body.source);
+  const scoped = `${target}|${key}`;
+  const found = retirementSources.get(scoped);
+  if (previewPath) return found ? reply(200, retirementPreview(target, key, found)) : reply(404, { code: "source_not_found" });
+  if (Date.now() - Date.parse(fixtureAuthenticatedAt) > 5 * 60_000) return reply(403, { code: "recent_authentication_required" });
+  const asked = JSON.stringify([target, body.action, key, body.expected_revision, body.reason]);
+  const prior = retirementState.attempts.get(`${target}|${body.request_id}`);
+  if (prior) return prior.asked === asked ? reply(200, { ...prior.result, replayed: true }) : reply(409, { code: "request_conflict" });
+  if (!found) return reply(404, { code: "source_not_found" });
+  const [state, revision] = retirementStatus(scoped);
+  if (body.expected_revision !== revision) return reply(409, { code: "revision_conflict" });
+  if ((body.action === "retire") !== (state === "active")) return reply(409, { code: "state_conflict" });
+  const event = { revision: revision + 1, action: body.action === "retire" ? "retired" : "reenabled", reason: body.reason,
+    actor_id: fixtureOperatorId, recorded_at: new Date().toISOString(), request_id: body.request_id };
+  retirementState.events.set(scoped, [...retirementEvents(scoped), event]);
+  const result = { site_id: target, source_key: key, state: retirementStatus(scoped)[0], revision: event.revision, replayed: false, event };
+  retirementState.attempts.set(`${target}|${body.request_id}`, { asked, result });
+  if (retirementState.failNextChangeAfterCommit) {
+    // The change is recorded but its answer is lost, as after a dropped connection.
+    retirementState.failNextChangeAfterCommit = false;
+    return reply(500, { detail: "fixture lost the reply" });
+  }
+  return reply(200, result);
+}
+
 async function startFixtureApi() {
   const observed = new Date().toISOString();
   const server = createServer((request, response) => {
@@ -617,6 +746,10 @@ async function startFixtureApi() {
     }
     if (/^\/api\/v1\/(sites\/[^/]+\/(asset-duplicates|remediation\/retests|remediation-notifications)(\/|$)|findings\/fnd_[0-9a-f]{32}$)/.test(path)) {
       void moduleFixture(request, path, searchParams, response).catch(() => { response.writeHead(502); response.end(); });
+      return;
+    }
+    if (/^\/api\/v1\/sites\/[^/]+\/source-retirements(\/preview)?$/.test(path)) {
+      void retirementFixture(request, path, response).catch(() => { response.writeHead(502); response.end(); });
       return;
     }
     if (/^\/api\/v1\/sites\/[^/]+\/web-monitoring(?:\/|$)/.test(path)) {
@@ -793,6 +926,57 @@ async function loadBcdSeed() {
     assert.ok(credentials[role]?.username === manifest.operators[role]?.username && typeof credentials[role].password === "string"
       && /^opr_[0-9a-f]{32}$/.test(manifest.operators[role].operator_id), `The seed names the ${role} account.`);
   }
+  return { api: api.origin, port, manifest, credentials };
+}
+
+// Reads the seed manifest and credentials from protected local files outside the repository; passwords are only ever
+// typed into the sign-in form, never printed.
+async function loadRSeed() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API source retirement check never runs against fixtures.");
+  const configured = process.env.OAW_API_ORIGIN;
+  assert.ok(configured, "Set OAW_API_ORIGIN to the seeded loopback validation backend.");
+  const api = new URL(configured);
+  assert.ok(api.protocol === "http:" && ["127.0.0.1", "localhost"].includes(api.hostname) && api.port !== ""
+    && api.pathname === "/" && !api.search && !api.hash && !api.username && !api.password,
+  "OAW_API_ORIGIN must be an explicit loopback http origin; the real-API source retirement check never targets a shared deployment.");
+  const port = Number(process.env.OAW_R_FRONTEND_PORT ?? "3313");
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535, "OAW_R_FRONTEND_PORT must be the port the backend trusts.");
+  const repository = await realpath(fileURLToPath(new URL("../../", import.meta.url)));
+  const files = {};
+  for (const name of ["OAW_R_SEED_MANIFEST", "OAW_R_CREDENTIALS"]) {
+    const configuredPath = process.env[name];
+    assert.ok(configuredPath && isAbsolute(configuredPath), `Set ${name} to the absolute path the seed printed.`);
+    const resolved = await realpath(configuredPath);
+    const inside = relative(repository, resolved);
+    assert.ok(inside.startsWith("..") || isAbsolute(inside), `${name} must stay outside the repository.`);
+    const info = await stat(resolved);
+    assert.ok(info.isFile(), `${name} must name a file.`);
+    if (process.platform !== "win32") assert.equal(info.mode & 0o077, 0, `${name} must be readable only by its owner.`);
+    files[name] = resolved;
+  }
+  assert.equal(dirname(files.OAW_R_SEED_MANIFEST), dirname(files.OAW_R_CREDENTIALS), "The manifest and credentials come from one seed run.");
+  const manifest = JSON.parse(await readFile(files.OAW_R_SEED_MANIFEST, "utf8"));
+  assert.equal(manifest.contract, "oaw.r-browser-seed.v1");
+  assert.equal(manifest.synthetic, true);
+  assert.deepEqual(manifest.sites, { primary: "r-browser-a", foreign: "r-browser-b" }, "Only the synthetic seeded sites are accepted.");
+  assert.equal(manifest.frontend_origin, `http://127.0.0.1:${port}`, "The seeded backend must trust exactly this frontend origin.");
+  assert.equal(manifest.admission_enforcement, "enforced");
+  for (const [name, siteId, connector, tool] of [["active", "r-browser-a", "r-browser-scanner", "zap"],
+    ["retired", "r-browser-a", "r-browser-retired", "nuclei"], ["foreign", "r-browser-b", "r-browser-foreign", "zap"],
+    ["unknown", undefined, "r-browser-unknown", "zap"]]) {
+    const entry = manifest.sources[name];
+    assert.ok(entry?.kind === "connector" && entry.connector_id === connector && entry.tool === tool && entry.site_id === siteId
+      && entry.source_key === `connector:${connector}:${tool}`, `The seed names the synthetic ${name} source.`);
+  }
+  assert.deepEqual([manifest.sources.active.state, manifest.sources.active.revision], ["active", 0], "The browser starts from an unchanged active source.");
+  assert.deepEqual([manifest.sources.retired.state, manifest.sources.retired.revision, manifest.sources.retired.event?.revision], ["retired", 1, 1]);
+  const credentials = JSON.parse(await readFile(files.OAW_R_CREDENTIALS, "utf8"));
+  assert.deepEqual(Object.keys(credentials).sort(), ["administrator", "reviewer", "viewer"], "The seed names exactly its accounts.");
+  for (const role of Object.keys(credentials)) {
+    assert.ok(credentials[role]?.username === manifest.operators[role]?.username && typeof credentials[role].password === "string"
+      && credentials[role].password.length > 0 && /^opr_[0-9a-f]{32}$/.test(manifest.operators[role].operator_id), `The seed names the ${role} account.`);
+  }
+  assert.equal(manifest.operators.administrator.administrator, true);
   return { api: api.origin, port, manifest, credentials };
 }
 
@@ -1147,6 +1331,23 @@ try {
     } else {
       bridgeTraffic.push({ kind: "response", path: url.pathname, status: exchange.status, cacheControl: headers["cache-control"] ?? "",
         nosniff: headers["x-content-type-options"], cached: Boolean(exchange.fromDiskCache || exchange.fromPrefetchCache || exchange.fromServiceWorker) });
+    }
+  });
+  // Browser side of the source retirement bridge: header names the page sends and the cache headers of every reply.
+  const retirementBridgeResponses = [];
+  const retirementBridgeRequests = [];
+  ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method === "Network.requestWillBeSent") {
+      const request = message.params.request;
+      if (request.url.startsWith(origin) && new URL(request.url).pathname === "/source-retirement/bridge") {
+        retirementBridgeRequests.push({ method: request.method, headerNames: Object.keys(request.headers).map(name => name.toLowerCase()) });
+      }
+    } else if (message.method === "Network.responseReceived"
+      && new URL(message.params.response.url).pathname === "/source-retirement/bridge") {
+      const headers = Object.fromEntries(Object.entries(message.params.response.headers).map(([name, value]) => [name.toLowerCase(), value]));
+      retirementBridgeResponses.push({ status: message.params.response.status, cacheControl: headers["cache-control"] ?? "",
+        cached: Boolean(message.params.response.fromDiskCache || message.params.response.fromPrefetchCache) });
     }
   });
   const call = (method, params = {}) => new Promise((resolve, reject) => {
@@ -2218,6 +2419,233 @@ try {
         monitoringBrowserActive = false;
         operatorFixtureExpired = false;
         resetMonitoringFixture();
+      }
+    }
+    if (useFixtures) {
+      // EXPERIMENTAL source retirement, entered from Operations for the selected site, against the synthetic API.
+      const panel = 'section[aria-label="Sources you stopped using"]';
+      const lookup = `${panel} > form:nth-of-type(1)`;
+      const confirmForm = `${panel} form[aria-label="What happens"]`;
+      const confirmButton = `${confirmForm} > button`;
+      const retirementPage = target => `${origin}/source-retirement?${new URLSearchParams({ site: target })}`;
+      const pageTitle = target => waitFor(() => evaluate(`document.querySelector("main h1")?.textContent === ${JSON.stringify(`Source retirement in ${target}`)}`),
+        `source retirement page for ${target}`);
+      const statusText = () => evaluate(`[...document.querySelectorAll('${panel} [role=status]')].map(node => node.textContent).join(" | ")`);
+      const statusShows = (text, label) => waitFor(async () => (await statusText()).includes(text), label);
+      const detail = label => evaluate(`[...document.querySelectorAll('${confirmForm} .workspace-detail')]
+        .find(row => row.querySelector("dt").textContent === ${JSON.stringify(label)})?.querySelector("dd").textContent ?? null`);
+      const detailIs = (label, value) => waitFor(async () => await detail(label) === value, `${label} ${value}`);
+      const history = () => evaluate(`[...document.querySelectorAll('${confirmForm} ol li')].map(item => item.textContent)`);
+      const fillText = async (selector, value) => {
+        await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+        await evaluate(`(() => { const field = document.querySelector(${JSON.stringify(selector)}); field.focus(); field.select(); })()`);
+        await call("Input.insertText", { text: value });
+      };
+      const chooseOption = (index, value) => evaluate(`(() => {
+        const select = document.querySelectorAll('${lookup} select')[${index}];
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, ${JSON.stringify(value)});
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      const previewShown = key => waitFor(() => evaluate(`document.querySelector('${confirmForm} h4')?.textContent === ${JSON.stringify(key)}`), `preview of ${key}`);
+      const openListed = async listed => {
+        await waitFor(() => evaluate(`[...document.querySelectorAll('${panel} ul button')].some(button => button.textContent === ${JSON.stringify(listed)})`), `listed ${listed}`);
+        await evaluate(`[...document.querySelectorAll('${panel} ul button')].find(button => button.textContent === ${JSON.stringify(listed)}).focus()`);
+        await key("Enter", 13);
+      };
+      const confirmChange = async reason => {
+        await fillText(`${confirmForm} textarea`, reason);
+        await waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(confirmButton)}).disabled`), "confirm enabled");
+        await activate(confirmButton);
+      };
+      const shape = request => ({ method: request.method, operation: request.operation, site: request.site, cookieNames: request.cookieNames,
+        extraHeaders: request.extraHeaders, bodyKeys: request.bodyKeys });
+      const forwarded = (method, operation, target, bodyKeys) => ({ method, operation, site: target, cookieNames: ["__Host-oaw_session"], extraHeaders: [], bodyKeys });
+      const connectorKey = "connector:fixture-scanner:zap";
+
+      // The entry sits under Operations and carries exactly the selected site.
+      await call("Page.navigate", { url: `${origin}/?${scope}` });
+      if (width === 390) await activate('button[aria-label="Open navigation"]');
+      await activate(`${sections} button[title="Operations"]`);
+      const retirementLink = `${sections} a[title="Source retirement"]`;
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(retirementLink)})?.getClientRects().length)`), "source retirement navigation entry");
+      assert.equal(await evaluate(`document.querySelector(${JSON.stringify(retirementLink)}).getAttribute("href")`), `/source-retirement?${new URLSearchParams({ site })}`);
+      const beforeViewer = retirementRequests.length;
+      await activate(retirementLink);
+      await pageTitle(site);
+      // A viewer is refused on the page itself and starts no source retirement read or write.
+      await statusShows("Only an administrator can stop using a source.", "viewer refused");
+      assert.equal(await evaluate(`Boolean(document.querySelector('${panel} form'))`), false);
+      assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Source retirement should fit its viewport.");
+      assert.equal(retirementRequests.length, beforeViewer, "A viewer starts no source retirement request.");
+      await capture("source-retirement-viewer", width);
+
+      if (width === 1280) {
+        try {
+          fixtureRole = "reviewer";
+          await call("Page.reload");
+          await pageTitle(site);
+          await statusShows("Only an administrator can stop using a source.", "reviewer refused");
+          assert.equal(await evaluate(`Boolean(document.querySelector('${panel} form'))`), false);
+          // An ungranted site never renders: the entry gate falls back to the Overview.
+          await call("Page.navigate", { url: retirementPage("another-fixture-site") });
+          await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), "ungranted retirement site falls back");
+          assert.equal(retirementRequests.length, beforeViewer, "A reviewer starts no source retirement request.");
+
+          fixtureRole = "administrator";
+          fixtureAuthenticatedAt = new Date().toISOString();
+          await call("Page.navigate", { url: retirementPage(site) });
+          await pageTitle(site);
+          await waitFor(() => evaluate(`document.querySelector('${panel}')?.textContent.includes("None in this site.")`), "empty retirement list");
+          assert.deepEqual(shape(retirementRequests.at(-1)), forwarded("GET", "list", site, []));
+
+          // Preview first: the decision shows what is kept and that the connector's admission is enforced.
+          await fillText(`${lookup} input`, "fixture-scanner");
+          await chooseOption(1, "zap");
+          await activate(`${lookup} button`);
+          await previewShown(connectorKey);
+          assert.deepEqual(shape(retirementRequests.at(-1)), forwarded("POST", "preview", site, ["source"]));
+          assert.equal(await detail("State"), "In use (revision 0)");
+          assert.equal(await detail("Recorded connector evidence kept"), "3");
+          assert.equal(await detail("Refused submissions"), "0");
+          assert.equal(await evaluate(`Boolean(document.querySelector('${confirmForm} [role=note]'))`), false);
+          assert.ok(await evaluate(`document.querySelector('${confirmForm} ul').textContent.includes("New data from this source will be refused, and each refusal recorded.")`));
+          assert.equal(await evaluate(`document.querySelector(${JSON.stringify(confirmButton)}).disabled`), true, "No change without a reason.");
+          await capture("source-retirement-preview", width);
+
+          // The reply to a recorded change is lost; confirming again replays the same request instead of acting twice.
+          retirementState.failNextChangeAfterCommit = true;
+          await confirmChange("Scanner replaced by the new fixture deployment.");
+          await statusShows("Source retirement is unavailable. Try again shortly.", "lost change reply");
+          await waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(confirmButton)}).disabled`), "confirm ready after a lost reply");
+          await activate(confirmButton);
+          await statusShows("This change was already recorded.", "replayed change");
+          const firstChanges = retirementRequests.filter(request => request.operation === "change");
+          assert.equal(firstChanges.length, 2);
+          assert.deepEqual(firstChanges.map(shape), [1, 2].map(() => forwarded("POST", "change", site, ["action", "expected_revision", "reason", "request_id", "source"])));
+          assert.equal(firstChanges[0].requestId, firstChanges[1].requestId, "A retried change keeps its request identifier.");
+          assert.deepEqual(firstChanges.map(request => request.expectedRevision), [0, 0]);
+          assert.equal(retirementEvents(`${site}|${connectorKey}`).length, 1, "The replay recorded nothing new.");
+          await detailIs("State", "Stopped (revision 1)");
+          assert.equal(await detail("Recorded connector evidence kept"), "3");
+          assert.deepEqual((await history()).map(entry => entry.startsWith(`Stopped by ${fixtureOperatorId}`)), [true]);
+          await waitFor(() => evaluate(`document.querySelector('${panel} > ul')?.textContent.includes("Stopped, 0 refused")`), "retired source listed");
+
+          // A refusal journaled by an authenticated admission is shown; the evidence count is unchanged.
+          recordRetirementRefusal(site, connectorKey);
+          await openListed(connectorKey);
+          await detailIs("Refused submissions", "1");
+          assert.equal(await detail("Recorded connector evidence kept"), "3");
+
+          // Re-enable from the shown revision; history and the refusal journal are kept.
+          assert.equal(await evaluate(`document.querySelector(${JSON.stringify(confirmButton)}).textContent`), "Use this source again");
+          await confirmChange("Scanner returned to service after the fixture review.");
+          await statusShows("This source is marked as in use again.", "re-enabled");
+          await detailIs("State", "In use (revision 2)");
+          assert.equal(await detail("Recorded connector evidence kept"), "3");
+          assert.equal(await detail("Refused submissions"), "1");
+          assert.deepEqual((await history()).map(entry => entry.split(" by ")[0]), ["Stopped", "Used again"]);
+
+          // Another administrator changed the source: the stale revision is refused and the latest state shown.
+          recordRetirementEvent(site, connectorKey, "retired", "fixture-other-admin-0001");
+          await confirmChange("Scanner retired again after the fixture audit.");
+          await statusShows("This source changed in another session.", "revision conflict");
+          await detailIs("State", "Stopped (revision 3)");
+          assert.equal(retirementRequests.filter(request => request.operation === "change").at(-1).expectedRevision, 2);
+          assert.equal(retirementEvents(`${site}|${connectorKey}`).length, 3, "The conflicting change recorded nothing.");
+          assert.deepEqual((await history()).map(entry => entry.split(" by ")[0]), ["Stopped", "Used again", "Stopped"]);
+
+          // A bound-credential source is enforced; a legacy source's claimed identity is not, and the page says so.
+          await chooseOption(0, "ingestion");
+          await fillText(`${lookup} input`, enforcedIngestion);
+          await activate(`${lookup} button`);
+          await previewShown(`ingestion:${enforcedIngestion}`);
+          assert.equal(await detail("Recorded collections kept"), "4");
+          assert.equal(await evaluate(`Boolean(document.querySelector('${confirmForm} [role=note]'))`), false);
+          await fillText(`${lookup} input`, legacyIngestion);
+          await activate(`${lookup} button`);
+          await previewShown(`ingestion:${legacyIngestion}`);
+          await waitFor(() => evaluate(`document.querySelector('${confirmForm} [role=note]')?.textContent.includes("Admission enforcement is not active yet.")`), "not-wired notice");
+          assert.ok(await evaluate(`document.querySelector('${confirmForm} ul').textContent.includes("Where enforcement is enabled, new data from this source will be refused")`));
+          await capture("source-retirement-not-wired", width);
+          await confirmChange("Legacy collector decommissioned in the fixture lab.");
+          await statusShows("The decision is recorded. Admission enforcement is not active yet, so new data is not refused.", "not-wired retirement");
+          await detailIs("State", "Stopped (revision 1)");
+          assert.equal(await detail("Recorded collections kept"), "2");
+
+          // Another site has its own sources and list: the first site's connector is not found there.
+          await call("Page.navigate", { url: retirementPage(secondSite) });
+          await pageTitle(secondSite);
+          await waitFor(() => evaluate(`document.querySelector('${panel}')?.textContent.includes("None in this site.")`), "second site list");
+          await fillText(`${lookup} input`, "fixture-scanner");
+          await chooseOption(1, "zap");
+          await activate(`${lookup} button`);
+          await statusShows("This source is not recorded in the selected site.", "connector absent from the second site");
+          assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(confirmForm)}))`), false);
+          assert.deepEqual(shape(retirementRequests.at(-1)), forwarded("POST", "preview", secondSite, ["source"]));
+
+          // A change needs a recent sign-in: an older one is refused and nothing is recorded.
+          fixtureAuthenticatedAt = new Date(Date.now() - 10 * 60_000).toISOString();
+          await call("Page.navigate", { url: retirementPage(site) });
+          await pageTitle(site);
+          await openListed(`ingestion:${legacyIngestion}`);
+          await detailIs("State", "Stopped (revision 1)");
+          await confirmChange("Legacy collector needed again for the fixture lab.");
+          await statusShows("Confirm your password, then try again.", "step-up required");
+          assert.equal(retirementEvents(`${site}|ingestion:${legacyIngestion}`).length, 1);
+          fixtureAuthenticatedAt = new Date().toISOString();
+
+          // An expired session shows the sign-in entry in place and starts no request; signing in returns here.
+          const beforeExpiry = retirementRequests.length;
+          operatorFixtureExpired = true;
+          await call("Page.navigate", { url: retirementPage(site) });
+          await waitFor(() => evaluate('document.querySelector("main.operator-entry [role=status]")?.textContent.includes("Your operator session expired.") ?? false'), "expired retirement entry");
+          await assertNoShell("for an expired session at source retirement");
+          assert.equal(await evaluate(`Boolean(document.querySelector('${panel}'))`), false);
+          assert.equal(retirementRequests.length, beforeExpiry, "An expired session starts no source retirement request.");
+          await entryFill("username", "fixture-operator");
+          await entryFill("password", fixturePassword);
+          await activate(entrySubmit);
+          await pageTitle(site);
+          await waitFor(() => evaluate(`document.querySelector('${panel} > ul')?.textContent.includes(${JSON.stringify(connectorKey)}) ?? false`), "list after signing in again");
+
+          // The bridge refuses before any upstream call: no session, cross-site, unknown fields, missing origin.
+          const bridge = `${origin}/source-retirement/bridge`;
+          const sessionCookie = "__Host-oaw_session=operator-fixture";
+          const preview = JSON.stringify({ operation: "preview", site_id: site, source: { kind: "connector", connector_id: "fixture-scanner", tool: "zap" } });
+          const writeHeaders = { Cookie: sessionCookie, "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": "session-csrf-fixture" };
+          const beforeProbes = retirementRequests.length;
+          for (const [label, query, init, status] of [
+            ["no session", `?site_id=${site}`, {}, 401],
+            ["cross-site read", `?site_id=${site}`, { headers: { Cookie: sessionCookie, "Sec-Fetch-Site": "cross-site" } }, 403],
+            ["extra read parameter", `?site_id=${site}&actor_id=${fixtureOperatorId}`, { headers: { Cookie: sessionCookie } }, 400],
+            ["dot-only site", "?site_id=..", { headers: { Cookie: sessionCookie } }, 400],
+            ["write without origin", "", { method: "POST", headers: writeHeaders, body: preview }, 403],
+            ["cross-site write", "", { method: "POST", headers: { ...writeHeaders, Origin: origin, "Sec-Fetch-Site": "cross-site" }, body: preview }, 403],
+            ["claimed actor", "", { method: "POST", headers: { ...writeHeaders, Origin: origin },
+              body: JSON.stringify({ ...JSON.parse(preview), actor_id: fixtureOperatorId }) }, 400],
+          ]) {
+            const response = await fetch(bridge + query, { ...init, redirect: "manual" });
+            assert.equal(response.status, status, `bridge ${label}`);
+            assert.equal(response.headers.get("cache-control"), "no-store", `bridge ${label} is not cached`);
+            await response.body?.cancel();
+          }
+          assert.equal(retirementRequests.length, beforeProbes, "Refused bridge requests reach no upstream route.");
+          const page = await fetch(retirementPage(site), { headers: { Cookie: sessionCookie }, redirect: "manual" });
+          assert.equal(page.status, 200);
+          assert.match(page.headers.get("cache-control") ?? "", /no-store/, "The signed-in page is not cached.");
+          await page.body?.cancel();
+
+          assert.ok(retirementBridgeResponses.length >= 15, "The browser exercised the bridge.");
+          assert.deepEqual(retirementBridgeResponses.filter(response => response.cacheControl !== "no-store"), [],
+            "Every bridge answer the browser saw is no-store.");
+          assert.ok(retirementRequests.every(request => request.cookieNames.join() === "__Host-oaw_session" && request.extraHeaders.length === 0),
+            "Upstream retirement requests carry only the session cookie.");
+        } finally {
+          fixtureRole = "viewer";
+          operatorFixtureExpired = false;
+          retirementState.failNextChangeAfterCommit = false;
+          fixtureAuthenticatedAt = new Date().toISOString();
+        }
       }
     }
     completed.push(width);
@@ -3894,6 +4322,299 @@ try {
       finalRevision: revision, intercepted: interceptedRequests, externalRequests: xExternalRequests.length };
   }
   assert.ok(!xSeed || xReceipt, "The real-API web monitoring check ran to completion.");
+  let rReceipt;
+  if (rSeed) {
+    // Real-API source retirement acceptance: the seeded synthetic backend, real sessions per role, the real page, bridge
+    // and answers. Writes touch only the seeded synthetic connector rows in site A; site B is only read.
+    const { manifest, credentials } = rSeed;
+    const primary = manifest.sites.primary;
+    const foreign = manifest.sites.foreign;
+    const sources = manifest.sources;
+    const operatorId = role => manifest.operators[role].operator_id;
+    const ref = name => ({ kind: "connector", connector_id: sources[name].connector_id, tool: sources[name].tool });
+    const activeKey = sources.active.source_key;
+    const retiredKey = sources.retired.source_key;
+    const panel = 'section[aria-label="Sources you stopped using"]';
+    const lookup = `${panel} > form:nth-of-type(1)`;
+    const confirmForm = `${panel} form[aria-label="What happens"]`;
+    const confirmButton = `${confirmForm} > button`;
+    const retirementPage = target => `${origin}/source-retirement?${new URLSearchParams({ site: target })}`;
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const pageTitle = target => waitFor(() => evaluate(`document.querySelector("main h1")?.textContent === ${JSON.stringify(`Source retirement in ${target}`)}`),
+      `source retirement page for ${target}`);
+    const statusText = () => evaluate(`[...document.querySelectorAll('${panel} [role=status]')].map(node => node.textContent).join(" | ")`);
+    const statusShows = (text, label) => waitFor(async () => (await statusText()).includes(text), label);
+    const detail = label => evaluate(`[...document.querySelectorAll('${confirmForm} .workspace-detail')]
+      .find(row => row.querySelector("dt").textContent === ${JSON.stringify(label)})?.querySelector("dd").textContent ?? null`);
+    const detailIs = (label, value) => waitFor(async () => await detail(label) === value, `${label} ${value}`);
+    const history = () => evaluate(`[...document.querySelectorAll('${confirmForm} ol li')].map(item => item.textContent)`);
+    const listed = () => evaluate(`[...document.querySelectorAll('${panel} > ul li')].map(item => item.textContent).sort()`);
+    const fillText = async (selector, value) => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+      await evaluate(`(() => { const field = document.querySelector(${JSON.stringify(selector)}); field.focus(); field.select(); })()`);
+      await call("Input.insertText", { text: value });
+    };
+    const chooseOption = (index, value) => evaluate(`(() => {
+      const select = document.querySelectorAll('${lookup} select')[${index}];
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, ${JSON.stringify(value)});
+      select.dispatchEvent(new Event("change", { bubbles: true }));
+    })()`);
+    const previewShown = sourceKey => waitFor(() => evaluate(`document.querySelector('${confirmForm} h4')?.textContent === ${JSON.stringify(sourceKey)}`), `preview of ${sourceKey}`);
+    const openListed = async sourceKey => {
+      await waitFor(() => evaluate(`[...document.querySelectorAll('${panel} ul button')].some(button => button.textContent === ${JSON.stringify(sourceKey)})`), `listed ${sourceKey}`);
+      await evaluate(`[...document.querySelectorAll('${panel} ul button')].find(button => button.textContent === ${JSON.stringify(sourceKey)}).focus()`);
+      await key("Enter", 13);
+      await previewShown(sourceKey);
+    };
+    // Looks a connector up through the page; waits for the bridge answer rather than a message left from earlier.
+    const lookUpConnector = async name => {
+      await fillText(`${lookup} input`, sources[name].connector_id);
+      await chooseOption(1, sources[name].tool);
+      const before = retirementBridgeResponses.length;
+      await activate(`${lookup} button`);
+      await waitFor(() => retirementBridgeResponses.length > before, `bridge answer for ${name}`);
+    };
+    const confirmChange = async reason => {
+      await fillText(`${confirmForm} textarea`, reason);
+      await waitFor(() => evaluate(`!document.querySelector(${JSON.stringify(confirmButton)}).disabled`), "confirm enabled");
+      await activate(confirmButton);
+    };
+    const inPage = async expression => {
+      const result = await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+      assert.ok(!result.exceptionDetails, "Browser request failed.");
+      return result.result.value;
+    };
+    // The page's own same-origin bridge, called as the page calls it: the CSRF token only on writes, never an actor.
+    const bridge = (payload, extra = {}) => inPage(`(async () => {
+      const init = { cache: "no-store", redirect: "error" };
+      let path = "/source-retirement/bridge";
+      if (${JSON.stringify(payload === undefined)}) path += "?" + new URLSearchParams({ site_id: ${JSON.stringify(primary)} });
+      else {
+        const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+        Object.assign(init, { method: "POST", body: ${JSON.stringify(JSON.stringify({ ...payload, ...extra }))},
+          headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": session.csrf_token } });
+      }
+      const response = await fetch(path, init);
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const previewOf = (name, target = primary) => bridge({ operation: "preview", site_id: target, source: ref(name) });
+    const changeOf = (name, action, expected_revision, reason, request_id) =>
+      bridge({ operation: "change", site_id: primary, action, source: ref(name), expected_revision, reason, request_id });
+    const refused = (reply, status, label, code) => {
+      assert.equal(reply.status, status, `${label}: refused`);
+      assert.match(reply.cache, /\bno-store\b/, `${label}: refusal is no-store`);
+      if (code) assert.equal(reply.body?.code, code, `${label}: ${code}`);
+    };
+    const sessionView = () => inPage(`(async () => {
+      const response = await fetch("/api/operator/session", { cache: "no-store" });
+      const view = response.ok ? await response.json() : null;
+      return { status: response.status, operator: view?.account.operator_id, administrator: view?.administrator,
+        sites: view?.sites.map(grant => [grant.site_id, grant.role]) };
+    })()`);
+    const signIn = async role => {
+      await navigateFresh(origin + "/");
+      await enterWorkspace(credentials[role].username, credentials[role].password);
+      const view = await sessionView();
+      assert.equal(view.status, 200);
+      assert.equal(view.operator, operatorId(role), `The ${role} session belongs to the seeded account.`);
+      assert.equal(await evaluate('document.cookie.includes("__Host-oaw_session")'), false, "Session cookie remains HttpOnly.");
+      return view;
+    };
+    const signOut = async () => {
+      const status = await inPage(`(async () => {
+        const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+        return (await fetch("/api/operator/logout", { method: "POST", cache: "no-store", redirect: "error",
+          headers: { "X-OpenAssetWatch-CSRF": session.csrf_token } })).status;
+      })()`);
+      assert.equal(status, 204);
+      await navigateFresh(origin + "/");
+      await waitFor(atEntry, "standalone entry after sign-out");
+    };
+    const overviewFallback = label => waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), label);
+    const viewport = width => call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
+    await viewport(1280);
+
+    // Binding before any write: the seeded administrator's server-generated account and only the synthetic sites.
+    const binding = await signIn("administrator");
+    assert.equal(binding.administrator, true);
+    assert.deepEqual(binding.sites.map(([id]) => id).sort(), [primary, foreign], "The backend holds only the synthetic seeded sites.");
+    await signOut();
+
+    // A site viewer or reviewer is refused on the page itself, and the real backend refuses them behind the bridge.
+    const roleRefusals = {};
+    for (const role of ["viewer", "reviewer"]) {
+      const view = await signIn(role);
+      assert.equal(view.administrator, false);
+      assert.deepEqual(view.sites, [[primary, role]]);
+      const beforePage = retirementBridgeResponses.length;
+      for (const width of role === "viewer" ? [1280, 390] : [1280]) {
+        await viewport(width);
+        await navigateFresh(retirementPage(primary));
+        await pageTitle(primary);
+        await statusShows("Only an administrator can stop using a source.", `${role} refused at ${width}`);
+        assert.equal(await evaluate(`Boolean(document.querySelector('${panel} form'))`), false, `${role} sees no source form.`);
+        assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Source retirement should fit its viewport.");
+        await capture(`r-real-${role}`, width);
+      }
+      await viewport(1280);
+      assert.equal(retirementBridgeResponses.length, beforePage, `The ${role} page starts no source retirement request.`);
+      const list = await bridge();
+      refused(list, 404, `${role} list`);
+      refused(await previewOf("active"), 403, `${role} preview`);
+      const denied = await changeOf("active", "retire", 0, `Refused ${role} attempt from the browser check`, `r-real-${role}-0001`);
+      refused(denied, 403, `${role} change`, "permission_denied");
+      roleRefusals[role] = { list: list.status, preview: 403, change: denied.status };
+      // Site B is not granted: its page never renders and falls back to the Overview.
+      await navigateFresh(retirementPage(foreign));
+      await overviewFallback(`${role} ungranted site falls back`);
+      await signOut();
+    }
+
+    // A freshly signed-in administrator manages only the synthetic site A connectors.
+    const administrator = await signIn("administrator");
+    assert.equal(administrator.administrator, true);
+    await navigateFresh(retirementPage(primary));
+    await pageTitle(primary);
+    await waitFor(async () => (await listed()).length === 1, "seeded retirement listed");
+    assert.deepEqual(await listed(), [`${retiredKey} Stopped, 0 refused`], "Only the seed's retirement is listed.");
+    // The seed's retirement and its history, recorded through the mounted route.
+    await openListed(retiredKey);
+    await detailIs("State", "Stopped (revision 1)");
+    const seededHistory = await history();
+    assert.equal(seededHistory.length, 1);
+    assert.ok(seededHistory[0].startsWith(`Stopped by ${operatorId("administrator")}`) && seededHistory[0].endsWith(sources.retired.event.reason),
+      "The seeded retirement's actor and reason are shown.");
+
+    // Preview first: the decision shows what is kept and that the connector's admission is enforced.
+    await lookUpConnector("active");
+    await previewShown(activeKey);
+    assert.equal(await detail("State"), "In use (revision 0)");
+    assert.equal(await detail("Recorded connector evidence kept"), String(sources.active.evidence_records));
+    assert.equal(await detail("Refused submissions"), "0");
+    assert.equal(await evaluate(`Boolean(document.querySelector('${confirmForm} [role=note]'))`), false, "Connector admission is enforced.");
+    assert.ok(await evaluate(`document.querySelector('${confirmForm} ul').textContent.includes("New data from this source will be refused, and each refusal recorded.")`));
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(confirmButton)}).disabled`), true, "No change without a reason.");
+    await capture("r-real-preview", 1280);
+
+    // Retire through the page.
+    const retireReason = "Synthetic scanner stopped by the real browser check";
+    await confirmChange(retireReason);
+    await statusShows("New data from this source is now refused. Findings and evidence are unchanged.", "retired through the page");
+    await detailIs("State", "Stopped (revision 1)");
+    assert.equal(await detail("Recorded connector evidence kept"), String(sources.active.evidence_records), "Evidence is kept.");
+
+    // Replaying the page's own request returns the recorded outcome; conflicting and stale attempts record nothing.
+    const afterRetire = await previewOf("active");
+    assert.equal(afterRetire.status, 200);
+    assert.equal(afterRetire.body.result.history.length, 1);
+    const [pageEvent] = afterRetire.body.result.history;
+    assert.deepEqual([pageEvent.revision, pageEvent.action, pageEvent.reason, pageEvent.actor_id],
+      [1, "retired", retireReason, operatorId("administrator")]);
+    assert.match(pageEvent.request_id, /^ui-/, "The page generated the request identifier.");
+    const replay = await changeOf("active", "retire", 0, retireReason, pageEvent.request_id);
+    assert.equal(replay.status, 200);
+    assert.match(replay.cache, /\bno-store\b/);
+    assert.deepEqual([replay.body.result.replayed, replay.body.result.state, replay.body.result.revision], [true, "retired", 1]);
+    assert.deepEqual(replay.body.result.event, pageEvent, "A replay answers with the recorded event.");
+    refused(await changeOf("active", "retire", 0, "A different explanation for the same request", pageEvent.request_id),
+      409, "reused request identifier", "request_conflict");
+    refused(await changeOf("active", "reenable", 0, "Stale revision from the real browser check", "r-real-stale-0001"),
+      409, "stale revision", "revision_conflict");
+    refused(await changeOf("active", "retire", 1, "Second retirement from the real browser check", "r-real-twice-0001"),
+      409, "already retired", "state_conflict");
+    refused(await bridge({ operation: "preview", site_id: primary, source: ref("active") }, { actor_id: operatorId("viewer") }),
+      400, "claimed actor");
+    assert.equal((await previewOf("active")).body.result.history.length, 1, "Replays and refusals recorded nothing new.");
+
+    // Re-enable from the shown revision, after a fresh page; history and evidence are kept.
+    await navigateFresh(retirementPage(primary));
+    await pageTitle(primary);
+    await waitFor(async () => (await listed()).length === 2, "both retirements listed");
+    assert.deepEqual(await listed(), [`${activeKey} Stopped, 0 refused`, `${retiredKey} Stopped, 0 refused`].sort());
+    await openListed(activeKey);
+    await detailIs("State", "Stopped (revision 1)");
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(confirmButton)}).textContent`), "Use this source again");
+    await confirmChange("Synthetic scanner used again after the real browser check");
+    await statusShows("This source is marked as in use again.", "re-enabled through the page");
+    await detailIs("State", "In use (revision 2)");
+    assert.equal(await detail("Recorded connector evidence kept"), String(sources.active.evidence_records));
+    assert.deepEqual((await history()).map(entry => entry.split(" by ")[0]), ["Stopped", "Used again"]);
+    await waitFor(async () => (await listed()).includes(`${activeKey} In use again, 0 refused`), "re-enabled source listed");
+
+    // The seed's retirement is untouched: same state, same history on the page and through the bridge.
+    await openListed(retiredKey);
+    await detailIs("State", "Stopped (revision 1)");
+    assert.deepEqual(await history(), seededHistory, "The seeded history is preserved.");
+    const kept = await previewOf("retired");
+    assert.deepEqual([kept.status, kept.body.result.state, kept.body.result.revision], [200, "retired", 1]);
+    assert.deepEqual(kept.body.result.history, [sources.retired.event], "The seeded event is unchanged.");
+
+    // From site A, site B's source is indistinguishable from a source recorded nowhere, on the page and the bridge.
+    const pageAnswers = {};
+    for (const name of ["foreign", "unknown"]) {
+      await lookUpConnector(name);
+      await statusShows("This source is not recorded in the selected site.", `${name} not recorded in site A`);
+      assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(confirmForm)}))`), false);
+      pageAnswers[name] = [retirementBridgeResponses.at(-1).status, await statusText()];
+    }
+    assert.deepEqual(pageAnswers.foreign, pageAnswers.unknown);
+    const bridgeAnswers = {};
+    for (const name of ["foreign", "unknown"]) {
+      const previewed = await previewOf(name);
+      const changed = await changeOf(name, "retire", 0, "Cross-site probe from the real browser check", `r-real-${name}-0001`);
+      refused(previewed, 404, `${name} preview from site A`, "source_not_found");
+      refused(changed, 404, `${name} change from site A`, "source_not_found");
+      bridgeAnswers[name] = [previewed, changed];
+    }
+    assert.deepEqual(bridgeAnswers.foreign, bridgeAnswers.unknown, "Site B's source answers exactly as an unknown source.");
+    // Site B's own page shows the source exists there, unchanged; site A's connector is not recorded there.
+    await navigateFresh(retirementPage(foreign));
+    await pageTitle(foreign);
+    await waitFor(() => evaluate(`document.querySelector('${panel}')?.textContent.includes("None in this site.")`), "site B has no retirements");
+    await lookUpConnector("foreign");
+    await previewShown(sources.foreign.source_key);
+    assert.equal(await detail("State"), "In use (revision 0)");
+    await lookUpConnector("active");
+    await statusShows("This source is not recorded in the selected site.", "site A connector not recorded in site B");
+    const foreignView = await previewOf("foreign", foreign);
+    assert.deepEqual([foreignView.status, foreignView.body.result.revision, foreignView.body.result.history], [200, 0, []]);
+
+    // Final recorded state through the real backend.
+    const finalActive = await previewOf("active");
+    assert.deepEqual([finalActive.body.result.state, finalActive.body.result.revision], ["active", 2]);
+    assert.deepEqual(finalActive.body.result.history.map(event => [event.revision, event.action, event.actor_id]),
+      [[1, "retired", operatorId("administrator")], [2, "reenabled", operatorId("administrator")]]);
+    assert.equal(finalActive.body.result.evidence.records, sources.active.evidence_records);
+    await signOut();
+    refused(await bridge(), 401, "signed-out list");
+
+    // The bridge refuses before any upstream call without a session, cross-site, or without an origin.
+    const bridgeUrl = `${origin}/source-retirement/bridge`;
+    const probe = JSON.stringify({ operation: "preview", site_id: primary, source: ref("active") });
+    for (const [label, query, init, status] of [
+      ["no session", `?site_id=${primary}`, {}, 401],
+      ["write without session", "", { method: "POST", headers: { "Content-Type": "application/json", Origin: origin }, body: probe }, 401],
+      ["dot-only site", "?site_id=..", { headers: { Cookie: "__Host-oaw_session=not-a-session" } }, 400],
+    ]) {
+      const response = await fetch(bridgeUrl + query, { ...init, redirect: "manual" });
+      assert.equal(response.status, status, `bridge ${label}`);
+      assert.equal(response.headers.get("cache-control"), "no-store", `bridge ${label} is not cached`);
+      await response.body?.cancel();
+    }
+
+    assert.deepEqual(retirementBridgeResponses.filter(response => response.cacheControl !== "no-store" || response.cached), [],
+      "Every bridge answer the browser saw is no-store and none came from a cache.");
+    assert.deepEqual(retirementBridgeRequests.filter(entry => entry.headerNames.some(name => /^(authorization|x-openassetwatch-.*token)$/.test(name))), []);
+    assert.deepEqual(retirementBridgeRequests.filter(entry => entry.method === "POST" && !entry.headerNames.includes("x-openassetwatch-csrf")), []);
+    assert.equal(interceptedRequests, 0, "No browser request was intercepted or fulfilled synthetically.");
+    rReceipt = { active: { state: "active", revision: 2, events: 2, evidence_records: sources.active.evidence_records },
+      seeded_retirement: { state: "retired", revision: 1, history_preserved: true }, foreign: { revision: 0, history: 0 },
+      replayed: true, refusals: roleRefusals, bridge_exchanges: retirementBridgeResponses.length };
+  }
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
   if (fSeed) {
@@ -3923,7 +4644,12 @@ try {
   } else if (xSeed) {
     console.log(JSON.stringify({ result: "PASS", check: "real-API web monitoring (EXPERIMENTAL)", api: "seeded loopback validation API (real, no interception)",
       site, foreignSite: xSeed.manifest.sites.foreign, roles: ["administrator", "viewer", "reviewer"], intercepted: 0, receipt: xReceipt }));
-  } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, local Software, Findings and Vulnerabilities views, site-scoped Asset owners (navigation, viewer read-only, reviewer and administrator changes, stale revision, safe retry, cross-site denial, expiry), and experimental web monitoring (site-scoped listing, capture history, duplicate replay, authorized pause/resume and conflict, viewer, cross-site, withdrawn-grant, expired-scope and expired-session denial, no-store, no external requests)" : undefined,
+  } else if (rSeed) {
+    console.log(JSON.stringify({ result: "PASS", check: "real-API source retirement", api: "seeded synthetic loopback backend", site,
+      foreignSite: rSeed.manifest.sites.foreign, widths: [1280, 390], roles: ["administrator", "viewer", "reviewer"], intercepted: 0, receipt: rReceipt,
+      verified: "seed binding, viewer/reviewer page and backend refusal, ungranted-site fallback, real listing, preview with enforced admission, retire through the page, replay of the page's request, request/revision/state conflicts, claimed-actor refusal, re-enable, seeded history preserved, cross-site source indistinguishable from unknown, site B unchanged, no-store bridge replies",
+      notVerified: "step-up refusal of an older sign-in (needs a controlled clock; covered by the PostgreSQL suite), refused-submission journal (needs a collector submission)" }));
+  } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, local Software, Findings and Vulnerabilities views, site-scoped Asset owners (navigation, viewer read-only, reviewer and administrator changes, stale revision, safe retry, cross-site denial, expiry), and experimental web monitoring (site-scoped listing, capture history, duplicate replay, authorized pause/resume and conflict, viewer, cross-site, withdrawn-grant, expired-scope and expired-session denial, no-store, no external requests); source retirement entry, viewer/reviewer/administrator authority, preview, lost-reply replay, refusal journal, re-enable, revision conflict, history, not-wired legacy notice, per-site isolation, step-up, expiry and no-store bridge refusals" : undefined,
     modules: useFixtures ? "duplicate review, retest queue and remediation notifications: grant-scoped navigation, ungranted-site fallback, revoked and expired entry, backend refusal, retest create/duplicate/replay and foreign-site and actor refusal, one queued notification with text-only preview, administrator candidate refresh, foreign-site reply withheld, no-store bridge replies" : undefined }));
 } finally {
   ws?.close();

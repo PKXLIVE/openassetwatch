@@ -464,8 +464,8 @@ class BoundaryTests(unittest.TestCase):
                 self.assertNotIn("web_monitoring_schema", source)
                 self.assertNotIn("apply_lane_schema", source)
         migrations = discover_migrations()
-        self.assertEqual(migrations[-1].identifier, "0027_web_monitoring")
-        contract = schema_contract(migrations)
+        self.assertEqual(migrations[26].identifier, "0027_web_monitoring")
+        contract = schema_contract(migrations[:27])
         self.assertEqual(contract.primary_keys["web_monitor_watches"], ("watch_id",))
         self.assertEqual(contract.primary_keys["web_monitor_captures"], ("capture_id",))
         self.assertEqual(contract.primary_keys["web_monitor_events"], ("event_id",))
@@ -476,7 +476,7 @@ class BoundaryTests(unittest.TestCase):
                          {"idx_web_monitor_watches_site", "idx_web_monitor_captures_watch",
                           "idx_web_monitor_events_site_occurred"})
         # The additive migration creates only its own tables.
-        before = schema_contract(migrations[:-1])
+        before = schema_contract(migrations[:26])
         self.assertEqual(set(contract.columns) - set(before.columns),
                          {"web_monitor_watches", "web_monitor_captures", "web_monitor_events"})
         for table, columns in before.columns.items():

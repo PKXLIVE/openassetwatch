@@ -430,6 +430,26 @@ class KevRetryScopeTests(unittest.TestCase):
         self.assertEqual(evaluator.call_count, 2)
 
 
+def _declare_isolated_laboratory(test: unittest.TestCase, engine) -> None:
+    """Declare this module's own dedicated database an isolated laboratory, reset on cleanup.
+
+    Only the database named by OPENASSETWATCH_KEV_POSTGRES_DATABASE is ever declared. The process
+    engine is disposed so every later session reads the declaration."""
+
+    with engine.connect() as connection:
+        current = connection.execute(text("SELECT current_database()")).scalar_one()
+    test.assertEqual(current, os.environ["OPENASSETWATCH_KEV_POSTGRES_DATABASE"])
+    quoted = '"' + current.replace('"', '""') + '"'
+
+    def declare(statement: str) -> None:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(statement)
+        engine.dispose()
+
+    declare(f"ALTER DATABASE {quoted} SET openassetwatch.isolation = 'isolated-laboratory'")
+    test.addCleanup(declare, f"ALTER DATABASE {quoted} RESET openassetwatch.isolation")
+
+
 @unittest.skipUnless(ENABLED, "requires an explicitly isolated PostgreSQL validation database")
 class KevPostgresLifecycleTests(unittest.TestCase):
     def test_activation_update_rollback_fixed_and_restart_preserve_history(self) -> None:
@@ -440,6 +460,20 @@ class KevPostgresLifecycleTests(unittest.TestCase):
         with engine.begin() as connection:
             _seed_authoritative_match(connection)
             _seed_second_site_match(connection)
+        # The seeded advisory is a direct-write synthetic laboratory record. Admission keeps it out of
+        # an undeclared database, which is operational: it can drive no finding there.
+        from app.advisory_store import advisory_evaluation_scope
+
+        with engine.connect() as connection:
+            undeclared = advisory_evaluation_scope(connection)
+        self.assertEqual((undeclared.mode, undeclared.operational_import_ids), ("operational", frozenset()))
+        self.assertTrue(undeclared.excluded_import_ids)
+        # This module's dedicated disposable database is declared an isolated laboratory, as
+        # docs/LOCAL_DEV_SETUP.md documents for synthetic data, so the record drives the lifecycle below.
+        _declare_isolated_laboratory(self, engine)
+        with engine.connect() as connection:
+            self.assertEqual(advisory_evaluation_scope(connection).mode, "laboratory-database")
+        with engine.begin() as connection:
             first_result = import_kev_catalog(
                 connection,
                 catalog=first,

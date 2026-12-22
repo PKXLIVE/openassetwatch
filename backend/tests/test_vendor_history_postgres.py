@@ -96,7 +96,9 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
         limits.update(minimum_sync_interval_seconds=0, control_action_cooldown_seconds=0)
         return operational_source(limits=limits, **updates)
 
-    def service(self, source, *, mappings=None, also=()):
+    def service(self, source, *, mappings=None, also=(), production_clock: bool = False):
+        """The sync service on the injected test clock, or with ``production_clock`` on its own default."""
+
         from app.advisory_store import SqlAdvisoryStore
         from app.advisory_sync_service import AdvisorySyncService
         from app.advisory_sync_store import SqlAdvisorySyncStore
@@ -108,9 +110,21 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
             advisory_store=SqlAdvisoryStore(),
             staging=PrivateStagingArea((self.root / "staging").absolute()),
             fixture_root=(self.root / "fixtures").absolute(),
-            now=lambda: self.clock[0],
+            **({} if production_clock else {"now": lambda: self.clock[0]}),
             **({"mappings": mappings} if mappings is not None else {}),
         )
+
+    def start_service_clock_behind_evaluation(self) -> None:
+        """Start the injected service clock behind the wall clock.
+
+        Activation stamps the admitted import with the service clock; the re-evaluation it runs
+        stamps match history with the evaluator's own wall clock. ``tick`` advances only the
+        service clock, so a clock started at wall time drifts ahead of evaluation and, once
+        laboratory history is retained, the admission ordering (history evaluated at or after the
+        admitted import) correctly hides the operational match. Production runs both on one
+        clock; see the two skew regressions below."""
+
+        self.clock[0] = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=10)
 
     def write_bundle(self, source, manifest: bytes, signature: bytes, payload: bytes) -> None:
         directory = self.root / "fixtures" / source.source_id
@@ -210,6 +224,12 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
 
     def package_catalog_document(self, version: str, *advisories: dict[str, Any]) -> dict[str, Any]:
         return neutral_catalog(catalog_version=version, source={"version": version}, advisories=list(advisories))
+
+    def match_id(self, site: str, record_id: str) -> str:
+        (row,) = self.rows(
+            "SELECT vm.match_id FROM vulnerability_matches vm JOIN advisories a USING (advisory_id) "
+            "WHERE vm.site_id = :s AND a.source_record_id = :r", s=site, r=record_id)
+        return row["match_id"]
 
     def match(self, site: str, record_id: str) -> dict[str, Any]:
         rows = self.rows(
@@ -546,6 +566,8 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
         )
 
     _INSTANT = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}")
+    # A coverage evidence reference names the evaluation run that decided the pair.
+    _RUN_REFERENCE = re.compile(r"^run:[a-z]+_[0-9a-f]{32}$")
 
     @classmethod
     def _stable(cls, value: Any) -> Any:
@@ -558,6 +580,8 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
             return [cls._stable(item) for item in value]
         if isinstance(value, datetime) or (isinstance(value, str) and cls._INSTANT.match(value)):
             return "<instant>"
+        if isinstance(value, str) and cls._RUN_REFERENCE.match(value):
+            return "run:<run>"
         return value
 
     def observed(self, reader) -> dict[str, Any]:
@@ -712,6 +736,7 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
 
         from app.vulnerability_store import SqlVulnerabilityStore
 
+        self.start_service_clock_behind_evaluation()
         observed_at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30)
         self.ingest_linux_packages("site-a", observed_at, {self.FIXTURE_PACKAGE: "1.4.2"}, "lin-site-a-v1")
         operational, lab = self.source(), self.laboratory_source()
@@ -740,6 +765,70 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
         self.assertEqual(self.lab_match("site-a"), {})
         self.assertEqual(self.match("site-a", "EVN-2026-1001")["match_status"], "affected")
         self.assert_lab_hidden(self.admin(), "site-a")
+
+    def activate_first_operational_beside_laboratory_history(self, service, operational, lab) -> dict[str, Any]:
+        """Retained laboratory history, then the first operational catalog; returns its activation."""
+
+        observed_at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30)
+        for site in ("site-a", "site-b"):
+            self.ingest_linux_packages(site, observed_at, {self.FIXTURE_PACKAGE: "1.4.2"}, f"lin-{site}-v1")
+        self.declare_laboratory()
+        lab_run = self.approved_run(service, lab, self.signed_catalog(
+            lab, self.laboratory_document(lab, "2026.1"), sequence=1))
+        self.assertEqual(service.activate(lab_run["run_id"], actor="postgres-reviewer")["reevaluation"]["status"],
+                         "completed")
+        self.assertEqual(self.lab_match("site-a")["match_status"], "affected")
+        first = self.approved_run(service, operational, self.signed_catalog(
+            operational, self.package_catalog_document("2026.12.1", self.package_advisory("EVN-2026-1001", "3.0.0")),
+            sequence=1))
+        activated = service.activate(first["run_id"], actor="postgres-reviewer")
+        # Laboratory history is retained beside the operational import: the admission ordering applies.
+        scope = self.evaluation_scope()
+        self.assertEqual(scope.mode, "operational")
+        self.assertTrue(scope.excluded_import_ids)
+        self.assertTrue(scope.operational_import_ids)
+        return activated
+
+    def test_an_operational_activation_on_the_production_clock_completes_beside_laboratory_history(self) -> None:
+        """Skew regression: on its own default clock the service's activation and re-evaluation agree."""
+
+        operational, lab = self.source(), self.laboratory_source()
+        service = self.service(operational, also=(lab,), production_clock=True)
+        activated = self.activate_first_operational_beside_laboratory_history(service, operational, lab)
+        self.assertEqual(activated["reevaluation"]["status"], "completed", activated["reevaluation"])
+        admin = self.admin()
+        for site in ("site-a", "site-b"):
+            self.assertEqual(self.match(site, "EVN-2026-1001")["match_status"], "affected")
+            visible = self.body(admin, f"/vulnerabilities?site_id={site}")
+            self.assertIn(self.match_id(site, "EVN-2026-1001"),
+                          {row["match_id"] for row in visible["items"]})
+            findings = self.body(admin, f"/findings?site_id={site}&rule_id=vulnerable-component")
+            self.assertEqual(findings["total"], 1, findings)
+            # Laboratory isolation holds: retained, never driving.
+            self.assertEqual(self.lab_match(site)["match_status"], "affected")
+            self.assert_lab_hidden(admin, site)
+
+    def test_a_service_clock_ahead_of_evaluation_fails_closed(self) -> None:
+        """Skew regression, deliberate negative: an admitted import stamped after the evaluation that
+        followed it cannot be proven, so the operational match stays hidden and the re-evaluation
+        fails safely; nothing laboratory is exposed instead."""
+
+        self.clock[0] = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(minutes=10)
+        operational, lab = self.source(), self.laboratory_source()
+        service = self.service(operational, also=(lab,))
+        activated = self.activate_first_operational_beside_laboratory_history(service, operational, lab)
+        self.assertEqual((activated["reevaluation"]["status"], activated["reevaluation"].get("error_code")),
+                         ("failed", "InputsChanged"), activated["reevaluation"])
+        admin = self.admin()
+        for site in ("site-a", "site-b"):
+            # The match row exists but is not admitted for reads; neither it nor laboratory content shows.
+            self.assertEqual(self.match(site, "EVN-2026-1001")["match_status"], "affected")
+            visible = self.body(admin, f"/vulnerabilities?site_id={site}")
+            self.assertNotIn(self.match_id(site, "EVN-2026-1001"),
+                             {row["match_id"] for row in visible["items"]})
+            findings = self.body(admin, f"/findings?site_id={site}&rule_id=vulnerable-component")
+            self.assertEqual(findings["total"], 0, findings)
+            self.assert_lab_hidden(admin, site)
 
     def lab_attempts_refused(self, service, lab, *, sequence: int, label: str, unchanged) -> None:
         """Direct write, signed sync and replay of the same signed bytes: each refused with no effect."""
@@ -914,6 +1003,7 @@ class VendorHistoryPostgresTests(OperatorAccessPostgresTests):
         from app.finding_service import VULNERABILITY_RULE_IDS, evaluate_findings
         from app.vulnerability_service import evaluate_vulnerabilities
 
+        self.start_service_clock_behind_evaluation()
         observed_at = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(minutes=30)
         for site in ("site-a", "site-b"):
             self.ingest_linux_packages(site, observed_at, {self.FIXTURE_PACKAGE: "1.4.2"}, f"lin-{site}-v1")
