@@ -476,23 +476,35 @@ JSON = (("content-type", "application/json"),)
 class MigrationRegistrationTests(unittest.TestCase):
     """The reviewed schema is migration 0026, placed serially after migrations 0001-0025,
     and must pass the canonical migration verifier, which compares every declared
-    check with its PostgreSQL rendering after the migration runs."""
+    check with its PostgreSQL rendering after the migration runs. The serially placed
+    web monitoring migration 0027 follows it and changes nothing it declares."""
 
     def setUp(self) -> None:
         from app.schema_migrations import MIGRATION_DIRECTORY, discover_migrations, schema_contract
 
         self.path = MIGRATION_DIRECTORY / "0026_suppression_review.sql"
         self.migrations = discover_migrations()
-        self.contract = schema_contract(self.migrations)
-        self.before = schema_contract(self.migrations[:-1])
+        self.contract = schema_contract(self.migrations[:26])
+        self.before = schema_contract(self.migrations[:25])
+        self.full = schema_contract(self.migrations)
 
     def test_the_reviewed_schema_is_registered_byte_for_byte_as_the_next_migration(self) -> None:
         self.assertEqual(self.path.read_bytes(), (APP / "suppression_review_schema.sql").read_bytes())
-        last = self.migrations[-1]
-        self.assertEqual((last.version, last.name), (26, "suppression_review"))
-        self.assertEqual(last.checksum, hashlib.sha256(self.path.read_bytes()).hexdigest())
-        self.assertEqual([item.version for item in self.migrations], list(range(1, 27)))
-        self.assertTrue(last.sql.startswith("-- Migration 0026"))
+        registered = self.migrations[25]
+        self.assertEqual((registered.version, registered.name), (26, "suppression_review"))
+        self.assertEqual(registered.identifier, "0026_suppression_review")
+        self.assertEqual(registered.checksum, hashlib.sha256(self.path.read_bytes()).hexdigest())
+        self.assertEqual([item.version for item in self.migrations], list(range(1, 28)))
+        self.assertEqual(self.migrations[24].identifier, "0025_asset_ownership")
+        self.assertEqual(self.migrations[26].identifier, "0027_web_monitoring")
+        self.assertTrue(registered.sql.startswith("-- Migration 0026"))
+
+    def test_the_later_serial_migration_changes_nothing_this_one_declares(self) -> None:
+        for table in TABLES:
+            self.assertEqual(self.full.columns[table], self.contract.columns[table], table)
+            self.assertEqual(self.full.check_constraints.get(table), self.contract.check_constraints.get(table), table)
+        for name in set(self.contract.indexes) - set(self.before.indexes):
+            self.assertEqual(self.full.indexes[name], self.contract.indexes[name], name)
 
     def test_the_migration_is_additive_and_changes_no_earlier_table(self) -> None:
         self.assertEqual(set(self.contract.columns) - set(self.before.columns), set(TABLES))
@@ -504,7 +516,7 @@ class MigrationRegistrationTests(unittest.TestCase):
                           "uq_suppression_review_events_receipt", "idx_suppression_review_events_review"})
         self.assertEqual(self.contract.indexes["uq_suppression_reviews_live"],
                          ("suppression_reviews", True, ("site_id", "finding_id"), "state in('proposed','approved')"))
-        sql = self.migrations[-1].sql
+        sql = self.migrations[25].sql
         self.assertIsNone(re.search(r"(?i)\b(ALTER\s+TABLE|DROP\s+(TABLE|INDEX|COLUMN)|UPDATE\s+\w+\s+SET|"
                                     r"DELETE\s+FROM|INSERT\s+INTO|TRUNCATE\s+(?!ON\b)\w)", sql))
 

@@ -23,15 +23,18 @@ import ast
 import inspect
 import re
 import textwrap
+import types
 import unittest
 import unittest.mock
+from typing import Any, Callable
 from unittest.mock import patch
 
 from fastapi.routing import APIRoute
 
-from app import main
+from app import main, operator_access_api
 from app.operator_access import OperatorAccessError
 from app.operator_access_api import ADMIN_TOKEN_HEADER, operator_admin_read, operator_read_sites, site_visible
+from app.web_monitoring_store import READ_PERMISSIONS
 from tests.http_server import LiveServer
 from tests.operator_reads import operator_request, operator_session
 
@@ -114,6 +117,9 @@ SITE_SCOPED = {
     "/api/v1/sites/{site_id}/asset-owners/asset": "inventory.read",
     "/api/v1/sites/{site_id}/asset-owners/history": "inventory.read",
     "/api/v1/sites/{site_id}/asset-owners/candidates": "inventory.read,ownership.manage",
+    # Both permissions on the site, through the router's site-read helper (see ``site_read_helper``).
+    "/api/v1/sites/{site_id}/web-monitoring/watches": "exposure.read,scope.read",
+    "/api/v1/sites/{site_id}/web-monitoring/watches/{watch_id}": "exposure.read,scope.read",
 }
 
 # Every answer on an ownership path is no-store from request entry, including the 405 and 307 given before the gate.
@@ -130,6 +136,14 @@ SUPPRESSION_READS = {
     _SUPPRESSION_BASE + "/preview": "findings.read,findings.suppress",
     _SUPPRESSION_BASE + "/{review_id}": "findings.read",
     _SUPPRESSION_BASE + "/{review_id}/history": "findings.read",
+}
+
+# Reads under the web monitoring prefix. The application's route-wide middleware sends no-store on
+# every response there, early 405 and 307 answers included, as the ownership and suppression review
+# paths above do; every other read keeps no caching header on those answers.
+ROUTE_WIDE_NO_STORE = {
+    "/api/v1/sites/{site_id}/web-monitoring/watches",
+    "/api/v1/sites/{site_id}/web-monitoring/watches/{watch_id}",
 }
 
 ADMINISTRATOR = {
@@ -224,6 +238,7 @@ SAMPLE_PATH = {
     "candidate_id": "adc_" + "a" * 32,
     "merge_id": "adm_" + "b" * 32,
     "review_id": "srv_" + "b" * 32,
+    "watch_id": "wmw_" + "0123456789abcdef" * 2,
 }
 
 SAMPLE_QUERY = {
@@ -424,6 +439,9 @@ def protection(route: APIRoute) -> tuple[str, str | None]:
         found = re.findall(gate + r'\(request, "([^"]+)"\)', source)
         if found:
             return kind, ",".join(sorted(set(found)))
+    permissions = site_read_helper(route.endpoint)
+    if permissions is not None:
+        return "site", permissions
     return _direct_protection(route.endpoint) or _wrapped_protection(route.endpoint)
 
 
@@ -460,6 +478,173 @@ def _constant_gate(request, site_id):
         if not site_visible(sites, site_id):
             raise OperatorAccessError(404, None, "site not found")
         return {}
+
+
+def _definition(target: Callable[..., Any]) -> ast.FunctionDef | ast.AsyncFunctionDef | None:
+    """The parsed definition of ``target``, or None when its source is not one function."""
+
+    try:
+        tree = ast.parse(textwrap.dedent(inspect.getsource(target)))
+    except (OSError, TypeError, SyntaxError):
+        return None
+    if len(tree.body) != 1 or not isinstance(tree.body[0], (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return None
+    return tree.body[0]
+
+
+def _names(nodes: list[ast.expr]) -> list[str | None]:
+    return [node.id if isinstance(node, ast.Name) else None for node in nodes]
+
+
+def _plain_call(node: ast.AST | None, name: str) -> ast.Call | None:
+    """``node`` when it is a call of the bare name ``name`` with positional arguments only."""
+
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == name and not node.keywords:
+        return node
+    return None
+
+
+def _helper_permission(node: ast.expr, scope: dict[str, Any]) -> str | None:
+    """A literal permission, or an element of a tuple constant resolved in the helper's own module."""
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if (isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+            and isinstance(node.slice, ast.Constant) and type(node.slice.value) is int):
+        constant = scope.get(node.value.id)
+        if isinstance(constant, tuple) and 0 <= node.slice.value < len(constant):
+            value = constant[node.slice.value]
+            return value if isinstance(value, str) else None
+    return None
+
+
+def site_read_helper(endpoint: Callable[..., Any]) -> str | None:
+    """The sorted permissions a site-read helper enforces for ``endpoint``, or None.
+
+    Recognized only when all of these hold, read from the actual functions and constants:
+
+    * the endpoint's first statement is ``if not <helper>(request, site_id): raise ...``;
+    * ``<helper>`` is the module function the endpoint resolves at run time;
+    * the helper's module binds the real ``operator_read_sites`` and ``site_visible``;
+    * the helper only opens nested ``operator_read_sites(request, <permission>)`` gates, one
+      distinct permission each, and returns the ``and`` of ``site_visible(<gate>, site_id)``
+      over every gate it opened, each answer used exactly once.
+
+    A helper that drops or ``or``-combines a gate's answer, repeats a permission, uses a
+    stand-in gate, or is called after other work is not recognized, so the read is "none".
+    """
+
+    definition = _definition(endpoint)
+    if definition is None or not definition.body:
+        return None
+    first = definition.body[0]
+    if not (isinstance(first, ast.If) and not first.orelse and len(first.body) == 1
+            and isinstance(first.body[0], ast.Raise) and isinstance(first.test, ast.UnaryOp)
+            and isinstance(first.test.op, ast.Not) and isinstance(first.test.operand, ast.Call)
+            and isinstance(first.test.operand.func, ast.Name)):
+        return None
+    name = first.test.operand.func.id
+    call = _plain_call(first.test.operand, name)
+    if call is None or _names(call.args) != ["request", "site_id"]:
+        return None
+    helper = getattr(endpoint, "__globals__", {}).get(name)
+    if not inspect.isfunction(helper):
+        return None
+    scope = helper.__globals__
+    if (scope.get("operator_read_sites") is not operator_access_api.operator_read_sites
+            or scope.get("site_visible") is not operator_access_api.site_visible):
+        return None
+    body = _definition(helper)
+    if body is None or [argument.arg for argument in body.args.args] != ["request", "site_id"]:
+        return None
+    statements = list(body.body)
+    if statements and isinstance(statements[0], ast.Expr) and isinstance(statements[0].value, ast.Constant):
+        statements = statements[1:]  # The docstring.
+    opened: dict[str, str] = {}
+    while len(statements) == 1 and isinstance(statements[0], ast.With) and len(statements[0].items) == 1:
+        item = statements[0].items[0]
+        gate = _plain_call(item.context_expr, "operator_read_sites")
+        if (gate is None or len(gate.args) != 2 or _names(gate.args[:1]) != ["request"]
+                or not isinstance(item.optional_vars, ast.Name) or item.optional_vars.id in opened):
+            return None
+        permission = _helper_permission(gate.args[1], scope)
+        if permission is None or permission in opened.values():
+            return None
+        opened[item.optional_vars.id] = permission
+        statements = statements[0].body
+    if not opened or len(statements) != 1 or not isinstance(statements[0], ast.Return):
+        return None
+    answer = statements[0].value
+    checks = answer.values if isinstance(answer, ast.BoolOp) and isinstance(answer.op, ast.And) else [answer]
+    used: list[str] = []
+    for check in checks:
+        visible = _plain_call(check, "site_visible")
+        if visible is None or len(visible.args) != 2 or _names(visible.args)[1] != "site_id":
+            return None
+        gate_name = _names(visible.args)[0]
+        if gate_name is None:
+            return None
+        used.append(gate_name)
+    if sorted(used) != sorted(opened):
+        return None
+    return ",".join(sorted(opened.values()))
+
+
+# Classifier fixtures, never called. ``_gated_endpoint`` with ``_both_permissions`` has the
+# reviewed shape; each other fixture differs from it in one way the classifier must refuse.
+def _both_permissions(request: Any, site_id: str) -> bool:
+    with operator_read_sites(request, READ_PERMISSIONS[0]) as first:
+        with operator_read_sites(request, READ_PERMISSIONS[1]) as second:
+            return site_visible(first, site_id) and site_visible(second, site_id)
+
+
+def _one_permission(request: Any, site_id: str) -> bool:
+    with operator_read_sites(request, READ_PERMISSIONS[0]) as first:
+        return site_visible(first, site_id)
+
+
+def _drops_an_answer(request: Any, site_id: str) -> bool:
+    with operator_read_sites(request, READ_PERMISSIONS[0]) as first:
+        with operator_read_sites(request, READ_PERMISSIONS[1]) as second:
+            return site_visible(first, site_id)
+
+
+def _either_answer(request: Any, site_id: str) -> bool:
+    with operator_read_sites(request, READ_PERMISSIONS[0]) as first:
+        with operator_read_sites(request, READ_PERMISSIONS[1]) as second:
+            return site_visible(first, site_id) or site_visible(second, site_id)
+
+
+def _repeated_permission(request: Any, site_id: str) -> bool:
+    with operator_read_sites(request, READ_PERMISSIONS[0]) as first:
+        with operator_read_sites(request, READ_PERMISSIONS[0]) as second:
+            return site_visible(first, site_id) and site_visible(second, site_id)
+
+
+_helper = _both_permissions
+
+
+def _gated_endpoint(site_id: str, request: Any) -> None:
+    if not _helper(request, site_id):
+        raise LookupError("site not found")
+
+
+def _late_gate_endpoint(site_id: str, request: Any) -> None:
+    request.app.state.touched = True  # Work done before the gate.
+    if not _helper(request, site_id):
+        raise LookupError("site not found")
+
+
+def _unenforced_endpoint(site_id: str, request: Any) -> None:
+    if not _helper(request, site_id):
+        return None
+
+
+def _rebound(function: Callable[..., Any], **names: Any) -> Callable[..., Any]:
+    """``function`` with its module names overridden; the source and closure are unchanged."""
+
+    return types.FunctionType(function.__code__, {**function.__globals__, **names}, function.__name__,
+                              function.__defaults__, function.__closure__)
 
 
 class ReadMappingTests(unittest.TestCase):
@@ -583,6 +768,42 @@ class ReadMappingTests(unittest.TestCase):
                 self.assertEqual(len(entered), 1, "every My Work read enters the session gate exactly once")
                 self.assertFalse(_takes_request(_captured(endpoint, "_read")))
 
+    def test_helper_gated_reads_are_credited_from_the_actual_helper_and_constants(self) -> None:
+        self.assertEqual(READ_PERMISSIONS, ("exposure.read", "scope.read"))
+        routes = get_routes()
+        for path in sorted(ROUTE_WIDE_NO_STORE):
+            with self.subTest(path=path):
+                endpoint = routes[path].endpoint
+                # No literal gate in the endpoint: the read is credited only through its helper.
+                self.assertNotIn("operator_read_sites(", inspect.getsource(endpoint))
+                self.assertEqual(site_read_helper(endpoint), "exposure.read,scope.read")
+                helper = endpoint.__globals__["_visible"]
+                self.assertIs(helper.__globals__["READ_PERMISSIONS"], READ_PERMISSIONS)
+                # The permissions come from the helper's own constant, not from the path.
+                changed = _rebound(helper, READ_PERMISSIONS=("exposure.read", "inventory.read"))
+                self.assertEqual(site_read_helper(_rebound(endpoint, _visible=changed)),
+                                 "exposure.read,inventory.read")
+                repeated = _rebound(helper, READ_PERMISSIONS=("exposure.read", "exposure.read"))
+                self.assertIsNone(site_read_helper(_rebound(endpoint, _visible=repeated)))
+                stand_in = _rebound(helper, operator_read_sites=lambda *_: None)
+                self.assertIsNone(site_read_helper(_rebound(endpoint, _visible=stand_in)))
+                always = _rebound(helper, site_visible=lambda *_: True)
+                self.assertIsNone(site_read_helper(_rebound(endpoint, _visible=always)))
+
+    def test_site_read_helper_refuses_every_weaker_shape(self) -> None:
+        self.assertEqual(site_read_helper(_gated_endpoint), "exposure.read,scope.read")
+        expected = {_one_permission: "exposure.read", _drops_an_answer: None, _either_answer: None,
+                    _repeated_permission: None}
+        for helper, permissions in expected.items():
+            with self.subTest(helper=helper.__name__):
+                self.assertEqual(site_read_helper(_rebound(_gated_endpoint, _helper=helper)), permissions)
+        for endpoint in (_late_gate_endpoint, _unenforced_endpoint):
+            with self.subTest(endpoint=endpoint.__name__):
+                self.assertIsNone(site_read_helper(endpoint))
+        # A route mapped to both permissions is refused when its helper checks only one.
+        route = types.SimpleNamespace(endpoint=_rebound(_gated_endpoint, _helper=_one_permission))
+        self.assertEqual(protection(route), ("site", "exposure.read"))
+
     def test_no_read_accepts_the_administrative_token(self) -> None:
         # The automation allowlist is empty: no read declares the token header.
         for path, route in get_routes().items():
@@ -651,9 +872,10 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
             for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING) | set(SUPPRESSION_READS)):
                 target = url(self.routes[path])
                 base, _, query = target.partition("?")
-                # Answered before the gate, with no data; an ownership or suppression review path is still no-store
-                # from request entry.
-                cache = "no-store" if path in OWNERSHIP_READS or path in SUPPRESSION_READS else None
+                # Answered before the gate, with no data; an ownership, suppression review or web monitoring path is
+                # still no-store from request entry, and every other read sends no caching header.
+                early_no_store = path in OWNERSHIP_READS or path in SUPPRESSION_READS or path in ROUTE_WIDE_NO_STORE
+                cache = "no-store" if early_no_store else None
                 for method in ("HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "POST"):
                     if (path, method) in declared_writes:
                         continue  # A declared write keeps its own rules; checkpoint 3 owns it.
@@ -672,6 +894,17 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
                     self.assertEqual(headers["Cache-Control"], cache)
                     self.assertTrue(headers["location"].endswith(target), headers["location"])
                     self.assertIn(body, (None, ""))
+
+    def test_route_wide_no_store_covers_exactly_the_web_monitoring_reads(self) -> None:
+        self.assertIn(main.WebMonitoringNoStoreMiddleware, [entry.cls for entry in main.app.user_middleware])
+        self.assertLessEqual(ROUTE_WIDE_NO_STORE, set(SITE_SCOPED))
+        for path in sorted(self.routes):
+            # Only the path's shape matters here; exempt reads have no request sample.
+            base = re.sub(r"\{(\w+)(?::path)?\}", lambda match: SAMPLE_PATH.get(match.group(1), "sample"), path)
+            with self.subTest(path=path):
+                for candidate in (base, base.rstrip("/") + "/"):
+                    self.assertEqual(bool(main.WEB_MONITORING_PATH.fullmatch(candidate)),
+                                     path in ROUTE_WIDE_NO_STORE, candidate)
 
 
 class NoStoreTests(unittest.TestCase):

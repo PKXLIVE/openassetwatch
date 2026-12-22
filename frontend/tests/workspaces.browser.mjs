@@ -36,15 +36,22 @@ const L_ROLES = {
   administrator: [null, null], reviewer: ["l-browser-a", "reviewer"], second_reviewer: ["l-browser-a", "reviewer"],
   viewer: ["l-browser-a", "viewer"], responder: ["l-browser-a", "responder"], foreign: ["l-browser-b", "reviewer"], unentitled: [null, null],
 };
+// Opt-in real-API acceptance of web page monitoring (EXPERIMENTAL), distinct from fixture mode. It needs a disposable,
+// laboratory-declared backend on loopback seeded by x_browser_standalone_seed in
+// backend/tests/test_web_monitoring_postgres.py, refuses any other target before signing in, intercepts nothing and
+// never requests a watched page or script host. Any other value than unset, empty, 0 or 1 is refused, never skipped.
+assert.ok([undefined, "", "0", "1"].includes(process.env.OAW_X_REAL_API), "Set OAW_X_REAL_API=1 to opt in, or leave it unset.");
 // The real-API ownership and suppression review checks also have their own seeded backend and trusted frontend port:
 // never with another one.
-assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API", "OAW_L_REAL_API"].filter(name => process.env[name] === "1").length <= 1,
-  "Run the real-API ownership, My Work, B/C/D and suppression review checks separately.");
+assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API", "OAW_L_REAL_API", "OAW_X_REAL_API"]
+  .filter(name => process.env[name] === "1").length <= 1,
+  "Run the real-API ownership, My Work, B/C/D, suppression review and web monitoring checks separately.");
 const fSeed = process.env.OAW_F_REAL_API === "1" ? await loadFSeed() : undefined;
 const nSeed = process.env.OAW_N_REAL_API === "1" ? await loadNSeed() : undefined;
 const bcdSeed = process.env.OAW_BCD_REAL_API === "1" ? await loadBcdSeed() : undefined;
 const lSeed = process.env.OAW_L_REAL_API === "1" ? await loadLSeed() : undefined;
-const realSeed = fSeed ?? nSeed ?? bcdSeed ?? lSeed;
+const xSeed = process.env.OAW_X_REAL_API === "1" ? await loadXSeed() : undefined;
+const realSeed = fSeed ?? nSeed ?? bcdSeed ?? lSeed ?? xSeed;
 const site = realSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
 const secondSite = "second-fixture-site";
 const assetKey = "fixture asset & #key";
@@ -63,7 +70,8 @@ let temporaryPassword = true;
 const initialFixturePassword = "fixture-password";
 const changedFixturePassword = "fixture-new-password";
 let fixturePassword = initialFixturePassword;
-// Synthetic grants for the one fixture operator. Two independent modes, never both away from "viewer" at once.
+// Synthetic grants for the one fixture operator. Two independent modes, never both away from "viewer" at once; the
+// web monitoring grants (`monitoringGrants`) are set only while both are "viewer".
 // Ownership mode mirrors the backend mapping: viewers read inventory, reviewers on their sites and administrators
 // (globally) also hold `ownership.manage`. Changed only between full navigations.
 let ownerFixtureGrants = "viewer";
@@ -72,6 +80,9 @@ let ownerFixtureGrants = "viewer";
 let fixtureGrantMode = "viewer";
 function fixtureGrants() {
   if (ownerFixtureGrants !== "viewer" && fixtureGrantMode !== "viewer") throw new Error("Only one fixture grant mode is active at a time.");
+  if (Object.keys(monitoringGrants).length && (ownerFixtureGrants !== "viewer" || fixtureGrantMode !== "viewer")) {
+    throw new Error("Only one fixture grant mode is active at a time.");
+  }
   if (ownerFixtureGrants === "administrator") return { administrator: true, global_permissions: ["inventory.read", "ownership.manage"], sites: [] };
   if (ownerFixtureGrants === "reviewer") {
     return { administrator: false, global_permissions: [],
@@ -79,14 +90,154 @@ function fixtureGrants() {
         { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }] };
   }
   if (fixtureGrantMode === "viewer") {
-    return { administrator: false, global_permissions: [], sites: [{ site_id: site, name: "Fixture site", role: "viewer", permissions: ["inventory.read"] },
-      { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }] };
+    // Without a monitoring grant this is the narrow inventory-only viewer grant every earlier check uses.
+    return { administrator: false, global_permissions: [], sites: [monitoringSiteGrant(site, "Fixture site"),
+      monitoringSiteGrant(secondSite, "Second fixture site")] };
   }
   const sites = [{ site_id: site, name: "Fixture site", role: "responder", permissions: ["inventory.read", "work.read", "work.update"] },
     { site_id: secondSite, name: "Second fixture site", role: "viewer", permissions: ["inventory.read"] }];
   return fixtureGrantMode === "identity-admin" ? { administrator: true, global_permissions: ["identity.manage"], sites }
     : { administrator: false, global_permissions: [], sites };
 }
+
+// Web page monitoring (EXPERIMENTAL) fixture: a synthetic stand-in for the backend web monitoring routes, used only
+// in fixture mode. Watched URLs are reserved example names and are never requested; captures are imported metadata
+// recorded here in process (recording is API-only), with the backend's replay rule: the same source record with the
+// same content returns the original, different content conflicts and a paused watch takes no new capture.
+const monitoringOperator = `opr_${"4".repeat(32)}`;
+const monitoringScope = `scp_${"5".repeat(32)}`;
+const monitoredWatch = id => `wmw_${String(id).repeat(32)}`;
+// Model actual backend SITE_ROLES permission sets while the monitoring fixtures are active.
+const monitoringViewerPermissions = ["inventory.read", "findings.read", "decisions.read", "exposure.read", "scope.read",
+  "importance.read", "work.read", "verification.read", "metrics.read"];
+const monitoringReviewerPermissions = [...monitoringViewerPermissions, "work.update", "findings.acknowledge", "advisor.query",
+  "findings.suppress", "scope.manage", "exposure.manage", "importance.manage"];
+const monitoringGrants = {};
+function monitoringPermissions(role) {
+  return role === "reviewer" ? monitoringReviewerPermissions : role === "viewer" ? monitoringViewerPermissions : [];
+}
+function monitoringSiteGrant(siteId, name) {
+  const role = monitoringGrants[siteId];
+  // Existing unrelated synthetic fixture routes retain their narrow inventory-only grant.
+  return { site_id: siteId, name, role: role ?? "viewer", permissions: role ? monitoringPermissions(role) : ["inventory.read"] };
+}
+const monitoringRequests = [];
+let monitoringWatches = [];
+let monitoringCaptures = new Map();
+let monitoringScopeExpired = false;
+let monitoringCaptureCount = 0;
+function resetMonitoringFixture() {
+  const created = new Date(Date.now() - 6 * 3600_000).toISOString();
+  const watch = (id, siteId, host, path, extra = {}) => ({ watch_id: monitoredWatch(id), site_id: siteId, url: `https://${host}${path}`,
+    scheme: "https", host, port: 443, service_key: "tcp/443", source: "fixture-import", asset_id: null, enabled: true, revision: 3,
+    created_by: monitoringOperator, created_at: created, updated_at: created, ...extra });
+  monitoringWatches = [watch(1, site, "www.example.com", "/login"), watch(2, site, "portal.example.com", "/"),
+    watch(3, secondSite, "status.example.org", "/health"), watch(6, "another-fixture-site", "other.example.net", "/")];
+  monitoringCaptures = new Map(monitoringWatches.map(item => [item.watch_id, []]));
+  monitoringScopeExpired = false;
+  monitoringCaptureCount = 0;
+  monitoringRequests.length = 0;
+  for (const key of Object.keys(monitoringGrants)) delete monitoringGrants[key];
+}
+// Returns the backend's status and whether the source record was a replay of the original.
+function ingestMonitoringCapture(watchId, record) {
+  const watch = monitoringWatches.find(item => item.watch_id === watchId);
+  const history = monitoringCaptures.get(watchId);
+  const original = history.find(item => item.record.source_record_id === record.source_record_id);
+  if (original) return JSON.stringify(original.record) === JSON.stringify(record) ? { status: 200, replayed: true } : { status: 409, code: "replay_mismatch" };
+  if (!watch.enabled) return { status: 409, code: "watch_paused" };
+  if (history.length && history.at(-1).record.captured_at >= record.captured_at) return { status: 409, code: "capture_out_of_order" };
+  history.push({ capture_id: `wmc_${String(++monitoringCaptureCount).padStart(32, "0")}`, record, recorded_at: new Date().toISOString() });
+  return { status: 201, replayed: false };
+}
+function monitoringView(watch) {
+  const history = monitoringCaptures.get(watch.watch_id);
+  const scriptsOf = entry => entry.record.scripts.map(src => {
+    const host = new URL(src).hostname;
+    return { identity: src, src, host, inline: false, sha256: null, host_class: host === watch.host ? "same-host" : "unattributed", query_removed: false };
+  });
+  const unattributed = entry => [...new Set(scriptsOf(entry).filter(item => item.host_class === "unattributed").map(item => item.host))];
+  const captures = history.map((entry, index) => ({ capture_id: entry.capture_id, watch_id: watch.watch_id, site_id: watch.site_id,
+    source: watch.source, source_record_id: entry.record.source_record_id, request_sha256: "c".repeat(64), captured_at: entry.record.captured_at,
+    recorded_at: entry.recorded_at, recorded_by: monitoringOperator, outcome: "captured", kind: "html", status_code: 200, content_type: "text/html",
+    final_url: null, body_sha256: entry.record.body.repeat(64), body_bytes: 2048, truncated: false, script_count: entry.record.scripts.length,
+    screenshot_sha256: null, content_hash: entry.record.body.repeat(64), scope_id: monitoringScope, scope_revision: 1, integrity_state: "consistent",
+    state_at_cutoff: "active", withdrawn_at: null,
+    comparison: index === 0 ? "baseline" : history[index - 1].record.body === entry.record.body ? "unchanged" : "changed" }));
+  const changes = history.flatMap((entry, index) => {
+    if (index === 0 || history[index - 1].record.body === entry.record.body) return [];
+    const before = history[index - 1];
+    const added = entry.record.scripts.filter(src => !before.record.scripts.includes(src));
+    const removed = before.record.scripts.filter(src => !entry.record.scripts.includes(src));
+    const newHosts = unattributed(entry).filter(host => !unattributed(before).includes(host));
+    return [{ capture_id: entry.capture_id, from_capture_id: before.capture_id, detected_at: entry.record.captured_at,
+      severity: newHosts.length ? "high" : "low", muted: false, diff: { scripts_added: added, scripts_removed: removed, scripts_changed: [],
+        new_unattributed_hosts: newHosts, gone_unattributed_hosts: unattributed(before).filter(host => !unattributed(entry).includes(host)),
+        status_from: 200, status_to: 200, bytes_from: 2048, bytes_to: 2048, body_sha256_from: before.record.body.repeat(64),
+        body_sha256_to: entry.record.body.repeat(64), screenshot_changed: false, truncated: false } }];
+  });
+  const latest = history.at(-1);
+  const state = !latest ? "no-captures" : captures.at(-1).comparison === "baseline" ? "baseline" : captures.at(-1).comparison;
+  const reason = { "no-captures": "WEB_NO_CAPTURES", baseline: "WEB_BASELINE_RECORDED", unchanged: "WEB_CONTENT_UNCHANGED", changed: "WEB_CONTENT_CHANGED" }[state];
+  const result = { derivation_version: "oaw.web-monitoring.derivation.v1", as_of: new Date().toISOString(), watch_state: state,
+    reason_codes: [reason], limitations: ["REACHABILITY_NOT_INFERRED", "SCRIPT_HOST_OWNERSHIP_NOT_INFERRED"],
+    latest_capture_id: latest?.capture_id ?? null, baseline_capture_id: history[0]?.capture_id ?? null, content_hash: latest ? latest.record.body.repeat(64) : null,
+    unattributed_script_hosts: latest ? unattributed(latest) : [], latest_scripts: latest ? scriptsOf(latest) : [], dynamic: false, captures, changes,
+    capture_count: captures.length, change_count: changes.length, history_truncated: false, withheld_captures: 0,
+    exposure_inference: "none", ownership_inference: "none", decision_input: "not-used" };
+  const view = { site_id: watch.site_id, watch, integrity_state: "consistent", captures_total: captures.length, exposure_context: null,
+    scope: { scope_id: monitoringScope, reason_code: "SCOPE_AUTHORIZED", current: true }, result };
+  if (!monitoringScopeExpired) return view;
+  // An expired scope approval withholds every capture and change, as the backend does.
+  return { ...view, scope: { scope_id: monitoringScope, reason_code: "SCOPE_EXPIRED", current: false }, result: { ...result,
+    watch_state: "unknown", reason_codes: ["WEB_SCOPE_NOT_CURRENT"], latest_capture_id: null, baseline_capture_id: null, content_hash: null,
+    unattributed_script_hosts: [], latest_scripts: [], captures: [], changes: [], capture_count: 0, change_count: 0, withheld_captures: captures.length } };
+}
+const monitoringRoute = /^\/api\/v1\/sites\/([^/]+)\/web-monitoring\/watches(?:\/([^/]+)(?:\/([^/]+))?)?$/;
+async function monitoringFixture(request, path, searchParams, response) {
+  const reply = (status, body) => {
+    response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+    response.end(JSON.stringify(body));
+  };
+  const [, rawSite = "", watchId, action] = monitoringRoute.exec(path) ?? [];
+  const siteId = decodeURIComponent(rawSite);
+  const text = Buffer.concat(await Array.fromAsync(request)).toString();
+  let body;
+  try { body = text ? JSON.parse(text) : undefined; } catch { body = null; }
+  // Only names, header presence and the rebuilt body shape are recorded; no secret value is kept.
+  monitoringRequests.push({ method: request.method, site: siteId, watch: watchId ?? null, action: action ?? null,
+    query: searchParams.toString(), cookieNames: (request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+    extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-forwarded-for"].filter(name => Object.hasOwn(request.headers, name)),
+    csrf: request.headers["x-openassetwatch-csrf"] === "session-csrf-fixture", origin: request.headers.origin === origin,
+    bodyKeys: body && typeof body === "object" ? Object.keys(body).sort() : [], body: body ?? null });
+  const active = request.headers.cookie === "__Host-oaw_session=operator-fixture" && !operatorFixtureExpired && !fixtureSessionRevoked;
+  if (!active) return reply(401, { code: operatorFixtureExpired ? "session_expired" : "authentication_required" });
+  const granted = monitoringPermissions(monitoringGrants[siteId]);
+  const watch = monitoringWatches.find(item => item.site_id === siteId && item.watch_id === watchId);
+  if (request.method === "GET") {
+    if (!granted.includes("exposure.read") || !granted.includes("scope.read")) return reply(404, { detail: "site not found" });
+    if (watchId === undefined) {
+      if (searchParams.toString() !== "limit=200") return reply(400, { code: "invalid_query" });
+      const items = monitoringWatches.filter(item => item.site_id === siteId);
+      return reply(200, { items, total: items.length, limit: 200, offset: 0, truncated: false });
+    }
+    return watch && !action ? reply(200, monitoringView(watch)) : reply(404, { detail: "watch not found" });
+  }
+  if (request.method !== "POST" || !["pause", "resume"].includes(action)) return reply(405, { detail: "Method Not Allowed" });
+  if (request.headers.origin !== origin || request.headers["x-openassetwatch-csrf"] !== "session-csrf-fixture") return reply(403, { code: "csrf_failed" });
+  if (!granted.includes("exposure.manage") || !granted.includes("scope.read")) return reply(403, { code: "permission_denied" });
+  if (!watch) return reply(404, { code: "not_found" });
+  if (!body || JSON.stringify(Object.keys(body).sort()) !== JSON.stringify(["expected_revision", "reason"])) return reply(422, { code: "invalid_request" });
+  if (body.expected_revision !== watch.revision) return reply(409, { code: "revision_conflict" });
+  watch.enabled = action === "resume";
+  watch.revision += 1;
+  watch.updated_at = new Date().toISOString();
+  const digest = "d".repeat(64);
+  return reply(200, { watch, capture: null, replayed: false, event: { event_id: watch.revision, watch_id: watch.watch_id, site_id: watch.site_id,
+    revision: watch.revision, event_type: action === "pause" ? "paused" : "resumed", capture_id: null, subject_digest: digest,
+    actor_id: monitoringOperator, reason: body.reason, occurred_at: watch.updated_at, previous_digest: digest, event_digest: digest } });
+}
+
 async function operatorFixture(request, path, response) {
   const instant = seconds => new Date(Date.now() + seconds * 1000).toISOString();
   const presented = request.headers.cookie?.includes("__Host-oaw_session=operator-fixture");
@@ -468,6 +619,10 @@ async function startFixtureApi() {
       void moduleFixture(request, path, searchParams, response).catch(() => { response.writeHead(502); response.end(); });
       return;
     }
+    if (/^\/api\/v1\/sites\/[^/]+\/web-monitoring(?:\/|$)/.test(path)) {
+      void monitoringFixture(request, path, searchParams, response).catch(() => { response.writeHead(502); response.end(); });
+      return;
+    }
     if (path === "/api/v1/metrics/catalog") {
       // A protected read through the real dashboard bridge: only counts and header names are recorded.
       bridgeCatalogRequests.push({
@@ -715,6 +870,54 @@ async function waitFor(check, label) {
   throw new Error(`Timed out waiting for ${label}`);
 }
 
+// A seed file must be an absolute local path to a regular file, not a link, and outside Windows private to its owner.
+async function protectedSeedFile(name) {
+  const value = process.env[name];
+  assert.ok(value && isAbsolute(value) && !/^(\\\\|\/\/)/.test(value), `${name} must be an absolute local file path.`);
+  const info = await lstat(value);
+  assert.ok(info.isFile() && !info.isSymbolicLink(), `${name} must name a regular file.`);
+  if (process.platform !== "win32") assert.equal(info.mode & 0o077, 0, `${name} must be readable by its owner only.`);
+  return value;
+}
+
+// Reads the X seed manifest and credentials; passwords are only ever typed into the sign-in form or sent to the
+// seeded loopback backend, never printed.
+async function loadXSeed() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API web monitoring check never runs against fixtures.");
+  const configured = process.env.OAW_API_ORIGIN;
+  assert.ok(configured, "Set OAW_API_ORIGIN to the seeded loopback validation backend.");
+  const api = new URL(configured);
+  assert.ok(api.protocol === "http:" && ["127.0.0.1", "localhost"].includes(api.hostname) && api.port !== ""
+    && api.pathname === "/" && !api.search && !api.hash && !api.username && !api.password,
+  "OAW_API_ORIGIN must be an explicit loopback http origin; the real-API web monitoring check never targets a shared deployment.");
+  const port = Number(process.env.OAW_X_FRONTEND_PORT ?? "3313");
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535 && String(port) !== api.port,
+    "OAW_X_FRONTEND_PORT must be the loopback frontend port the backend trusts.");
+  const manifestPath = await protectedSeedFile("OAW_X_SEED_MANIFEST");
+  const credentialsPath = await protectedSeedFile("OAW_X_CREDENTIALS");
+  assert.notEqual(manifestPath, credentialsPath);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.equal(manifest.contract, "oaw.x-browser-seed.v1");
+  assert.equal(manifest.synthetic, true);
+  assert.deepEqual(manifest.sites, { primary: "x-browser-a", foreign: "x-browser-b" }, "Only the synthetic seeded sites are accepted.");
+  assert.equal(manifest.source, "x-browser-import");
+  // Reserved example names only: they are shown as text and never requested.
+  const reserved = /^https:\/\/[a-z0-9-]+\.example\.(com|org)\/[a-z0-9/]*$/;
+  for (const [key, siteId] of [["changed", "x-browser-a"], ["quiet", "x-browser-a"], ["foreign", "x-browser-b"]]) {
+    const watch = manifest.watches?.[key];
+    assert.ok(watch && watch.site_id === siteId && /^wmw_[0-9a-f]{32}$/.test(watch.watch_id) && reserved.test(watch.url)
+      && Number.isSafeInteger(watch.revision) && watch.enabled === true, `The seed names the ${key} watch.`);
+  }
+  assert.ok(manifest.watches.changed.captures.length === 2 && manifest.watches.changed.captures.every(item =>
+    /^wmc_[0-9a-f]{32}$/.test(item.capture_id) && !Number.isNaN(Date.parse(item.captured_at))), "The seed names two synthetic captures.");
+  const credentials = JSON.parse(await readFile(credentialsPath, "utf8"));
+  for (const role of ["administrator", "reviewer", "viewer"]) {
+    assert.ok(credentials[role]?.username === manifest.operators[role]?.username && typeof credentials[role].password === "string"
+      && credentials[role].password.length > 0 && /^opr_[0-9a-f]{32}$/.test(manifest.operators[role].operator_id), `The seed names the ${role} account.`);
+  }
+  return { api: api.origin, port, manifest, credentials };
+}
+
 function findingsFixture(query) {
   const offset = Number(query.get("offset"));
   const status = query.get("status") ?? "active";
@@ -799,6 +1002,33 @@ try {
   let interceptedRequests = 0;
   let savedViewFixtureActive = false;
   let bridgeCatalogActive = false;
+  // While the monitoring page is under test, the browser may contact only the frontend origin: no watched URL,
+  // script host or other external target is ever requested.
+  let monitoringBrowserActive = false;
+  const externalMonitoringRequests = [];
+  // Real-API web monitoring: every bridge exchange (method, header names, status, cache policy) and any request the
+  // page sends to an origin other than the frontend. No header value, cookie or body is recorded.
+  const xBridgeTraffic = [];
+  const xExternalRequests = [];
+  if (xSeed) ws.addEventListener("message", ({ data }) => {
+    const message = JSON.parse(data);
+    if (message.method !== "Network.requestWillBeSent" && message.method !== "Network.responseReceived") return;
+    const exchange = message.params.request ?? message.params.response;
+    let url;
+    try { url = new URL(exchange.url); } catch { return; }
+    if (message.method === "Network.requestWillBeSent" && /^(https?|wss?):$/.test(url.protocol) && url.origin !== origin) {
+      xExternalRequests.push(url.host);
+    }
+    if (url.origin !== origin || url.pathname !== "/web-monitoring/bridge") return;
+    const headers = Object.fromEntries(Object.entries(exchange.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+    if (message.method === "Network.requestWillBeSent") {
+      xBridgeTraffic.push({ kind: "request", method: exchange.method, watch: url.searchParams.has("watch_id"),
+        site: url.searchParams.get("site_id"), headerNames: Object.keys(headers) });
+    } else {
+      xBridgeTraffic.push({ kind: "response", status: exchange.status, cacheControl: headers["cache-control"] ?? "",
+        nosniff: headers["x-content-type-options"], cached: Boolean(exchange.fromDiskCache || exchange.fromPrefetchCache || exchange.fromServiceWorker) });
+    }
+  });
   ws.addEventListener("message", ({ data }) => {
     const message = JSON.parse(data);
     if (message.id) {
@@ -815,6 +1045,9 @@ try {
       if (request.url.startsWith(origin) && new URL(request.url).pathname === "/asset-owners/bridge") {
         ownerBridgeBrowserRequests.push({ method: request.method, headers: Object.keys(request.headers).map(name => name.toLowerCase()).sort(),
           view: new URL(request.url).searchParams.get("view"), site: new URL(request.url).searchParams.get("site_id") });
+      }
+      if (monitoringBrowserActive && /^(https?|wss?):/i.test(request.url) && !request.url.startsWith(origin + "/")) {
+        externalMonitoringRequests.push(new URL(request.url).host);
       }
       const approvedFixturePost = request.method === "POST" && /^\/api\/operator\/(login|password|logout)$/.test(new URL(request.url).pathname);
       if (request.url.startsWith(origin) && request.url.includes("/api/") &&
@@ -1753,6 +1986,239 @@ try {
         await notices("View removed.");
       }
       savedViewFixtureActive = false;
+    }
+    if (useFixtures) {
+      // Web page monitoring (EXPERIMENTAL) through the mounted page and its same-origin bridge, against the synthetic
+      // backend above. Captures are imported metadata recorded API-side; nothing here fetches a watched URL.
+      resetMonitoringFixture();
+      const watched = monitoredWatch(1);
+      const watchedUrl = "https://www.example.com/login";
+      const otherSiteUrl = "https://status.example.org/health";
+      const at = hours => new Date(Date.now() - hours * 3600_000).toISOString();
+      const baseline = { source_record_id: "fixture-rec-1", captured_at: at(3), body: "a", scripts: ["https://www.example.com/app.js"] };
+      const changed = { source_record_id: "fixture-rec-2", captured_at: at(2), body: "b",
+        scripts: ["https://www.example.com/app.js", "https://cdn.vendor.example/x.js"] };
+      assert.deepEqual(ingestMonitoringCapture(watched, baseline), { status: 201, replayed: false });
+      assert.deepEqual(ingestMonitoringCapture(watched, changed), { status: 201, replayed: false });
+      monitoringGrants[site] = "reviewer";
+      assert.equal(monitoringSiteGrant(site, "Fixture site").role, "reviewer");
+      assert.ok(monitoringSiteGrant(site, "Fixture site").permissions.includes("exposure.manage"));
+      monitoringGrants[secondSite] = "viewer";
+      assert.equal(monitoringSiteGrant(secondSite, "Second fixture site").role, "viewer");
+      assert.ok(!monitoringSiteGrant(secondSite, "Second fixture site").permissions.includes("exposure.manage"));
+      monitoringBrowserActive = true;
+      const panel = '[aria-label="Web monitoring"]';
+      const detail = '[aria-label="Watch detail"]';
+      const evaluateAsync = async expression => {
+        const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+        assert.ok(!result.exceptionDetails, "Browser expression failed.");
+        return result.result.value;
+      };
+      const shown = (selector, text) => waitFor(() => evaluate(
+        `document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(text)}) ?? false`), text);
+      const status = text => shown("main.shell-main section [role=status]", text);
+      const listed = () => evaluate(`[...document.querySelectorAll('[aria-label="Watched pages"] button')].map(button => button.textContent)`);
+      const fact = term => evaluate(`[...document.querySelectorAll('${detail} .workspace-detail')]
+        .find(row => row.querySelector("dt")?.textContent === ${JSON.stringify(term)})?.querySelector("dd").textContent ?? null`);
+      const captureTimes = () => evaluate(`[...document.querySelectorAll('${detail} tbody time')].map(time => time.dateTime)`);
+      const hasForm = () => evaluate(`Boolean(document.querySelector('${detail} form'))`);
+      const detailReads = () => monitoringRequests.filter(entry => entry.method === "GET" && entry.watch !== null).length;
+      const posts = () => monitoringRequests.filter(entry => entry.method === "POST");
+      const clickWatch = url => evaluate(`[...document.querySelectorAll('[aria-label="Watched pages"] button')]
+        .find(button => button.textContent === ${JSON.stringify(url)}).click()`);
+      // Each open is a fresh detail read: the shown history is the backend's current answer, not a cached one.
+      const openWatch = async url => {
+        await waitFor(async () => (await listed()).includes(url), `listed ${url}`);
+        const reads = detailReads();
+        await clickWatch(url);
+        await waitFor(async () => detailReads() > reads
+          && await evaluate(`document.querySelector('${detail} h3')?.textContent === ${JSON.stringify(url)}`), `detail of ${url}`);
+      };
+      const toggleWatch = async (reason, label) => {
+        await waitFor(() => evaluate(`Boolean(document.querySelector('${detail} form input:not(:disabled)'))`), "reason field");
+        await evaluate(`document.querySelector('${detail} form input').select()`);
+        await call("Input.insertText", { text: reason });
+        await waitFor(() => evaluate(`document.querySelector('${detail} form button')?.textContent === ${JSON.stringify(label)}
+          && !document.querySelector('${detail} form button').disabled`), `${label} ready`);
+        await activate(`${detail} form button`);
+      };
+      const chooseMonitoringSite = target => evaluate(`(() => {
+        const select = document.querySelector('${panel} select');
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(select, ${JSON.stringify(target)});
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      })()`);
+      // Same-origin bridge probes from the page: status, cache policy and the refusal code only.
+      const bridge = (query = "", init = {}) => evaluateAsync(`fetch("/web-monitoring/bridge${query}", ${JSON.stringify({ cache: "no-store", ...init })})
+        .then(async response => [response.status, response.headers.get("cache-control"), (await response.json()).code ?? null])`);
+      const bridgeWrite = payload => bridge("", { method: "POST",
+        headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": "session-csrf-fixture" }, body: JSON.stringify(payload) });
+      try {
+        // The Exposure navigation section opens the page for the selected site.
+        await call("Page.navigate", { url: `${origin}/?${new URLSearchParams({ site })}` });
+        await waitFor(() => evaluate('Boolean(document.querySelector(".account-control"))'), "Overview before web monitoring");
+        // The sidebar settles after hydration: choose its form only once the same visible control is seen twice.
+        const visibleNavigation = () => evaluate(`document.querySelector(".workspace-navigation-desktop")?.getClientRects().length ? ".workspace-navigation-desktop"
+          : document.querySelector('button[aria-label="Open navigation"]')?.getClientRects().length ? ".workspace-navigation-drawer" : ""`);
+        const navigation = await waitFor(async () => {
+          const first = await visibleNavigation();
+          await delay(150);
+          return first && first === await visibleNavigation() ? first : false;
+        }, "settled workspace navigation");
+        if (navigation === ".workspace-navigation-drawer") await activate('button[aria-label="Open navigation"]');
+        const exposureToggle = `${navigation} button[title="Scoping & prioritization"]`;
+        await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(exposureToggle)})?.getClientRects().length)`), "Exposure section");
+        if (await evaluate(`document.querySelector(${JSON.stringify(exposureToggle)}).getAttribute("aria-expanded")`) !== "true") await activate(exposureToggle);
+        const monitoringLink = `${navigation} a[title="Web monitoring (experimental)"]`;
+        assert.equal(await evaluate(`document.querySelector(${JSON.stringify(monitoringLink)}).getAttribute("href")`), `/web-monitoring?site=${site}`);
+        await activate(monitoringLink);
+        await waitFor(async () => await evaluate("location.pathname + location.search") === `/web-monitoring?site=${site}`, "web monitoring page");
+
+        // Authenticated, site-scoped listing through the bridge with the session cookie only.
+        await waitFor(async () => (await listed()).length === 2, "selected site's watches");
+        assert.deepEqual(await listed(), [watchedUrl, "https://portal.example.com/"]);
+        assert.deepEqual(await evaluate(`[...document.querySelectorAll('${panel} select option')].map(option => option.value)`), [site, secondSite]);
+        assert.ok(monitoringRequests.length && monitoringRequests.every(entry => entry.method === "GET" && entry.site === site
+          && entry.query === "limit=200" && entry.extraHeaders.length === 0 && !entry.csrf
+          && JSON.stringify(entry.cookieNames) === '["__Host-oaw_session"]'), "The list read carries exactly the session cookie for the selected site.");
+        await capture("web-monitoring-list", width);
+
+        // Capture history: a baseline, then a change that added an unattributed script host. Untrusted URLs stay text.
+        await openWatch(watchedUrl);
+        assert.equal(await fact("State"), "Changed since the previous capture");
+        assert.equal(await fact("Unattributed script hosts"), "cdn.vendor.example");
+        assert.equal(await fact("Watch"), "Active · revision 3");
+        assert.deepEqual(await captureTimes(), [changed.captured_at, baseline.captured_at]);
+        await shown(`${detail} ul`, "high: new unattributed script host: cdn.vendor.example; 1 script(s) added; body digest changed");
+        assert.equal(await evaluate(`document.querySelectorAll('${panel} a').length`), 1, "Only Back to Overview is a link; no captured URL is.");
+
+        // A duplicate import of the same source record returns the original, so the reread history is unchanged; the
+        // same record with different content is refused.
+        assert.deepEqual(ingestMonitoringCapture(watched, { ...changed }), { status: 200, replayed: true });
+        assert.deepEqual(ingestMonitoringCapture(watched, { ...changed, body: "c" }), { status: 409, code: "replay_mismatch" });
+        await openWatch(watchedUrl);
+        assert.deepEqual(await captureTimes(), [changed.captured_at, baseline.captured_at]);
+        // A new capture extends the history and keeps every earlier capture and change as evidence.
+        const repeat = { source_record_id: "fixture-rec-3", captured_at: at(1), body: "b", scripts: changed.scripts };
+        assert.deepEqual(ingestMonitoringCapture(watched, repeat), { status: 201, replayed: false });
+        await openWatch(watchedUrl);
+        assert.equal(await fact("State"), "Unchanged since the previous capture");
+        assert.deepEqual(await captureTimes(), [repeat.captured_at, changed.captured_at, baseline.captured_at]);
+        await shown(`${detail} ul`, "high: new unattributed script host: cdn.vendor.example");
+        assert.equal(await evaluate(`document.querySelectorAll('${detail} ul li').length`), 1);
+        await capture("web-monitoring-history", width);
+
+        // An authorized write: the bridge sends the session cookie, CSRF token and origin, and a body without an actor.
+        const writes = posts().length;
+        await toggleWatch("Synthetic maintenance window", "Pause watch");
+        await status("Watch paused.");
+        assert.equal(await fact("Watch"), "Paused · revision 4");
+        assert.deepEqual(posts().slice(writes).map(entry => ({ site: entry.site, watch: entry.watch, action: entry.action, cookieNames: entry.cookieNames,
+          extraHeaders: entry.extraHeaders, csrf: entry.csrf, origin: entry.origin, bodyKeys: entry.bodyKeys, body: entry.body })),
+        [{ site, watch: watched, action: "pause", cookieNames: ["__Host-oaw_session"], extraHeaders: [], csrf: true, origin: true,
+          bodyKeys: ["expected_revision", "reason"], body: { expected_revision: 3, reason: "Synthetic maintenance window" } }]);
+        // Another session changed the watch: the stale revision is refused and the latest state is shown.
+        monitoringWatches.find(item => item.watch_id === watched).revision += 1;
+        await toggleWatch("Synthetic resume", "Resume watch");
+        await status("This watch changed in another session.");
+        assert.equal(await fact("Watch"), "Paused · revision 5");
+        await toggleWatch("Synthetic resume", "Resume watch");
+        await status("Watch resumed.");
+        assert.equal(await fact("Watch"), "Active · revision 6");
+        assert.deepEqual(posts().slice(writes).map(entry => [entry.action, entry.body.expected_revision]), [["pause", 3], ["resume", 4], ["resume", 5]]);
+        // The bridge rebuilds writes from an allowlist: no capture recording and no caller-chosen actor reach the backend.
+        const allowed = posts().length;
+        assert.deepEqual(await bridgeWrite({ action: "capture", site_id: site, watch_id: watched, expected_revision: 6, reason: "Synthetic" }), [400, "no-store", null]);
+        assert.deepEqual(await bridgeWrite({ action: "pause", site_id: site, watch_id: watched, expected_revision: 6, reason: "Synthetic",
+          actor_id: monitoringOperator }), [400, "no-store", null]);
+        assert.equal(posts().length, allowed, "Refused bridge writes never reach the backend.");
+
+        // Another granted site lists only its own watches; read-only access there shows no change form.
+        await chooseMonitoringSite(secondSite);
+        await waitFor(async () => JSON.stringify(await listed()) === JSON.stringify([otherSiteUrl]), "second site's watches only");
+        await openWatch(otherSiteUrl);
+        assert.equal(await fact("State"), "No captures yet");
+        assert.equal(await hasForm(), false, "Read-only access shows no change form.");
+        // The backend stays the authority: a viewer write, a watch of another site and an ungranted site are refused.
+        assert.deepEqual(await bridgeWrite({ action: "pause", site_id: secondSite, watch_id: monitoredWatch(3), expected_revision: 3,
+          reason: "Synthetic" }), [403, "no-store", "permission_denied"]);
+        assert.deepEqual(await bridge(`?${new URLSearchParams({ site_id: secondSite, watch_id: watched })}`), [404, "no-store", null]);
+        assert.deepEqual(await bridge(`?${new URLSearchParams({ site_id: "another-fixture-site" })}`), [404, "no-store", null]);
+        assert.deepEqual(await bridge(`?${new URLSearchParams({ site_id: secondSite })}`), [200, "no-store", null]);
+        assert.equal(monitoringWatches.find(item => item.watch_id === monitoredWatch(3)).revision, 3, "The refused viewer write changed nothing.");
+        // An ungranted site in the link never reaches the page: the entry falls back to the authorized Overview.
+        const foreign = monitoringRequests.length;
+        await call("Page.navigate", { url: `${origin}/web-monitoring?site=another-fixture-site` });
+        await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), "Overview fallback for an ungranted monitoring site");
+        assert.equal(monitoringRequests.length, foreign, "No monitoring read starts for an ungranted site.");
+        // A granted site in the link is preselected.
+        await call("Page.navigate", { url: `${origin}/web-monitoring?site=${secondSite}` });
+        await waitFor(async () => JSON.stringify(await listed()) === JSON.stringify([otherSiteUrl]), "linked second site preselected");
+        assert.equal(await evaluate(`document.querySelector('${panel} select').value`), secondSite);
+
+        // A grant withdrawn after the view loaded: the change re-reads the session and sends nothing.
+        await call("Page.navigate", { url: `${origin}/web-monitoring?site=${site}` });
+        await openWatch(watchedUrl);
+        await waitFor(hasForm, "change form for a manager");
+        monitoringGrants[site] = "viewer";
+        assert.equal(monitoringSiteGrant(site, "Fixture site").role, "viewer");
+        assert.ok(!monitoringSiteGrant(site, "Fixture site").permissions.includes("exposure.manage"));
+        const guarded = posts().length;
+        await toggleWatch("Synthetic stale grant", "Pause watch");
+        await status("Your session changed. Reload to check access before changing a watch.");
+        assert.equal(posts().length, guarded, "A changed grant sends no write.");
+        assert.equal(await evaluate(`Boolean(document.querySelector('${detail}'))`), false, "No evidence stays shown under the old grant.");
+        // Reloaded as a viewer: the history is readable and no change form is offered.
+        await call("Page.navigate", { url: `${origin}/web-monitoring?site=${site}` });
+        await openWatch(watchedUrl);
+        assert.deepEqual(await captureTimes(), [repeat.captured_at, changed.captured_at, baseline.captured_at]);
+        assert.equal(await hasForm(), false);
+
+        // An expired scope approval withholds every capture and change.
+        monitoringScopeExpired = true;
+        await openWatch(watchedUrl);
+        assert.equal(await fact("Scope"), "Not current (SCOPE_EXPIRED)");
+        assert.equal(await fact("Withheld"), "3 capture(s) recorded outside the current scope approval are not shown.");
+        assert.deepEqual(await captureTimes(), []);
+        await shown(detail, "No captures are shown.");
+        await shown(detail, "No changes.");
+        monitoringScopeExpired = false;
+
+        // An expired session: the next read is refused and nothing stays shown; the entry then returns to this page.
+        operatorFixtureExpired = true;
+        await clickWatch(watchedUrl);
+        await status("Your operator session expired. Sign in again to view web monitoring.");
+        assert.equal(await evaluate(`Boolean(document.querySelector('${detail}'))`), false);
+        assert.deepEqual(await bridge(`?${new URLSearchParams({ site_id: site })}`), [401, "no-store", "session_expired"]);
+        await call("Page.navigate", { url: `${origin}/web-monitoring?site=${site}` });
+        await waitFor(() => evaluate('document.querySelector("main.operator-entry [role=status]")?.textContent.includes("Your operator session expired.") ?? false'), "expired monitoring entry");
+        await assertNoShell("for an expired monitoring session");
+        assert.equal(await evaluate(`Boolean(document.querySelector('${panel}'))`), false);
+        await entryFill("username", "fixture-operator");
+        await entryFill("password", fixturePassword);
+        await activate(entrySubmit);
+        await waitFor(async () => !await atEntry() && await evaluate("location.pathname + location.search") === `/web-monitoring?site=${site}`
+          && (await listed()).length === 2, "web monitoring after signing in again");
+
+        // Without a session, and from another site, the bridge refuses before any backend call, without caching.
+        const reached = monitoringRequests.length;
+        const anonymous = await fetch(`${origin}/web-monitoring/bridge?${new URLSearchParams({ site_id: site })}`);
+        assert.deepEqual([anonymous.status, anonymous.headers.get("cache-control"), (await anonymous.json()).code], [401, "no-store", "authentication_required"]);
+        const forged = await fetch(`${origin}/web-monitoring/bridge`, { method: "POST", body: JSON.stringify({ action: "pause", site_id: site,
+          watch_id: watched, expected_revision: 6, reason: "Synthetic" }), headers: { Cookie: "__Host-oaw_session=operator-fixture",
+          "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": "session-csrf-fixture", Origin: "https://foreign.invalid", "Sec-Fetch-Site": "cross-site" } });
+        assert.deepEqual([forged.status, forged.headers.get("cache-control"), (await forged.json()).code], [403, "no-store", "csrf_failed"]);
+        assert.equal(monitoringRequests.length, reached);
+
+        assert.deepEqual(externalMonitoringRequests, [], "The monitoring page contacts only the frontend origin.");
+        assert.ok(monitoringRequests.every(entry => entry.extraHeaders.length === 0 && entry.action !== "captures"
+          && entry.cookieNames.every(name => name === "__Host-oaw_session")));
+        assert.equal(monitoringRequests.filter(entry => entry.site === "another-fixture-site").length, 1,
+          "Only the explicit bridge probe reached an ungranted site, and it was refused.");
+      } finally {
+        monitoringBrowserActive = false;
+        operatorFixtureExpired = false;
+        resetMonitoringFixture();
+      }
     }
     completed.push(width);
   }
@@ -3219,6 +3685,215 @@ try {
       "self-approval and stale revision refused", "second reviewer approval through the button", "immutable history shown",
       "viewer narrow-screen read without controls", "administrator final read", "sign-out hides state"]);
   }
+  // Real-API web monitoring (EXPERIMENTAL): signed-in roles against the seeded loopback backend, nothing intercepted.
+  let xReceipt;
+  if (xSeed) {
+    const { manifest, credentials } = xSeed;
+    const foreignSite = manifest.sites.foreign;
+    const { changed, quiet, foreign } = manifest.watches;
+    const panel = '[aria-label="Web monitoring"]';
+    const detail = '[aria-label="Watch detail"]';
+    const evaluateAsync = async expression => {
+      const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      assert.ok(!result.exceptionDetails, "Browser expression failed.");
+      return result.result.value;
+    };
+    const shown = (selector, text) => waitFor(() => evaluate(
+      `document.querySelector(${JSON.stringify(selector)})?.textContent.includes(${JSON.stringify(text)}) ?? false`), text);
+    const status = text => shown("main.shell-main section [role=status]", text);
+    const listed = () => evaluate(`[...document.querySelectorAll('[aria-label="Watched pages"] button')].map(button => button.textContent)`);
+    const fact = term => evaluate(`[...document.querySelectorAll('${detail} .workspace-detail')]
+      .find(row => row.querySelector("dt")?.textContent === ${JSON.stringify(term)})?.querySelector("dd").textContent ?? null`);
+    const captureTimes = async () => (await evaluate(`[...document.querySelectorAll('${detail} tbody time')].map(time => time.dateTime)`)).map(Date.parse);
+    const seededTimes = changed.captures.map(item => Date.parse(item.captured_at)).sort((a, b) => b - a);
+    const hasForm = () => evaluate(`Boolean(document.querySelector('${detail} form'))`);
+    const bridgeRequests = method => xBridgeTraffic.filter(entry => entry.kind === "request" && entry.method === method);
+    const openWatch = async url => {
+      await waitFor(async () => (await listed()).includes(url), `listed ${url}`);
+      const reads = bridgeRequests("GET").filter(entry => entry.watch).length;
+      await evaluate(`[...document.querySelectorAll('[aria-label="Watched pages"] button')]
+        .find(button => button.textContent === ${JSON.stringify(url)}).click()`);
+      await waitFor(async () => bridgeRequests("GET").filter(entry => entry.watch).length > reads
+        && await evaluate(`document.querySelector('${detail} h3')?.textContent === ${JSON.stringify(url)}`), `detail of ${url}`);
+    };
+    const toggleWatch = async (reason, label) => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector('${detail} form input:not(:disabled)'))`), "reason field");
+      await evaluate(`document.querySelector('${detail} form input').select()`);
+      await call("Input.insertText", { text: reason });
+      await waitFor(() => evaluate(`document.querySelector('${detail} form button')?.textContent === ${JSON.stringify(label)}
+        && !document.querySelector('${detail} form button').disabled`), `${label} ready`);
+      await activate(`${detail} form button`);
+    };
+    // Same-origin probes from the signed-in page: status, cache policy and refusal code only, never a body.
+    const sessionView = () => evaluateAsync(`fetch("/api/operator/session", { cache: "no-store" }).then(async response => response.ok ? response.json() : null)`);
+    const bridge = (query = "", init = {}) => evaluateAsync(`fetch("/web-monitoring/bridge${query}", ${JSON.stringify({ cache: "no-store", ...init })})
+      .then(async response => [response.status, response.headers.get("cache-control"), (await response.json()).code ?? null])`);
+    const bridgeWrite = payload => evaluateAsync(`fetch("/api/operator/session", { cache: "no-store" }).then(response => response.json())
+      .then(session => fetch("/web-monitoring/bridge", { method: "POST", cache: "no-store", headers: { "Content-Type": "application/json",
+        "X-OpenAssetWatch-CSRF": session.csrf_token }, body: ${JSON.stringify(JSON.stringify(payload))} }))
+      .then(async response => [response.status, response.headers.get("cache-control"), (await response.json()).code ?? null])`);
+    const query = values => `?${new URLSearchParams(values)}`;
+    const openMonitoring = async (target, count) => {
+      await call("Page.navigate", { url: `${origin}/web-monitoring?site=${target}` });
+      await waitFor(async () => (await listed()).length === count, `${target} watches`);
+    };
+    const expectFallback = async target => {
+      const reads = bridgeRequests("GET").length;
+      await call("Page.navigate", { url: `${origin}/web-monitoring?site=${target}` });
+      await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), `Overview fallback for ${target}`);
+      await delay(300);
+      assert.equal(bridgeRequests("GET").length, reads, "No monitoring read starts for an ungranted site.");
+    };
+    const signIn = async role => {
+      await call("Page.navigate", { url: `${origin}/` });
+      await enterWorkspace(credentials[role].username, credentials[role].password);
+    };
+    const signOut = async () => {
+      const ended = await evaluateAsync(`fetch("/api/operator/session", { cache: "no-store" }).then(response => response.json())
+        .then(session => fetch("/api/operator/logout", { method: "POST", cache: "no-store", headers: { "X-OpenAssetWatch-CSRF": session.csrf_token } }))
+        .then(response => response.status)`);
+      assert.ok(ended >= 200 && ended < 300, `Sign-out answered ${ended}.`);
+      await call("Page.navigate", { url: `${origin}/` });
+      await waitFor(atEntry, "sign-in after sign-out");
+    };
+    // The backend lists watches by URL.
+    const seededList = [quiet.url, changed.url].sort();
+
+    // The administrator binds the run to the seeded backend: both synthetic sites exist and are visible to it alone.
+    await signIn("administrator");
+    const adminSession = await sessionView();
+    assert.equal(adminSession.administrator, true);
+    assert.equal(adminSession.account.operator_id, manifest.operators.administrator.operator_id);
+    assert.ok([site, foreignSite].every(id => adminSession.sites.some(entry => entry.site_id === id)), "The seeded sites are present.");
+    await signOut();
+
+    // A viewer reads the protected list and history, is offered no change, and is refused by the backend on write.
+    await signIn("viewer");
+    const viewerSession = await sessionView();
+    assert.deepEqual(viewerSession.sites.map(entry => [entry.site_id, entry.role]), [[site, "viewer"]]);
+    await openMonitoring(site, 2);
+    assert.deepEqual(await listed(), seededList);
+    await openWatch(changed.url);
+    assert.equal(await fact("State"), "Changed since the previous capture");
+    assert.equal(await fact("Unattributed script hosts"), manifest.change.new_unattributed_hosts.join(", "));
+    assert.equal(await fact("Watch"), `Active · revision ${changed.revision}`);
+    assert.deepEqual(await captureTimes(), seededTimes);
+    await shown(`${detail} ul`, `high: new unattributed script host: ${manifest.change.new_unattributed_hosts[0]}`);
+    assert.equal(await hasForm(), false, "A viewer is offered no change form.");
+    assert.equal(await evaluate(`document.querySelectorAll('${panel} a').length`), 1, "Only Back to Overview is a link; no captured URL is.");
+    await capture("x-web-monitoring-viewer", 1280);
+    const viewerToggle = { action: "pause", site_id: site, watch_id: changed.watch_id, expected_revision: changed.revision, reason: "Synthetic viewer write" };
+    assert.deepEqual(await bridgeWrite(viewerToggle), [403, "no-store", "permission_denied"]);
+    assert.deepEqual((await bridge(query({ site_id: foreignSite })))[0], 404);
+    assert.deepEqual((await bridge(query({ site_id: foreignSite, watch_id: foreign.watch_id })))[0], 404);
+    await expectFallback(foreignSite);
+    await openMonitoring(site, 2);
+    await openWatch(changed.url);
+    assert.equal(await fact("Watch"), `Active · revision ${changed.revision}`, "The refused viewer write changed nothing.");
+    await signOut();
+
+    // The site reviewer changes the watch under its own authority; a stale revision is refused and the latest shown.
+    await signIn("reviewer");
+    const reviewerSession = await sessionView();
+    assert.deepEqual(reviewerSession.sites.map(entry => [entry.site_id, entry.role]), [[site, "reviewer"]]);
+    assert.ok(reviewerSession.sites[0].permissions.includes("exposure.manage"));
+    await openMonitoring(site, 2);
+    await openWatch(changed.url);
+    await waitFor(hasForm, "change form for the reviewer");
+    let revision = changed.revision;
+    const writes = bridgeRequests("POST").length;
+    await toggleWatch("Synthetic maintenance window", "Pause watch");
+    await status("Watch paused.");
+    assert.equal(await fact("Watch"), `Paused · revision ${++revision}`);
+    // Another session: a stale revision is refused by the backend, then a current one resumes the watch.
+    const resume = { action: "resume", site_id: site, watch_id: changed.watch_id, reason: "Synthetic other session" };
+    assert.deepEqual(await bridgeWrite({ ...resume, expected_revision: revision - 1 }), [409, "no-store", "revision_conflict"]);
+    assert.equal((await bridgeWrite({ ...resume, expected_revision: revision }))[0], 200);
+    revision += 1;
+    // The shown view is now stale: its pause is refused and the latest state is shown.
+    await toggleWatch("Synthetic stale resume", "Resume watch");
+    await status("This watch changed in another session.");
+    assert.equal(await fact("Watch"), `Active · revision ${revision}`);
+    await toggleWatch("Synthetic second window", "Pause watch");
+    await status("Watch paused.");
+    assert.equal(await fact("Watch"), `Paused · revision ${++revision}`);
+    await toggleWatch("Synthetic resume", "Resume watch");
+    await status("Watch resumed.");
+    assert.equal(await fact("Watch"), `Active · revision ${++revision}`);
+    assert.equal(bridgeRequests("POST").length - writes, 6, "Exactly the UI and probe writes reached the bridge.");
+    // Cross-site writes are refused by the backend: an ungranted site, and another site's watch under the granted one.
+    assert.deepEqual((await bridgeWrite({ action: "pause", site_id: foreignSite, watch_id: foreign.watch_id, expected_revision: foreign.revision,
+      reason: "Synthetic cross-site write" }))[0], 404);
+    assert.deepEqual((await bridgeWrite({ action: "pause", site_id: site, watch_id: foreign.watch_id, expected_revision: foreign.revision,
+      reason: "Synthetic crossed watch" }))[0], 404);
+    // The bridge rebuilds writes from an allowlist: no caller-chosen actor and no capture recording.
+    assert.deepEqual(await bridgeWrite({ ...resume, action: "capture", expected_revision: revision }), [400, "no-store", null]);
+    assert.deepEqual(await bridgeWrite({ action: "pause", site_id: site, watch_id: changed.watch_id, expected_revision: revision,
+      reason: "Synthetic", actor_id: manifest.operators.administrator.operator_id }), [400, "no-store", null]);
+    assert.deepEqual((await bridge(query({ site_id: foreignSite })))[0], 404);
+    await expectFallback(foreignSite);
+    await openMonitoring(site, 2);
+    await openWatch(changed.url);
+    assert.equal(await fact("Watch"), `Active · revision ${revision}`, "Refused writes changed nothing.");
+
+    // A grant downgraded while the view is open: the next change re-reads the session, clears the view, sends nothing.
+    await waitFor(hasForm, "change form before the downgrade");
+    const backend = async (method, path, { cookies = {}, csrf, body } = {}) => {
+      const response = await fetch(new URL(`/api/v1${path}`, xSeed.api), { method, redirect: "error", headers: {
+        Accept: "application/json", Origin: origin, ...(Object.keys(cookies).length ? { Cookie: Object.entries(cookies).map(pair => pair.join("=")).join("; ") } : {}),
+        ...(csrf ? { "X-OpenAssetWatch-CSRF": csrf } : {}), ...(body ? { "Content-Type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined });
+      for (const cookie of response.headers.getSetCookie()) {
+        const [pair] = cookie.split(";", 1);
+        const at = pair.indexOf("=");
+        cookies[pair.slice(0, at)] = pair.slice(at + 1);
+      }
+      return { status: response.status, body: await response.json().catch(() => null) };
+    };
+    const adminCookies = {};
+    const challenge = await backend("GET", "/auth/login-challenge", { cookies: adminCookies });
+    assert.equal(challenge.status, 200);
+    const admin = await backend("POST", "/auth/login", { cookies: adminCookies, csrf: challenge.body.login_token,
+      body: { username: credentials.administrator.username, password: credentials.administrator.password } });
+    assert.equal(admin.status, 200, "The administrator signs in to the seeded backend.");
+    const reviewerId = manifest.operators.reviewer.operator_id;
+    const account = await backend("GET", `/admin/operators/${reviewerId}`, { cookies: adminCookies });
+    assert.equal(account.status, 200);
+    const downgraded = await backend("POST", `/admin/operators/${reviewerId}/site-grants`, { cookies: adminCookies, csrf: admin.body.csrf_token,
+      body: { expected_revision: account.body.revision, site_id: site, role: "viewer" } });
+    assert.equal(downgraded.status, 200, "The reviewer's grant is downgraded to viewer.");
+    assert.equal((await backend("POST", "/auth/logout", { cookies: adminCookies, csrf: admin.body.csrf_token })).status, 204);
+    const guarded = bridgeRequests("POST").length;
+    await toggleWatch("Synthetic stale grant", "Pause watch");
+    await status("Your session changed. Reload to check access before changing a watch.");
+    await delay(300);
+    assert.equal(bridgeRequests("POST").length, guarded, "A changed grant sends no write.");
+    assert.equal(await evaluate(`Boolean(document.querySelector('${detail}'))`), false, "No evidence stays shown under the old grant.");
+    assert.deepEqual(await bridgeWrite({ action: "pause", site_id: site, watch_id: changed.watch_id, expected_revision: revision,
+      reason: "Synthetic downgraded write" }), [403, "no-store", "permission_denied"]);
+    // Reloaded under the new grant: the history stays readable, no change form is offered and nothing changed.
+    await openMonitoring(site, 2);
+    await openWatch(changed.url);
+    assert.deepEqual(await captureTimes(), seededTimes);
+    assert.equal(await hasForm(), false);
+    assert.equal(await fact("Watch"), `Active · revision ${revision}`);
+    await signOut();
+
+    // Every bridge exchange was real, uncached and no-store; the page contacted only the frontend; nothing was intercepted.
+    await delay(300);
+    const responses = xBridgeTraffic.filter(entry => entry.kind === "response");
+    const requests = xBridgeTraffic.filter(entry => entry.kind === "request");
+    assert.ok(responses.length > 0 && responses.length === requests.length, "Every bridge request was answered.");
+    assert.ok(responses.every(entry => /\bno-store\b/.test(entry.cacheControl) && entry.nosniff === "nosniff" && !entry.cached),
+      "Every bridge reply is no-store, nosniff and uncached.");
+    assert.ok(requests.every(entry => entry.method === "POST" || [site, foreignSite].includes(entry.site)), "The bridge was asked only for the seeded sites.");
+    assert.deepEqual(xExternalRequests, [], "The page contacted only the frontend origin; no watched page or script host was requested.");
+    assert.equal(interceptedRequests, 0, "No request was intercepted or answered synthetically.");
+    xReceipt = { contract: manifest.contract, sites: [site, foreignSite], roles: ["administrator", "viewer", "reviewer"],
+      bridgeExchanges: requests.length, bridgeWrites: requests.filter(entry => entry.method === "POST").length,
+      finalRevision: revision, intercepted: interceptedRequests, externalRequests: xExternalRequests.length };
+  }
+  assert.ok(!xSeed || xReceipt, "The real-API web monitoring check ran to completion.");
   assert.deepEqual(unexpectedBrowserRequests, []);
   assert.deepEqual(failures, []);
   if (fSeed) {
@@ -3245,7 +3920,10 @@ try {
     assert.deepEqual(Object.keys(record), ["result", "check", "contract", "api", "site", "foreignSite", "widths", "roles", "steps",
       "exchanges", "finalState", "intercepted", "external"]);
     console.log(JSON.stringify(record));
-  } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, local Software, Findings and Vulnerabilities views, and site-scoped Asset owners (navigation, viewer read-only, reviewer and administrator changes, stale revision, safe retry, cross-site denial, expiry)" : undefined,
+  } else if (xSeed) {
+    console.log(JSON.stringify({ result: "PASS", check: "real-API web monitoring (EXPERIMENTAL)", api: "seeded loopback validation API (real, no interception)",
+      site, foreignSite: xSeed.manifest.sites.foreign, roles: ["administrator", "viewer", "reviewer"], intercepted: 0, receipt: xReceipt }));
+  } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, local Software, Findings and Vulnerabilities views, site-scoped Asset owners (navigation, viewer read-only, reviewer and administrator changes, stale revision, safe retry, cross-site denial, expiry), and experimental web monitoring (site-scoped listing, capture history, duplicate replay, authorized pause/resume and conflict, viewer, cross-site, withdrawn-grant, expired-scope and expired-session denial, no-store, no external requests)" : undefined,
     modules: useFixtures ? "duplicate review, retest queue and remediation notifications: grant-scoped navigation, ungranted-site fallback, revoked and expired entry, backend refusal, retest create/duplicate/replay and foreign-site and actor refusal, one queued notification with text-only preview, administrator candidate refresh, foreign-site reply withheld, no-store bridge replies" : undefined }));
 } finally {
   ws?.close();
