@@ -790,7 +790,7 @@ func runSensor(ctx context.Context, cfg sensorconfig.Config, sensorID string, so
 		}()
 	}
 	runner := &sensorruntime.Runner{
-		Config: sensorruntime.Config{SiteID: cfg.SiteID, SensorID: sensorID, SensorName: cfg.SensorName, SensorVersion: version.Number, BatchSize: cfg.BatchSize, BatchInterval: cfg.BatchInterval(), RetryInitial: cfg.RetryInitial(), RetryMaximum: cfg.RetryMax()},
+		Config: sensorruntime.Config{SiteID: cfg.SiteID, SensorID: sensorID, SensorName: cfg.SensorName, SensorVersion: version.Number, BatchSize: cfg.BatchSize, BatchInterval: cfg.BatchInterval(), RetryInitial: cfg.RetryInitial(), RetryMaximum: cfg.RetryMax(), CheckInInterval: checkInInterval(cfg)},
 		Source: source, Aggregator: agg, Spool: queue, Hub: hub, Health: tracker,
 	}
 	// A replay's timestamp is fixed so the same fixture produces the same
@@ -800,6 +800,7 @@ func runSensor(ctx context.Context, cfg sensorconfig.Config, sensorID string, so
 		runner.ObservedAt = func() time.Time { return sensorreplay.DemoObservedAt }
 	}
 	err = runner.Run(ctx)
+	err = shutdownError(ctx, err)
 	state := tracker.Snapshot()
 	if persistCancel != nil {
 		persistCancel()
@@ -819,6 +820,49 @@ func runSensor(ctx context.Context, cfg sensorconfig.Config, sensorID string, so
 		return 1
 	}
 	return 0
+}
+
+// shutdownError treats a requested stop (SIGINT/SIGTERM cancels ctx) as a clean
+// exit (D4). Any other error, including one that merely wraps cancellation
+// while the context is still live or joins it with an unrelated failure,
+// remains a failure.
+func shutdownError(ctx context.Context, err error) error {
+	if err != nil && ctx.Err() != nil && onlyCancellation(err) {
+		return nil
+	}
+	return err
+}
+
+// onlyCancellation reports whether every error err wraps is cancellation.
+func onlyCancellation(err error) bool {
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		found := false
+		for _, inner := range wrapped.Unwrap() {
+			if inner == nil {
+				continue
+			}
+			if !onlyCancellation(inner) {
+				return false
+			}
+			found = true
+		}
+		return found
+	case interface{ Unwrap() error }:
+		if inner := wrapped.Unwrap(); inner != nil {
+			return onlyCancellation(inner)
+		}
+	}
+	return errors.Is(err, context.Canceled)
+}
+
+// checkInInterval enables liveness check-in for live capture only; synthetic
+// replay stays deterministic and offline-friendly.
+func checkInInterval(cfg sensorconfig.Config) time.Duration {
+	if cfg.CaptureMode != sensor.CaptureModeLive {
+		return 0
+	}
+	return sensorruntime.DefaultCheckInInterval
 }
 
 func writeDegradedStatus(cfg sensorconfig.Config, sensorID string, cause error, captureFailure bool) {
