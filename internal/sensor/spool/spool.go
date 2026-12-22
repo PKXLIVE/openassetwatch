@@ -67,9 +67,18 @@ type envelope struct {
 
 type Stats struct {
 	Items    int
+	Held     int
 	Bytes    int64
 	Capacity float64
 }
+
+// heldSuffix marks an entry the hub refused for content reasons (for example an
+// idempotency conflict). The file is renamed, never rewritten, so the original
+// batch stays byte-identical for operator review. Held entries are excluded from
+// delivery but still count against the item and byte limits, so the spool stays
+// bounded. An operator can return an entry to delivery by renaming it back to
+// its .json name.
+const heldSuffix = ".held"
 
 func Open(config Config) (*Queue, error) {
 	if strings.TrimSpace(config.Path) == "" || config.MaxItems < 1 || config.MaxItems > MaxItemsAbsolute || config.MaxBytes < 1 || config.MaxBytes > MaxBytesAbsolute {
@@ -114,7 +123,7 @@ func (q *Queue) Enqueue(batch contract.Batch, now time.Time) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if stats.Items >= q.maxItems || stats.Bytes+int64(len(data)) > q.maxBytes {
+	if stats.Items+stats.Held >= q.maxItems || stats.Bytes+int64(len(data)) > q.maxBytes {
 		return "", ErrFull
 	}
 	suffix, err := randomSuffix()
@@ -214,6 +223,29 @@ func (q *Queue) Remove(entry Entry) error {
 	return q.syncDirectory()
 }
 
+// Hold moves a pending entry out of the delivery order without changing its
+// content. It is used only for batch-specific refusals that retrying cannot fix.
+func (q *Queue) Hold(entry Entry) error {
+	if !safeEntryName(entry.Name) || !strings.HasSuffix(entry.Name, ".json") {
+		return errors.New("invalid spool entry name")
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if _, err := q.readEnvelope(entry.Name); err != nil {
+		return err
+	}
+	heldName := strings.TrimSuffix(entry.Name, ".json") + heldSuffix
+	if _, err := q.root.Lstat(heldName); err == nil {
+		return errors.New("held spool entry already exists")
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if err := q.root.Rename(entry.Name, heldName); err != nil {
+		return fmt.Errorf("hold spool entry: %w", err)
+	}
+	return q.syncDirectory()
+}
+
 func (q *Queue) Stats() (Stats, error) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -240,12 +272,15 @@ func (q *Queue) statsLocked() (Stats, error) {
 		if links := safefile.LinkCount(info); links > 1 {
 			return Stats{}, fmt.Errorf("unsafe multiply-linked spool entry %q", item.Name())
 		}
-		if strings.HasSuffix(item.Name(), ".json") {
+		switch {
+		case strings.HasSuffix(item.Name(), ".json"):
 			stats.Items++
+		case strings.HasSuffix(item.Name(), heldSuffix):
+			stats.Held++
 		}
 		stats.Bytes += info.Size()
 	}
-	itemRatio := float64(stats.Items) / float64(q.maxItems)
+	itemRatio := float64(stats.Items+stats.Held) / float64(q.maxItems)
 	byteRatio := float64(stats.Bytes) / float64(q.maxBytes)
 	if itemRatio > byteRatio {
 		stats.Capacity = itemRatio
