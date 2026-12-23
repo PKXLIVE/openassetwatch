@@ -3,10 +3,10 @@
 ## Go-derived binaries
 
 The following single license text applies to the Go runtime and standard
-library in the reviewed Go 1.26.4 toolchain, the portions of
+library in the reviewed Go 1.26.11 toolchain, the portions of
 `golang.org/x/crypto`, `golang.org/x/net`, `golang.org/x/sys`, and
 `golang.org/x/text` included through that toolchain, and the
-`golang.org/x/sys v0.50.0` module where compiled into a target binary.
+`golang.org/x/sys v0.51.0` module where compiled into a target binary.
 
 ```text
 Copyright 2009 The Go Authors.
