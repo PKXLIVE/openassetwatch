@@ -208,14 +208,28 @@ class ProtectedReadNoStoreMiddleware:
             await self.app(scope, receive, send)
             return
 
+        started = False
+
         async def stamped(message: dict[str, Any]) -> None:
-            if message["type"] == "http.response.start" and scope.get("state", {}).get(PROTECTED_READ_STATE):
-                headers = [(name, value) for name, value in message.get("headers", [])
-                           if name.lower() != b"cache-control"]
-                message = {**message, "headers": [*headers, (b"cache-control", b"no-store")]}
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                if scope.get("state", {}).get(PROTECTED_READ_STATE):
+                    headers = [(name, value) for name, value in message.get("headers", [])
+                               if name.lower() != b"cache-control"]
+                    message = {**message, "headers": [*headers, (b"cache-control", b"no-store")]}
             await send(message)
 
-        await self.app(scope, receive, stamped)
+        try:
+            await self.app(scope, receive, stamped)
+        except Exception:
+            # The server's outer error middleware is outside this response stamper.
+            # For a marked request only, send one constant no-store fault before
+            # any response begins, then re-raise for normal server observability.
+            if not started and scope.get("state", {}).get(PROTECTED_READ_STATE):
+                await JSONResponse(status_code=500, content={"detail": "internal server error"},
+                                   headers={"Cache-Control": "no-store"})(scope, receive, stamped)
+            raise
 
 
 @contextmanager

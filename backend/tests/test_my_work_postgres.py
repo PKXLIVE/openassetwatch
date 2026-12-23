@@ -451,7 +451,7 @@ class MigrationTests(MyWorkPostgresTests):
                          [(24, "my_work", my_work.checksum)])
         status = verify_database_schema(self.database_engine)
         self.assertEqual((status.current_version, status.pending_migration_count, status.compatibility_state),
-                         (28, 0, "compatible"))
+                         (29, 0, "compatible"))
 
     def test_the_mounted_routes_are_served_by_the_product_application(self) -> None:
         from app.main import app

@@ -202,7 +202,7 @@ export function operatorReturnPath(value: string) {
   if (path === "/asset-owners") return assetOwnersReturnPath(value);
   const section = /^\/workspaces\/([a-z]+)$/.exec(path)?.[1];
   if (path === "/" || path === "/asset-duplicates" || path === "/remediation/retests"
-    || path === "/remediation/notifications" || path === sourceRetirementPath
+    || path === "/remediation/notifications" || path === "/license-policy" || path === sourceRetirementPath
     || (section && section !== "settings" && workspacePages(section))) return value;
 }
 

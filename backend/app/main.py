@@ -254,6 +254,9 @@ from .remediation_retest_api import mount_remediation_retest_routes
 from .remediation_notification_api import build_remediation_notification_router
 from .sbom_history import sbom_history
 from .exclusion_api import exclusions, current_adjustments
+from .license_policy_api import (MAX_BODY_BYTES as LICENSE_POLICY_MAX_BODY_BYTES,
+                                 NAMESPACE as LICENSE_POLICY_NAMESPACE, LicensePolicyNamespaceNoStore,
+                                 build_license_policy_router)
 from .suppression_review_api import SuppressionReviewNoStoreMiddleware, build_suppression_review_router
 from .suppression_review_contracts import DISPOSITION_WRITE_PATH, MAX_DISPOSITION_BODY_BYTES
 from .sbom_service import configured_pins
@@ -500,6 +503,41 @@ class WebMonitoringNoStoreMiddleware:
             raise
 
 
+class WebMonitoringFaultPrecedence:
+    """Leaves an unexpected web monitoring failure to ``WebMonitoringNoStoreMiddleware``.
+
+    Sits inside ``ProtectedReadNoStoreMiddleware``, which answers an unexpected failure on any request
+    marked protected with its own constant no-store 500. Web monitoring routes are marked too, but their
+    fault reply is the constant private no-store 500 sent by the outer web monitoring layer. On a web
+    monitoring path only, and only when no response has started, the protected mark is cleared before
+    the failure is re-raised, so the generic reply stands aside. Every other path, and every response
+    that did start, is unchanged.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http" or not WEB_MONITORING_PATH.fullmatch(str(scope.get("path") or "")):
+            await self.app(scope, receive, send)
+            return
+
+        started = False
+
+        async def tracked(message: dict[str, Any]) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, tracked)
+        except Exception:
+            if not started:
+                scope.get("state", {}).pop(PROTECTED_READ_STATE, None)
+            raise
+
+
 class BoundedRequestBodyMiddleware:
     """Enforce sensitive ingestion limits even for chunked request bodies."""
 
@@ -555,6 +593,8 @@ class BoundedRequestBodyMiddleware:
             limit = 2 << 20
         if scope.get("method") == "POST" and MY_WORK_WRITE_PATH.fullmatch(path):
             limit = MY_WORK_WRITE_BODY_BYTES
+        if LICENSE_POLICY_NAMESPACE.fullmatch(path):
+            limit = LICENSE_POLICY_MAX_BODY_BYTES
         if scope.get("method") == "POST" and WEB_MONITORING_CAPTURE_PATH.fullmatch(path):
             limit = WEB_MONITORING_CAPTURE_BODY_BYTES
         if limit is None:
@@ -612,6 +652,10 @@ class BoundedRequestBodyMiddleware:
 
 
 app.add_middleware(BoundedRequestBodyMiddleware)
+# Between the two: marks the license policy namespace before the body limit can refuse a request.
+app.add_middleware(LicensePolicyNamespaceNoStore)
+# Inside the protected-read layer, so a web monitoring failure keeps that module's own constant 500.
+app.add_middleware(WebMonitoringFaultPrecedence)
 app.add_middleware(ProtectedReadNoStoreMiddleware)
 # Outside the body limit, so My Work refusals decided before routing are no-store too.
 app.add_middleware(MyWorkNoStoreMiddleware)
@@ -2027,6 +2071,11 @@ for _route in build_remediation_notification_router(transport=None).routes:
 for _route in build_asset_owner_router().routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
                       dependencies=list(_route.dependencies))
+# EXPERIMENTAL. The router's dependencies (no-store marking) and status codes are kept on every route.
+for _route in build_license_policy_router().routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      dependencies=_route.dependencies, status_code=_route.status_code,
+                      response_model=_route.response_model)
 
 # Web page monitoring (EXPERIMENTAL): records imported capture metadata only; nothing fetches a URL.
 for _route in build_web_monitoring_router().routes:

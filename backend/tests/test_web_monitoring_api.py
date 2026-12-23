@@ -679,6 +679,139 @@ class MountedApplicationTests(unittest.TestCase):
                     self.assertNotIn(str(sentinel).encode(), messages[1]["body"])
 
 
+class ComposedFaultPrecedenceTests(unittest.TestCase):
+    """Unexpected faults through the application's own middleware stack, with no database.
+
+    The stack is the one the application builds, server error layer included; only routing is replaced by a
+    synthetic handler, so the precedence between the web monitoring fault reply and the generic protected-read
+    fault reply is checked as composed, not layer by layer.
+    """
+
+    WM = "/api/v1/sites/site-a/web-monitoring/watches"
+    MONITORING_500 = b'{"detail":"Internal server error"}'
+    PROTECTED_500 = b'{"detail":"internal server error"}'
+    DETAIL = "synthetic-private-fault-detail wmw_" + "9" * 32
+
+    def setUp(self) -> None:
+        from app import main
+        from app.operator_access_api import PROTECTED_READ_STATE
+
+        self.main, self.mark = main, PROTECTED_READ_STATE
+
+    class DistinctFault(LookupError):
+        """A synthetic unexpected fault outside the RuntimeError family."""
+
+    def _exchange(self, path: str, *, mark: bool = False, start: bool = False, complete: bool = False,
+                  fault: bool = True, fault_type: type[Exception] = RuntimeError) -> dict[str, Any]:
+        sentinel = fault_type(self.DETAIL)
+
+        async def handler(scope, receive, send):
+            if mark:
+                scope.setdefault("state", {})[self.mark] = True
+            if start:
+                await send({"type": "http.response.start", "status": 200,
+                            "headers": [(b"cache-control", b"max-age=60"), (b"content-type", b"application/json")]})
+                if complete:
+                    await send({"type": "http.response.body", "body": b'{"ok":true}'})
+            if fault:
+                raise sentinel
+            if not start:
+                await send({"type": "http.response.start", "status": 200,
+                            "headers": [(b"cache-control", b"max-age=60"), (b"content-type", b"application/json")]})
+            await send({"type": "http.response.body", "body": b'{"ok":true}'})
+
+        with patch.object(self.main.app, "router", handler):
+            stack = self.main.app.build_middleware_stack()
+        messages: list[dict[str, Any]] = []
+
+        async def receive():
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def send(message):
+            messages.append(message)
+
+        scope = {"type": "http", "asgi": {"version": "3.0", "spec_version": "2.3"}, "http_version": "1.1",
+                 "method": "GET", "scheme": "https", "path": path, "raw_path": path.encode(), "query_string": b"",
+                 "root_path": "", "server": ("oaw.test", 443), "client": ("127.0.0.1", 50000), "headers": [],
+                 "state": {}}
+        raised = None
+        try:
+            asyncio.run(stack(scope, receive, send))
+        except Exception as exc:  # noqa: BLE001 - the identity of the propagated fault is asserted below
+            raised = exc
+        self.assertIn(raised, (None, sentinel), "only the synthetic fault itself may propagate")
+        starts = [m for m in messages if m["type"] == "http.response.start"]
+        self.assertEqual(len(starts), 1, "exactly one response start, never a replacement")
+        headers = starts[0].get("headers", [])
+        body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
+        self.assertNotIn(self.DETAIL.encode(), body)
+        return {"status": starts[0]["status"], "body": body, "raised": raised is sentinel,
+                "cache": [v.decode() for n, v in headers if n.lower() == b"cache-control"],
+                "headers": {n.lower().decode(): v.decode() for n, v in headers},
+                "marked": scope["state"].get(self.mark)}
+
+    def test_monitoring_fault_before_start_gets_the_fixed_private_reply(self) -> None:
+        for mark in (True, False):
+            with self.subTest(marked=mark):
+                got = self._exchange(self.WM, mark=mark)
+                self.assertTrue(got["raised"], "preserve fault observability")
+                self.assertEqual((got["status"], got["cache"], got["body"]),
+                                 (500, ["private, no-store"], self.MONITORING_500))
+                self.assertEqual(got["headers"]["content-type"], "application/json")
+                self.assertEqual(got["headers"]["x-content-type-options"], "nosniff")
+                self.assertEqual(got["headers"]["content-length"], str(len(self.MONITORING_500)))
+        with self.subTest(fault="distinct non-RuntimeError"):
+            self.assertFalse(issubclass(self.DistinctFault, RuntimeError))
+            for mark in (True, False):
+                got = self._exchange(self.WM, mark=mark, fault_type=self.DistinctFault)
+                self.assertTrue(got["raised"], f"preserve fault observability (marked={mark})")
+                self.assertEqual((got["status"], got["cache"], got["body"]),
+                                 (500, ["private, no-store"], self.MONITORING_500), f"marked={mark}")
+                self.assertEqual(got["headers"], {"cache-control": "private, no-store",
+                                                  "content-type": "application/json",
+                                                  "content-length": str(len(self.MONITORING_500)),
+                                                  "x-content-type-options": "nosniff"}, f"marked={mark}")
+                for leak in (self.DETAIL, "wmw_", "DistinctFault", "LookupError", "Traceback"):
+                    self.assertNotIn(leak.encode(), got["body"])
+                    self.assertFalse(any(leak in value for value in got["headers"].values()))
+
+    def test_monitoring_fault_after_start_propagates_without_replacement(self) -> None:
+        for complete, body in ((False, b""), (True, b'{"ok":true}')):
+            with self.subTest(complete=complete):
+                got = self._exchange(self.WM, mark=True, start=True, complete=complete)
+                self.assertTrue(got["raised"])
+                self.assertEqual((got["status"], got["cache"], got["body"]), (200, ["no-store"], body))
+                self.assertIs(got["marked"], True, "a started response keeps its protected mark")
+
+    def test_monitoring_success_is_unchanged(self) -> None:
+        got = self._exchange(self.WM, mark=True, fault=False)
+        self.assertFalse(got["raised"])
+        self.assertEqual((got["status"], got["cache"], got["body"], got["marked"]),
+                         (200, ["no-store"], b'{"ok":true}', True))
+
+    def test_sibling_and_lookalike_protected_faults_keep_the_generic_reply(self) -> None:
+        for path, mark in (("/api/v1/sites/site-a/license-policy", False),
+                           ("/api/v1/sites/site-a/source-retirements", False),
+                           ("/api/v1/sites/site-a/exclusions", True),
+                           ("/api/v1/sites/site-a/web-monitoringx/watches", True),
+                           ("/api/v1/sites/site-a/b/web-monitoring/watches", True),
+                           (self.WM + "/x\n", True)):
+            with self.subTest(path=path):
+                got = self._exchange(path, mark=mark)
+                self.assertTrue(got["raised"])
+                self.assertEqual((got["status"], got["cache"], got["body"], got["marked"]),
+                                 (500, ["no-store"], self.PROTECTED_500, True))
+                started = self._exchange(path, mark=mark, start=True)
+                self.assertTrue(started["raised"])
+                self.assertEqual((started["status"], started["cache"], started["body"], started["marked"]),
+                                 (200, ["no-store"], b"", True))
+
+    def test_unprotected_fault_keeps_the_server_reply(self) -> None:
+        got = self._exchange("/health")
+        self.assertTrue(got["raised"])
+        self.assertEqual((got["status"], got["cache"], got["marked"]), (500, [], None))
+        self.assertNotIn(b"detail", got["body"])
+
 
 class StoreIntegrityErrorTests(unittest.TestCase):
     """Only a duplicate source record is a replay mismatch; other integrity failures keep their meaning."""
