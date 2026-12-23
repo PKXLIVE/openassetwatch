@@ -73,7 +73,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], list(range(1, 29)))
+        self.assertEqual([item.version for item in migrations], list(range(1, 30)))
         # Provisional serial placement after 0027; the final number is fixed when this lane is released.
         self.assertEqual(migrations[27].name, "source_retirement")
         self.assertEqual(migrations[27].checksum,
@@ -85,6 +85,10 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertEqual(migrations[25].name, "suppression_review")
         self.assertEqual(migrations[25].checksum,
             hashlib.sha256((MIGRATION_DIRECTORY / "0026_suppression_review.sql").read_bytes()).hexdigest())
+        # 0029 is P's local provisional placement after 0028 only; serial integration may renumber it.
+        self.assertEqual(migrations[28].name, "license_policy")
+        self.assertEqual(migrations[28].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0029_license_policy.sql").read_bytes()).hexdigest())
         self.assertEqual(migrations[24].name, "asset_ownership")
         self.assertEqual(migrations[24].checksum,
             hashlib.sha256((MIGRATION_DIRECTORY / "0025_asset_ownership.sql").read_bytes()).hexdigest())
@@ -200,6 +204,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         schema25 = schema_contract(migrations[:25])
         schema26 = schema_contract(migrations[:26])
         schema27 = schema_contract(migrations[:27])
+        schema28 = schema_contract(migrations[:28])
         self.assertEqual(set(schema20.columns) - set(schema19.columns), {"exclusion_events"})
         self.assertEqual(set(schema21.columns) - set(schema20.columns), {
             "asset_duplicate_candidates", "asset_identity_merges",
@@ -219,11 +224,14 @@ class MigrationDiscoveryTests(unittest.TestCase):
                          {"suppression_review_subjects", "suppression_reviews", "suppression_review_events"})
         self.assertEqual(set(schema27.columns) - set(schema26.columns),
                          {"web_monitor_watches", "web_monitor_captures", "web_monitor_events"})
-        self.assertEqual(set(contract.columns) - set(schema27.columns), {"source_retirement_events", "source_retirement_refusals"})
+        self.assertEqual(set(schema28.columns) - set(schema27.columns), {"source_retirement_events", "source_retirement_refusals"})
+        self.assertEqual(set(contract.columns) - set(schema28.columns), {
+            "license_policy_revisions", "license_policy_evaluations", "license_policy_findings",
+            "license_policy_finding_events"})
         self.assertEqual(set(schema19.columns) - set(schema18.columns), {"nvd_supplemental_history"})
         for before, after in ((schema17, schema18), (schema18, schema19), (schema19, schema20), (schema20, schema21),
                               (schema21, schema22), (schema22, schema23), (schema23, schema24), (schema24, schema25),
-                              (schema25, schema26), (schema26, schema27), (schema27, contract)):
+                              (schema25, schema26), (schema26, schema27), (schema27, schema28), (schema28, contract)):
             for table, columns in before.columns.items():
                 self.assertEqual(after.columns[table], columns, table)
         self.assertIn("oaw_schema_migrations", contract.columns)
@@ -289,6 +297,56 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertIn("BEFORE UPDATE OR DELETE ON asset_importance_events", importance.sql)
         self.assertIn("BEFORE TRUNCATE ON asset_importance_events", importance.sql)
         self.assertIn("BEFORE DELETE ON asset_importance_assignments", importance.sql)
+
+    def test_license_policy_migration_is_additive_site_bound_and_append_only(self) -> None:
+        migrations = discover_migrations()
+        lane = migrations[28]
+        self.assertEqual(lane.identifier, "0029_license_policy")
+        self.assertIn("PROVISIONAL", lane.sql.splitlines()[0])
+        self.assertNotRegex(lane.sql, r"(?i)\bALTER\s+TABLE\b")
+        self.assertNotRegex(lane.sql, r"(?i)\bDROP\s+(TABLE|INDEX|COLUMN|FUNCTION)\b")
+        self.assertNotRegex(lane.sql, r"(?i)\bINSERT\s+INTO\b")
+        self.assertNotRegex(lane.sql, r"(?i)\bDELETE\s+FROM\b")
+        self.assertNotRegex(lane.sql, r"(?i)\bUPDATE\s+(?!OR\b)[a-z_]+\s+SET\b")
+        # Every table, function and trigger it creates is its own.
+        created = re.findall(r"(?i)CREATE\s+(?:TABLE\s+IF\s+NOT\s+EXISTS|OR\s+REPLACE\s+FUNCTION|TRIGGER|"
+                             r"(?:UNIQUE\s+)?INDEX\s+IF\s+NOT\s+EXISTS)\s+([a-z_]+)", lane.sql)
+        self.assertTrue(created)
+        self.assertTrue(all(name.startswith("license_policy_") for name in created), created)
+        for target in re.findall(r"(?i)\bON\s+([a-z_]+)", lane.sql):
+            self.assertTrue(target.startswith("license_policy_"), target)
+        previous = schema_contract(migrations[:28])
+        contract = schema_contract(migrations[:29])
+        for table, columns in previous.columns.items():
+            self.assertEqual(contract.columns[table], columns, table)
+        self.assertEqual(previous.indexes, {key: contract.indexes[key] for key in previous.indexes})
+        for table in ("license_policy_revisions", "license_policy_findings"):
+            self.assertIn((("site_id",), "sites", ("site_id",), "no action"), contract.foreign_keys[table])
+        self.assertEqual(contract.primary_keys["license_policy_revisions"], ("site_id", "revision"))
+        self.assertEqual(contract.primary_keys["license_policy_findings"], ("site_id", "finding_key"))
+        self.assertIn((("site_id", "policy_revision"), "license_policy_revisions", ("site_id", "revision"), "no action"),
+                      contract.foreign_keys["license_policy_evaluations"])
+        self.assertIn((("site_id", "finding_key"), "license_policy_findings", ("site_id", "finding_key"), "no action"),
+                      contract.foreign_keys["license_policy_finding_events"])
+        revisions = contract.check_constraints["license_policy_revisions"]
+        self.assertIn("state in('proposed','approved','rejected','superseded')", revisions)
+        self.assertIn("(state='proposed')=(decided_at is null)", revisions)
+        self.assertTrue({"octet_length(rules)>=2", "octet_length(rules)<=65536"} <= revisions)
+        findings = contract.check_constraints["license_policy_findings"]
+        self.assertIn("(status='closed')=(closed_at is not null)", findings)
+        self.assertIn("status='open' or evidence_state='not_current'", findings)
+        self.assertIn("close_reason is null or char_length(close_reason)>=1 and char_length(close_reason)<=500",
+                      findings)
+        # Range checks are written so the contract matches how PostgreSQL stores them.
+        self.assertNotRegex(lane.sql, r"(?i)\)\s+BETWEEN\b")
+        for name in ("license_policy_one_approved", "license_policy_one_proposed"):
+            self.assertEqual(contract.indexes[name][:3], ("license_policy_revisions", True, ("site_id",)))
+        self.assertEqual(contract.indexes["license_policy_one_approved"][3], "state='approved'")
+        self.assertIn("BEFORE INSERT ON license_policy_revisions", lane.sql)
+        self.assertIn("BEFORE UPDATE OR DELETE ON license_policy_revisions", lane.sql)
+        self.assertIn("BEFORE INSERT OR UPDATE OR DELETE ON license_policy_findings", lane.sql)
+        self.assertIn("BEFORE UPDATE OR DELETE ON license_policy_finding_events", lane.sql)
+        self.assertIn("BEFORE UPDATE OR DELETE ON license_policy_evaluations", lane.sql)
 
     def test_exposure_evidence_migration_is_additive_asset_bound_and_append_only(self) -> None:
         migrations = discover_migrations()

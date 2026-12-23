@@ -41,6 +41,50 @@ from tests.operator_reads import operator_request, operator_session
 TOKEN = "test-admin-token"
 
 
+class ProtectedFaultNoStoreTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_marked_faults_before_response_start_are_constant_no_store(self):
+        from app.operator_access_api import PROTECTED_READ_STATE, ProtectedReadNoStoreMiddleware
+        import json
+
+        async def receive():
+            return {"type": "http.request", "body": b""}
+
+        for mode in ("marked-before-entry", "marked-inside", "already-started",
+                     "unmarked", "non-http"):
+            with self.subTest(mode=mode):
+                messages = []
+
+                async def send(message):
+                    messages.append(message)
+
+                scope = {"type": "websocket" if mode == "non-http" else "http",
+                         "state": {PROTECTED_READ_STATE: mode in ("marked-before-entry", "non-http")}}
+
+                async def inner(request, _receive, respond):
+                    if mode in ("marked-inside", "already-started"):
+                        request["state"][PROTECTED_READ_STATE] = True
+                    if mode == "already-started":
+                        await respond({"type": "http.response.start", "status": 200,
+                                       "headers": [(b"Cache-Control", b"public")]})
+                    raise RuntimeError("synthetic protected fault marker")
+
+                with self.assertRaisesRegex(RuntimeError, "synthetic protected fault"):
+                    await ProtectedReadNoStoreMiddleware(inner)(scope, receive, send)
+                starts = [message for message in messages if message["type"] == "http.response.start"]
+                if mode in ("unmarked", "non-http"):
+                    self.assertEqual(messages, [])
+                else:
+                    self.assertEqual(len(starts), 1)
+                    self.assertIn((b"cache-control", b"no-store"), starts[0]["headers"])
+                    if mode == "already-started":
+                        self.assertEqual(starts[0]["status"], 200)
+                        self.assertEqual(len(messages), 1)
+                    else:
+                        self.assertEqual(starts[0]["status"], 500)
+                        self.assertEqual(json.loads(messages[-1]["body"]),
+                                         {"detail": "internal server error"})
+
+
 _DATABASE_ATTEMPTS: list[str] = []
 
 

@@ -500,7 +500,7 @@ class SourceRetirementPostgres(unittest.TestCase):
                                    ("POST", "/api/v1/sites/{site_id}/source-retirements"),
                                    ("POST", "/api/v1/sites/{site_id}/source-retirements/preview")])
         status = database_schema_status(self.pg.database_engine)
-        self.assertEqual(status.current_version, 28)
+        self.assertEqual(status.current_version, 29)
         self.assertEqual(self.pg.rows("SELECT to_regclass('source_retirement_events') IS NOT NULL AS events, "
                                       "to_regclass('source_retirement_refusals') IS NOT NULL AS refusals"),
                          [{"events": True, "refusals": True}])

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { ModuleLinks } from "./session-guard";
 import { useContext, useId, useState } from "react";
 import { dashboardUrl, type Scope } from "../lib/dashboard";
+import { licensePolicyHref } from "../lib/license-policy";
 import { myWorkHref } from "../lib/my-work";
 import { suppressionReviewHref } from "../lib/suppression-review";
 import { webMonitoringHref } from "../lib/web-monitoring";
@@ -80,6 +81,12 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
           </li>}
           {section.id === "findings" && reviewHref && <li>
             <Link href={reviewHref} prefetch={false} title="Suppression review" onNavigate={onNavigate}>Suppression review</Link>
+          </li>}
+          {/* EXPERIMENTAL. Keeps the selected site; the page's entry gate refuses a site the session was not granted. */}
+          {section.id === "findings" && <li>
+            <Link href={licensePolicyHref(scope.site)} prefetch={false} title="License policy" onNavigate={onNavigate}>
+              License policy
+            </Link>
           </li>}
           {section.id === "exposure" && <li>
             <Link href={webMonitoringHref(scope.site)} prefetch={false} title="Web monitoring (experimental)"

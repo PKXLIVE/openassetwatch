@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -50,6 +50,10 @@ assert.ok(process.env.OAW_R_REAL_API === undefined || process.env.OAW_R_REAL_API
 assert.ok(["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API", "OAW_L_REAL_API", "OAW_X_REAL_API", "OAW_R_REAL_API"]
   .filter(name => process.env[name] === "1").length <= 1,
   "Run the real-API ownership, My Work, B/C/D, suppression review, web monitoring and source retirement checks separately.");
+// The real-API license policy check also has its own seeded backend and trusted frontend port: never with another one.
+assert.ok(!(process.env.OAW_P_REAL_API === "1" && ["OAW_F_REAL_API", "OAW_N_REAL_API", "OAW_BCD_REAL_API", "OAW_L_REAL_API",
+  "OAW_X_REAL_API", "OAW_R_REAL_API"]
+  .some(name => process.env[name] === "1")), "Run the real-API license policy check separately from the other real-API checks.");
 const fSeed = process.env.OAW_F_REAL_API === "1" ? await loadFSeed() : undefined;
 const nSeed = process.env.OAW_N_REAL_API === "1" ? await loadNSeed() : undefined;
 const bcdSeed = process.env.OAW_BCD_REAL_API === "1" ? await loadBcdSeed() : undefined;
@@ -57,6 +61,11 @@ const lSeed = process.env.OAW_L_REAL_API === "1" ? await loadLSeed() : undefined
 const xSeed = process.env.OAW_X_REAL_API === "1" ? await loadXSeed() : undefined;
 const rSeed = process.env.OAW_R_REAL_API === "1" ? await loadRSeed() : undefined;
 const realSeed = fSeed ?? nSeed ?? bcdSeed ?? lSeed ?? xSeed ?? rSeed;
+// Opt-in real-API acceptance of license policy (EXPERIMENTAL), distinct from the default fixture mode. It needs a
+// disposable, laboratory-declared backend on loopback seeded by p_browser_standalone_seed in
+// backend/tests/test_license_policy_postgres.py and refuses any other target before signing in. Nothing is intercepted
+// or fulfilled synthetically in this mode: every exchange reaches the production frontend and the mounted backend.
+const pRealApi = process.env.OAW_P_REAL_API === "1";
 const site = realSeed?.manifest.sites.primary ?? process.env.OAW_TEST_SITE ?? (useFixtures ? "fixture-site" : "demo-lab");
 const secondSite = "second-fixture-site";
 const assetKey = "fixture asset & #key";
@@ -276,6 +285,11 @@ async function operatorFixture(request, path, response) {
     response.end(body ? JSON.stringify(body) : undefined);
   };
   if (request.headers["x-openassetwatch-admin-token"] || request.headers.authorization) return reply(400, { code: "ambiguous_principal" });
+  const licensePresented = licenseSessionFor(request);
+  if (licensePresented && !path.endsWith("/login-challenge") && !path.endsWith("/login")) {
+    if (request.method === "POST" && !path.endsWith("/reauthenticate") && request.headers.origin !== origin) return reply(403, { code: "csrf_failed" });
+    return licenseAuthFixture(request, path, response, licensePresented);
+  }
   if (path.endsWith("/session")) return active ? reply(200, session)
     : reply(401, { code: operatorFixtureExpired ? "session_expired" : "authentication_required" });
   if (path.endsWith("/login-challenge")) return reply(200, { login_token: "challenge-csrf-fixture", expires_at: instant(60) },
@@ -290,7 +304,9 @@ async function operatorFixture(request, path, response) {
       return reply(403, { code: "csrf_failed" });
     }
     const chunks = await Array.fromAsync(request);
-    const { username, password } = JSON.parse(Buffer.concat(chunks).toString());
+    const credentials = JSON.parse(Buffer.concat(chunks).toString());
+    if (Object.hasOwn(licenseAccounts, credentials.username)) return licenseAuthFixture(request, path, response, {}, credentials);
+    const { username, password } = credentials;
     if (username !== "fixture-operator" || password !== fixturePassword) return reply(401, { code: "invalid_credentials" });
     // A new sign-in issues a new session: earlier expiry or revocation no longer applies.
     operatorFixtureExpired = false;
@@ -624,6 +640,312 @@ async function moduleFixture(request, path, query, response) {
   return notFound();
 }
 
+// ----- License policy: synthetic loopback copy of the mounted backend contracts -------------------------------------
+// Mirrors app.license_policy_api, app.license_policy_store and the operator session view (operator_access_api._view):
+// the same check order, status codes, refusal codes, reply shapes, Python ISO timestamps and no-store on every answer.
+// The browser reaches it only through the real Next bridge; nothing on the license path is intercepted or rewritten.
+const licenseSites = { [site]: "Fixture site", [secondSite]: "Second fixture site", "another-fixture-site": "Other fixture site" };
+const viewerPermissions = ["inventory.read", "findings.read", "decisions.read", "exposure.read", "scope.read",
+  "importance.read", "work.read", "verification.read", "metrics.read"];
+const reviewerPermissions = [...viewerPermissions, "work.update", "findings.acknowledge", "advisor.query",
+  "findings.suppress", "scope.manage", "exposure.manage", "importance.manage"];
+const rolePermissions = { viewer: viewerPermissions, reviewer: reviewerPermissions };
+// Administrators hold the backend administrator set declared once above (operator_access._ADMINISTRATOR).
+const licenseAccounts = {
+  "license-admin": { password: "license-admin-password", display: "License administrator", administrator: true, grants: {} },
+  "license-reviewer": { password: "license-reviewer-password", display: "License reviewer", administrator: false, grants: { [site]: "reviewer" } },
+  "license-viewer": { password: "license-viewer-password", display: "License viewer", administrator: false, grants: { [site]: "viewer" } },
+};
+const licenseSessions = new Map();
+const licenseControl = { staleLogin: false, revokeOnWrite: false };
+const licenseUpstream = [];
+const licenseReauthentications = [];
+const pyTime = (date = new Date()) => date.toISOString().replace("Z", "000+00:00");
+const sha256 = value => createHash("sha256").update(value).digest("hex");
+const hexOf = label => sha256(`fixture:${label}`);
+const licenseState = Object.fromEntries(Object.keys(licenseSites).map(id => [id,
+  { revisions: [], findings: new Map(), evaluations: [], declarations: [] }]));
+// Current protected declarations of the main site: four components on two assets; the test policy denies two.
+function licenseDeclarations(generation, packages) {
+  return [
+    { asset_key: "fixture-asset-key-1", asset_id: "fixture-asset", artifact: hexOf("artifact-1"), digest: hexOf(`decl-1-${generation}`),
+      generation, packages: packages.filter(p => p.asset === 1) },
+    { asset_key: "fixture-asset-key-2", asset_id: "fixture-asset-2", artifact: hexOf("artifact-2"), digest: hexOf(`decl-2-${generation}`),
+      generation, packages: packages.filter(p => p.asset === 2) },
+  ];
+}
+const allLicensePackages = [
+  { asset: 1, purl: "pkg:npm/fixture-copyleft@1.2.0", license: "GPL-3.0-only" },
+  { asset: 1, purl: "pkg:npm/fixture-permissive@4.0.1", license: "MIT" },
+  { asset: 2, purl: "pkg:npm/fixture-network@2.0.0", license: "AGPL-3.0-only" },
+  { asset: 2, purl: "pkg:npm/fixture-unlisted@0.3.0", license: "BSD-3-Clause" },
+];
+licenseState[site].declarations = licenseDeclarations(1, allLicensePackages);
+const fingerprint = declarations => sha256(JSON.stringify(["oaw.license-policy.evidence.v1",
+  declarations.map(d => [d.asset_key, d.artifact, d.digest, d.generation]).sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))]));
+const revisionView = (siteId, r) => r && ({ site_id: siteId, revision: r.revision, state: r.state, rules: { deny: r.deny, allow: r.allow },
+  digest: r.digest, proposed_at: r.proposed_at, decided_at: r.decided_at, decision_reason: r.decision_reason });
+const findingView = (siteId, f) => ({ site_id: siteId, finding_key: f.finding_key, asset_id: f.asset_id, component: f.component,
+  denied_licenses: f.denied_licenses, status: f.status, evidence_state: f.evidence_state, revision: f.revision, versions: f.versions,
+  evidence: f.evidence, first_policy_revision: f.first_policy_revision, last_policy_revision: f.last_policy_revision,
+  first_seen_at: f.first_seen_at, updated_at: f.updated_at, closed_at: f.closed_at, close_reason: f.close_reason });
+
+function licenseSessionView(entry) {
+  const account = licenseAccounts[entry.username];
+  const sites = account.administrator
+    ? Object.entries(licenseSites).sort().map(([site_id, name]) => ({ site_id, name, role: "reviewer", permissions: [...reviewerPermissions].sort() }))
+    : Object.entries(account.grants).sort().map(([site_id, role]) => ({ site_id, name: licenseSites[site_id], role, permissions: [...rolePermissions[role]].sort() }));
+  const later = seconds => pyTime(new Date(Date.now() + seconds * 1000));
+  return { account: { operator_id: `opr_${sha256(entry.username).slice(0, 32)}`, username: entry.username, display_name: account.display,
+    must_change_password: false }, administrator: account.administrator, global_permissions: account.administrator ? administratorPermissions : [],
+  sites, csrf_token: entry.csrf, authenticated_at: pyTime(entry.authenticatedAt), idle_expires_at: later(1800), expires_at: later(28800) };
+}
+
+function licenseSessionFor(request) {
+  const token = /(?:^|;\s*)__Host-oaw_session=(license-[a-z0-9-]+)/.exec(request.headers.cookie ?? "")?.[1];
+  return token ? { token, entry: licenseSessions.get(token) } : undefined;
+}
+
+function licenseReply(response, status, body) {
+  response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  response.end(JSON.stringify(body));
+}
+
+// Session, login and logout for the license accounts (operator_access_api: _session, _csrf, login, logout).
+async function licenseAuthFixture(request, path, response, presented, body) {
+  const cookie = (name, value, extra = "") => `${name}=${value}; Secure; HttpOnly; SameSite=Strict; Path=/${extra}`;
+  if (path.endsWith("/login")) {
+    const { username, password } = body;
+    const account = licenseAccounts[username];
+    if (!account || password !== account.password) return licenseReply(response, 401, { detail: "invalid credentials", code: "invalid_credentials" });
+    const token = `license-${randomUUID()}`;
+    const entry = { username, csrf: `csrf-${randomUUID()}`, active: true, expired: false,
+      authenticatedAt: new Date(Date.now() - (licenseControl.staleLogin ? 6 * 60_000 : 0)) };
+    licenseSessions.set(token, entry);
+    response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store",
+      "Set-Cookie": [cookie("__Host-oaw_session", token), cookie("__Host-oaw_login", "", "; Max-Age=0")] });
+    return response.end(JSON.stringify(licenseSessionView(entry)));
+  }
+  if (path.endsWith("/reauthenticate")) return licenseReauthenticate(request, response, presented, cookie);
+  const entry = presented.entry;
+  if (!entry || !entry.active) return licenseReply(response, 401, entry?.expired
+    ? { detail: "the session has ended; sign in again", code: "session_expired" }
+    : { detail: "sign in to continue", code: "authentication_required" });
+  if (path.endsWith("/session")) return licenseReply(response, 200, licenseSessionView(entry));
+  if (request.headers["x-openassetwatch-csrf"] !== entry.csrf) return licenseReply(response, 403, { detail: "missing or stale CSRF token", code: "csrf_failed" });
+  if (path.endsWith("/logout")) {
+    entry.active = false;
+    response.writeHead(204, { "Cache-Control": "no-store", "Set-Cookie": cookie("__Host-oaw_session", "", "; Max-Age=0") });
+    return response.end();
+  }
+  return licenseReply(response, 404, { detail: "Unknown fixture route" });
+}
+
+// operator_access_api.reauthenticate: strict body (ReauthenticateRequest, validated before the route runs), then
+// _session_post (origin, session, CSRF), then the password check. Success rotates the cookie token, CSRF token and
+// authentication time in place (operator_access_store._rotate): the previous cookie no longer names a session.
+async function licenseReauthenticate(request, response, presented, cookie) {
+  const raw = Buffer.concat(await Array.fromAsync(request)).toString();
+  let body;
+  try { body = JSON.parse(raw); } catch { body = undefined; }
+  const record = { cookieNames: (request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+    headers: Object.keys(request.headers).sort(), keys: body && typeof body === "object" ? Object.keys(body) : [],
+    csrf: request.headers["x-openassetwatch-csrf"], token: presented.token };
+  licenseReauthentications.push(record);
+  response.on("finish", () => { record.status = response.statusCode; });
+  if (request.method !== "POST") return licenseReply(response, 405, { detail: "Method Not Allowed" });
+  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).some(k => k !== "password")
+    || typeof body.password !== "string" || body.password.length > 1024) {
+    return licenseReply(response, 422, { detail: [{ type: "invalid", loc: ["body"], msg: "invalid body" }] });
+  }
+  if (request.headers.origin !== origin) return licenseReply(response, 403, { detail: "request origin is not trusted", code: "csrf_failed" });
+  const entry = presented.entry;
+  if (!entry || !entry.active) return licenseReply(response, 401, entry?.expired
+    ? { detail: "the session has ended; sign in again", code: "session_expired" }
+    : { detail: "sign in to continue", code: "authentication_required" });
+  if (request.headers["x-openassetwatch-csrf"] !== entry.csrf) return licenseReply(response, 403, { detail: "missing or stale CSRF token", code: "csrf_failed" });
+  if (body.password !== licenseAccounts[entry.username].password) {
+    return licenseReply(response, 401, { detail: "the password is not correct", code: "invalid_credentials" });
+  }
+  const token = `license-${randomUUID()}`;
+  licenseSessions.delete(presented.token);
+  licenseSessions.set(token, entry);
+  Object.assign(entry, { csrf: `csrf-${randomUUID()}`, authenticatedAt: new Date() });
+  response.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store", "Set-Cookie": cookie("__Host-oaw_session", token) });
+  return response.end(JSON.stringify(licenseSessionView(entry)));
+}
+
+function licenseRules(rules) {
+  // parse_rules: deny required, only deny/allow, exact single identities, no duplicates or overlap, at most 512.
+  if (!rules || typeof rules !== "object" || Array.isArray(rules) || Object.keys(rules).some(k => k !== "deny" && k !== "allow") || !("deny" in rules)) return;
+  const lists = {};
+  for (const kind of ["deny", "allow"]) {
+    const raw = rules[kind] ?? [];
+    if (!Array.isArray(raw) || raw.some(v => typeof v !== "string" || !/^[A-Za-z0-9][A-Za-z0-9.+-]*$/.test(v))) return;
+    if (new Set(raw).size !== raw.length) return;
+    lists[kind] = raw;
+  }
+  if (!lists.deny.length || lists.deny.length + lists.allow.length > 512 || lists.deny.some(v => lists.allow.includes(v))) return;
+  const canonical = JSON.stringify({ allow: [...lists.allow].sort(), deny: [...lists.deny].sort() });
+  return { deny: [...lists.deny].sort(), allow: [...lists.allow].sort(), digest: sha256(`oaw.license-policy.rules.v1\n${canonical}`) };
+}
+
+function licenseEvaluate(siteId, approved) {
+  const state = licenseState[siteId];
+  const verdicts = { denied: 0, review: 0, allowed: 0, "not-covered": 0, unresolved: 0 };
+  const found = new Map();
+  for (const declaration of state.declarations) {
+    for (const pkg of declaration.packages) {
+      const [component, version] = pkg.purl.split("@");
+      const verdict = !pkg.license ? "unresolved" : approved.deny.includes(pkg.license) ? "denied"
+        : approved.allow.includes(pkg.license) ? "allowed" : "not-covered";
+      verdicts[verdict] += 1;
+      if (verdict !== "denied") continue;
+      const denied = [pkg.license];
+      const key = sha256(JSON.stringify(["oaw.license-policy.finding.v1", siteId, declaration.asset_key, component, [...denied].sort()]));
+      const finding = found.get(key) ?? { asset_id: declaration.asset_id, component, denied_licenses: denied, versions: [], evidence: [] };
+      if (!finding.versions.includes(version)) finding.versions.push(version);
+      finding.evidence.push({ artifact: declaration.artifact, digest: declaration.digest, generation: declaration.generation, purl: pkg.purl,
+        version, basis: "concluded", expression: pkg.license });
+      found.set(key, finding);
+    }
+  }
+  const counts = { opened: 0, reopened: 0, updated: 0, not_current: 0, unchanged: 0 };
+  const now = pyTime();
+  for (const [key, finding] of [...found].sort()) {
+    const evidence = JSON.stringify({ versions: finding.versions, evidence: finding.evidence });
+    const current = state.findings.get(key);
+    if (!current) {
+      state.findings.set(key, { finding_key: key, ...finding, status: "open", evidence_state: "current", revision: 1, evidenceKey: evidence,
+        first_policy_revision: approved.revision, last_policy_revision: approved.revision, first_seen_at: now, updated_at: now, closed_at: null, close_reason: null });
+      counts.opened += 1;
+      continue;
+    }
+    const counter = current.status === "closed" ? "reopened" : current.evidence_state === "not_current" || current.evidenceKey !== evidence ? "updated" : undefined;
+    if (!counter) { counts.unchanged += 1; continue; }
+    Object.assign(current, { status: "open", evidence_state: "current", versions: finding.versions, evidence: finding.evidence, evidenceKey: evidence,
+      asset_id: finding.asset_id, last_policy_revision: approved.revision, updated_at: now, closed_at: null, close_reason: null, revision: current.revision + 1 });
+    counts[counter] += 1;
+  }
+  for (const [key, current] of [...state.findings].sort()) {
+    if (found.has(key) || current.status !== "open" || current.evidence_state !== "current") continue;
+    Object.assign(current, { evidence_state: "not_current", last_policy_revision: approved.revision, updated_at: now, revision: current.revision + 1 });
+    counts.not_current += 1;
+  }
+  const evidence_fingerprint = fingerprint(state.declarations);
+  state.evaluations.push({ policy_revision: approved.revision, evidence_fingerprint });
+  return { ...counts, site_id: siteId, policy_revision: approved.revision, evidence_fingerprint, declarations: state.declarations.length, verdicts };
+}
+
+// The mounted router: /api/v1/sites/{site_id}/license-policy[...], POST only, no-store on every answer.
+async function licensePolicyFixture(request, path, response, siteId, rest) {
+  const chunks = await Array.fromAsync(request);
+  const raw = Buffer.concat(chunks).toString();
+  const record = { site: siteId, rest, method: request.method, body: raw,
+    cookieNames: (request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+    headers: Object.keys(request.headers).sort() };
+  licenseUpstream.push(record);
+  response.on("finish", () => { record.status = response.statusCode; });
+  const refuse = (status, code, detail) => licenseReply(response, status, code ? { detail, code } : { detail });
+  if (request.method !== "POST") return refuse(405, undefined, "Method Not Allowed");
+  const route = rest === "" ? "policy" : rest === "/findings" ? "findings" : rest === "/proposals" ? "propose" : rest === "/evaluate" ? "evaluate"
+    : /^\/revisions\/-?\d+\/(approve|reject)$/.test(rest) ? "decide" : /^\/findings\/[^/]+\/close$/.test(rest) ? "close" : undefined;
+  if (!route) return refuse(404, undefined, "Not Found");
+  // FastAPI validates a declared body before the route runs.
+  let body;
+  if (route === "propose" || route === "decide" || route === "close") {
+    try { body = JSON.parse(raw); } catch { return refuse(422, undefined, "invalid body"); }
+    const keys = route === "propose" ? ["expected_revision", "rules"] : route === "decide" ? ["digest", "reason"] : ["expected_revision", "reason"];
+    const required = route === "decide" ? ["digest"] : keys;
+    const printable = v => typeof v === "string" && v.length >= 1 && v.length <= 500 && v === v.trim() && /^(?:[^\p{C}\p{Z}]| )*$/u.test(v);
+    const valid = body && typeof body === "object" && !Array.isArray(body) && Object.keys(body).every(k => keys.includes(k)) && required.every(k => k in body)
+      && (route !== "decide" || (typeof body.digest === "string" && /^[a-f0-9]{64}$/.test(body.digest) && (body.reason === undefined || body.reason === null || printable(body.reason))))
+      && (route === "decide" || (Number.isSafeInteger(body.expected_revision) && body.expected_revision >= 0))
+      && (route !== "propose" || (body.rules && typeof body.rules === "object" && !Array.isArray(body.rules)))
+      && (route !== "close" || printable(body.reason));
+    if (!valid) return refuse(422, undefined, "validation error");
+  }
+  // operator_site_post: single principal, trusted origin, session, CSRF, then the site entitlement.
+  const presented = licenseSessionFor(request);
+  if (request.headers["x-openassetwatch-admin-token"] && presented) return refuse(400, "ambiguous_principal", "send either a session or the administrative token, not both");
+  if (request.headers.origin !== origin) return refuse(403, "csrf_failed", "request origin is not trusted");
+  if (!presented) return refuse(401, "authentication_required", "sign in to continue");
+  const entry = presented.entry;
+  if (!entry?.active) return refuse(401, "session_expired", "the session has ended; sign in again");
+  if (request.headers["x-openassetwatch-csrf"] !== entry.csrf) return refuse(403, "csrf_failed", "missing or stale CSRF token");
+  const account = licenseAccounts[entry.username];
+  const entitled = permission => {
+    if (account.administrator) {
+      if (!administratorPermissions.includes(permission)) return [403, "permission_denied", "this action is not allowed"];
+      return Object.hasOwn(licenseSites, siteId) ? undefined : [404, undefined, "site not found"];
+    }
+    const role = account.grants[siteId];
+    if (!role) return [404, undefined, "site not found"];
+    return rolePermissions[role].includes(permission) ? undefined : [403, "permission_denied", "this action is not allowed"];
+  };
+  const admin = () => entitled("policies.manage") ?? (!account.administrator ? [403, "permission_denied", "this action is not allowed"]
+    : Date.now() - entry.authenticatedAt.getTime() > 5 * 60_000 ? [403, "recent_authentication_required", "confirm your password to continue"] : undefined);
+  const refusal = route === "policy" || route === "findings" ? entitled("findings.read") ?? entitled("inventory.read")
+    : route === "close" ? entitled("findings.suppress") : admin();
+  if (refusal) return refuse(...refusal);
+  const state = licenseState[siteId];
+  const ok = value => licenseReply(response, 200, value);
+  if (route === "policy") {
+    const view = s => revisionView(siteId, state.revisions.find(r => r.state === s) ?? null);
+    return ok({ site_id: siteId, latest_revision: state.revisions.length, approved: view("approved"), proposed: view("proposed") });
+  }
+  if (route === "findings") return ok({ site_id: siteId, findings: [...state.findings.values()].map(f => findingView(siteId, f)), more: false });
+  // A write rechecks the session on its own transaction: a revocation during the request refuses it, persisting nothing.
+  if (licenseControl.revokeOnWrite) {
+    licenseControl.revokeOnWrite = false;
+    entry.active = false;
+    entry.expired = true;
+    return refuse(401, "session_expired", "the session has ended; sign in again");
+  }
+  const approved = state.revisions.find(r => r.state === "approved");
+  if (route === "propose") {
+    const rules = licenseRules(body.rules);
+    if (!rules) return refuse(422, "invalid_rules", "invalid rules");
+    if (body.expected_revision !== state.revisions.length) return refuse(409, "revision_conflict", "the policy changed; reload and retry");
+    for (const r of state.revisions) if (r.state === "proposed") Object.assign(r, { state: "superseded", decided_at: pyTime() });
+    const row = { revision: state.revisions.length + 1, state: "proposed", ...rules, proposed_at: pyTime(), decided_at: null, decision_reason: null };
+    state.revisions.push(row);
+    return ok(revisionView(siteId, row));
+  }
+  if (route === "decide") {
+    const [, number, decision] = /^\/revisions\/(-?\d+)\/(approve|reject)$/.exec(rest);
+    const revision = Number(number);
+    if (!(revision > 0)) return refuse(400, undefined, "invalid revision");
+    const row = state.revisions.find(r => r.revision === revision);
+    if (!row) return refuse(404, undefined, "not found");
+    if (row.state !== "proposed") return refuse(409, "not_proposed", "this revision is no longer awaiting review");
+    if (row.digest !== body.digest) return refuse(409, "digest_mismatch", "the reviewed rules do not match this revision");
+    if (decision === "approve" && approved) approved.state = "superseded";
+    Object.assign(row, { state: decision === "approve" ? "approved" : "rejected", decided_at: pyTime(), decision_reason: body.reason ?? null });
+    return ok(revisionView(siteId, row));
+  }
+  if (route === "evaluate") {
+    if (raw.length) return refuse(400, "unexpected_input", "evaluation accepts no request content");
+    if (!approved) return refuse(409, "no_approved_policy", "no reviewed license policy is approved for this site");
+    return ok(licenseEvaluate(siteId, approved));
+  }
+  const key = rest.split("/")[2];
+  if (!/^[a-f0-9]{64}$/.test(key)) return refuse(400, undefined, "invalid finding");
+  const finding = state.findings.get(key);
+  if (!finding) return refuse(404, undefined, "not found");
+  if (finding.status !== "open") return refuse(409, "not_open", "this finding is not open");
+  if (finding.revision !== body.expected_revision) return refuse(409, "revision_conflict", "the finding changed; reload and retry");
+  if (finding.evidence_state === "current") return refuse(409, "denied_in_current_evidence", "current declarations still contain the denied license set");
+  if (!approved) return refuse(409, "no_approved_policy", "no reviewed license policy is approved for this site");
+  const latest = state.evaluations.at(-1);
+  if (!latest || latest.policy_revision !== approved.revision || latest.evidence_fingerprint !== fingerprint(state.declarations)) {
+    return refuse(409, "evaluation_stale", "evaluate the current policy and declarations first");
+  }
+  const now = pyTime();
+  Object.assign(finding, { status: "closed", closed_at: now, close_reason: body.reason, updated_at: now, revision: finding.revision + 1 });
+  return ok(findingView(siteId, finding));
+}
+
 // Synthetic source retirement API with the backend's authority rules: administrator-only ingestion.manage, session
 // CSRF and origin on writes, a recent sign-in for changes, the shown revision and one request identifier per change.
 // Only the connector and the bound-credential source are enforced; the legacy source's identity is claimed by its
@@ -734,6 +1056,21 @@ async function startFixtureApi() {
   const observed = new Date().toISOString();
   const server = createServer((request, response) => {
     const { pathname: path, searchParams } = new URL(request.url, "http://127.0.0.1");
+    const licensePath = /^\/api\/v1\/sites\/([^/]+)\/license-policy(\/.*)?$/s.exec(path);
+    if (licensePath) {
+      void licensePolicyFixture(request, path, response, decodeURIComponent(licensePath[1]), licensePath[2] ?? "")
+        .catch(() => { response.writeHead(502); response.end(); });
+      return;
+    }
+    if (path === "/api/v1/sites" && licenseSessionFor(request)) {
+      // operator_read_sites("inventory.read"): every site for an administrator, otherwise the granted ones.
+      const entry = licenseSessionFor(request).entry;
+      if (!entry?.active) return licenseReply(response, 401, { detail: "the session has ended; sign in again", code: "session_expired" });
+      const account = licenseAccounts[entry.username];
+      return licenseReply(response, 200, { sites: Object.entries(licenseSites)
+        .filter(([id]) => account.administrator || rolePermissions[account.grants[id]]?.includes("inventory.read"))
+        .map(([site_id, name]) => ({ site_id, name })) });
+    }
     if (path.startsWith("/api/v1/auth/")) {
       void operatorFixture(request, path, response).catch(() => { response.writeHead(502); response.end(); });
       return;
@@ -1117,6 +1454,496 @@ function metricFixture(query) {
   };
 }
 
+// ----- opt-in real-API license policy acceptance (OAW_P_REAL_API=1; EXPERIMENTAL) ----------------------------------
+// Reads the seed's manifest and private credentials, refusing anything but the synthetic seeded sites on loopback.
+async function loadPSeed() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API license policy check never runs against fixtures.");
+  const port = Number(process.env.OAW_P_FRONTEND_PORT);
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535, "Set OAW_P_FRONTEND_PORT to the frontend port the seeded backend trusts.");
+  const repository = await realpath(fileURLToPath(new URL("../../", import.meta.url)));
+  const files = {};
+  for (const name of ["OAW_P_SEED_MANIFEST", "OAW_P_CREDENTIALS"]) {
+    const configured = process.env[name];
+    assert.ok(configured && isAbsolute(configured), `Set ${name} to the absolute path the seed printed.`);
+    const resolved = await realpath(configured);
+    const inside = relative(repository, resolved);
+    assert.ok(inside.startsWith("..") || isAbsolute(inside), `${name} must stay outside the repository.`);
+    const info = await stat(resolved);
+    assert.ok(info.isFile(), `${name} must name a file.`);
+    if (process.platform !== "win32") assert.equal(info.mode & 0o077, 0, `${name} must be readable only by its owner.`);
+    files[name] = resolved;
+  }
+  assert.equal(dirname(files.OAW_P_SEED_MANIFEST), dirname(files.OAW_P_CREDENTIALS), "The manifest and credentials come from one seed run.");
+  const manifest = JSON.parse(await readFile(files.OAW_P_SEED_MANIFEST, "utf8"));
+  assert.equal(manifest.contract, "oaw.p-browser-seed.v1");
+  assert.equal(manifest.synthetic, true);
+  assert.deepEqual(manifest.sites, { primary: "p-browser-a", foreign: "p-browser-b" }, "Only the synthetic seeded sites are accepted.");
+  assert.deepEqual(manifest.site_names, { "p-browser-a": "P browser site A", "p-browser-b": "P browser site B" });
+  assert.equal(manifest.frontend_origin, `http://127.0.0.1:${port}`, "The seeded backend must trust exactly this frontend origin.");
+  const api = new URL(manifest.api_base);
+  assert.ok(api.protocol === "http:" && ["127.0.0.1", "localhost"].includes(api.hostname) && api.port !== ""
+    && api.pathname === "/" && !api.search && !api.hash && !api.username && !api.password && api.origin !== manifest.frontend_origin,
+  "The seeded backend must be an explicit loopback http origin; this check never targets a shared deployment.");
+  const approved = manifest.policy?.primary?.approved;
+  assert.ok(approved && /^[0-9a-f]{64}$/.test(approved.digest), "The seed names its approved policy digest.");
+  assert.deepEqual(manifest.policy, { primary: { latest_revision: 1, approved: { revision: 1, digest: approved.digest,
+    rules: { deny: ["gpl-3.0-only"], allow: ["mit"] } } }, foreign: { latest_revision: 0, approved: null } }, "The browser starts from the seeded policy.");
+  assert.equal(manifest.findings.primary.length, 1);
+  const [retired] = manifest.findings.primary;
+  assert.ok(typeof retired.finding_key === "string" && retired.finding_key.length > 0);
+  assert.deepEqual({ ...retired, finding_key: "" }, { finding_key: "", asset_id: "p-browser-asset-a",
+    component: "pkg:generic/p-browser-retired", denied_licenses: ["gpl-3.0-only"], status: "open", evidence_state: "not_current",
+    revision: 2, versions: ["1.0.0"] }, "The browser starts from the one seeded finding no longer in current declarations.");
+  assert.deepEqual(manifest.findings.foreign, []);
+  assert.equal(manifest.step_up?.role, "administrator");
+  const credentials = JSON.parse(await readFile(files.OAW_P_CREDENTIALS, "utf8"));
+  assert.deepEqual(Object.keys(credentials).sort(), ["administrator", "reviewer", "step_up", "viewer"], "The seed names exactly its accounts.");
+  for (const role of ["administrator", "reviewer", "viewer"]) {
+    assert.ok(credentials[role]?.username === manifest.operators[role]?.username && typeof credentials[role].password === "string"
+      && credentials[role].password.length > 0 && typeof manifest.operators[role].operator_id === "string"
+      && manifest.operators[role].operator_id.length > 0, `The seed names the ${role} account.`);
+  }
+  assert.equal(manifest.operators.administrator.administrator, true);
+  for (const role of ["reviewer", "viewer"]) {
+    assert.deepEqual([manifest.operators[role].role, manifest.operators[role].site_id], [role, "p-browser-a"], `The ${role} holds only a site A grant.`);
+  }
+  assert.ok(Object.keys(credentials.step_up).sort().join() === "role,session_token" && credentials.step_up.role === "administrator"
+    && typeof credentials.step_up.session_token === "string" && /^[\x21-\x7e]{16,}$/.test(credentials.step_up.session_token),
+  "The seed names its aged administrator session.");
+  return { api: api.origin, port, origin: manifest.frontend_origin, manifest, credentials };
+}
+
+// Runs the license policy page and its bridge against the production frontend and the seeded mounted backend. Every
+// request is real; the only test-side setup is adopting the seed's aged administrator session as the browser cookie.
+async function runPRealApi() {
+  const { api, port, origin, manifest, credentials } = await loadPSeed();
+  const primary = manifest.sites.primary;
+  const foreign = manifest.sites.foreign;
+  const names = manifest.site_names;
+  const operatorId = role => manifest.operators[role].operator_id;
+  const sessionCookie = "__Host-oaw_session";
+  const anonymous = await fetch(new URL("/api/v1/auth/session", api), { redirect: "error" });
+  await anonymous.body?.cancel();
+  assert.equal(anonymous.status, 401, "The seeded backend must be running and refuse a session read without a session.");
+  const tempRoot = await realpath(tmpdir());
+  const profile = await mkdtemp(join(tempRoot, "oaw-p-browser-"));
+  const failures = [];
+  const unexpected = [];
+  const exchanges = [];
+  const requestMethods = new Map();
+  const viewports = [];
+  let intercepted = 0;
+  let chrome, next, ws;
+  try {
+    const env = { ...process.env, OAW_API_ORIGIN: api };
+    delete env.OPENASSETWATCH_ADMIN_TOKEN;
+    next = spawn(process.execPath, [join(frontend, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "--port", String(port)],
+      { cwd: frontend, env, stdio: "ignore", windowsHide: true });
+    await waitFor(async () => {
+      if (next.exitCode !== null) throw new Error("Production frontend exited; is the port in use?");
+      try {
+        const reply = await fetch(origin + "/", { redirect: "manual" });
+        await reply.body?.cancel();
+        return reply.status < 500;
+      } catch { return false; }
+    }, "production frontend");
+    chrome = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking", "--disable-component-update",
+      "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
+    { stdio: "ignore", windowsHide: true });
+    const chromePort = await waitFor(async () => {
+      try { return Number((await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]); } catch { return false; }
+    }, "Chrome");
+    const target = (await (await fetch(`http://127.0.0.1:${chromePort}/json/list`)).json()).find(item => item.type === "page");
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await once(ws, "open");
+    let nextId = 0;
+    const pending = new Map();
+    ws.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(data);
+      if (message.id) {
+        const request = pending.get(message.id);
+        if (!request) return;
+        pending.delete(message.id);
+        if (message.error) request.reject(new Error(message.error.message));
+        else request.resolve(message.result);
+      } else if (message.method === "Fetch.requestPaused") {
+        intercepted += 1;
+      } else if (message.method === "Runtime.exceptionThrown"
+        || (message.method === "Runtime.consoleAPICalled" && message.params.type === "error")) {
+        failures.push(message.method);
+      } else if (message.method === "Network.requestWillBeSent") {
+        const { request, requestId } = message.params;
+        requestMethods.set(requestId, request.method);
+        if (/^(https?|wss?):/.test(request.url) && !request.url.startsWith(origin + "/")) unexpected.push("request outside the frontend origin");
+        if (!request.url.startsWith(origin + "/")) return;
+        const { pathname } = new URL(request.url);
+        const approvedPost = request.method === "POST"
+          && (/^\/api\/operator\/(login|logout|reauthenticate)$/.test(pathname) || pathname === "/license-policy/bridge");
+        if ((pathname.startsWith("/api/") || pathname === "/license-policy/bridge") && ((request.method !== "GET" && !approvedPost)
+          || Object.keys(request.headers).some(name => /^(authorization|x-openassetwatch-.*token)$/i.test(name)))) {
+          unexpected.push(`${request.method} ${pathname}`);
+        }
+      } else if (message.method === "Network.responseReceived") {
+        const { url, status, headers } = message.params.response;
+        if (!url.startsWith(origin + "/")) return;
+        const { pathname } = new URL(url);
+        if (pathname === "/license-policy" || pathname === "/license-policy/bridge" || pathname.startsWith("/api/operator/")) {
+          const cache = Object.entries(headers).find(([name]) => name.toLowerCase() === "cache-control")?.[1] ?? "";
+          exchanges.push({ method: requestMethods.get(message.params.requestId) ?? "?", pathname, status, cache, type: message.params.type });
+        }
+      }
+    });
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async expression => {
+      const result = await call("Runtime.evaluate", { expression, returnByValue: true });
+      assert.ok(!result.exceptionDetails, "Browser expression failed.");
+      return result.result.value;
+    };
+    const inPage = async expression => {
+      const result = await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+      assert.ok(!result.exceptionDetails, "Browser request failed.");
+      return result.result.value;
+    };
+    const key = async (name, code) => {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...(name === "Enter" ? { text: "\r" } : {}) });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: name, windowsVirtualKeyCode: code });
+    };
+    // Types into a field as a user would; a line break is typed as Enter.
+    const fill = async (selector, value) => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+      await evaluate(`(() => { const field = document.querySelector(${JSON.stringify(selector)}); field.focus(); field.select?.(); })()`);
+      for (const [index, line] of value.split("\n").entries()) {
+        if (index) await key("Enter", 13);
+        if (line) await call("Input.insertText", { text: line });
+      }
+    };
+    // Presses a visible, enabled button of the page by its exact label, as a keyboard user would.
+    const press = async label => {
+      const found = `[...document.querySelectorAll("main button")].find(button => button.textContent === ${JSON.stringify(label)}
+        && !button.disabled && button.getClientRects().length)`;
+      await waitFor(() => evaluate(`Boolean(${found})`), `button ${label}`);
+      await evaluate(`${found}.focus()`);
+      await key("Enter", 13);
+    };
+    const viewport = async width => {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
+      if (!viewports.includes(width)) viewports.push(width);
+    };
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const atEntry = () => evaluate('Boolean(document.querySelector("main.operator-entry"))');
+    const licensePage = target => `${origin}/license-policy?${new URLSearchParams({ site: target })}`;
+    const message = () => evaluate('document.querySelector("main p.message")?.textContent ?? null');
+    const messageIs = (text, label) => waitFor(async () => await message() === text, label);
+    // The rendered page: approved policy, awaiting proposal, findings rows, and which actions it offers.
+    const rendered = () => evaluate(`(() => {
+      const main = document.querySelector("main");
+      const pairs = dl => dl ? Object.fromEntries([...dl.querySelectorAll("dt")].map(dt => [dt.textContent, dt.nextElementSibling.textContent])) : null;
+      const sections = [...main.querySelectorAll("section")];
+      const heading = text => sections.find(section => section.querySelector("h2")?.textContent.startsWith(text));
+      return {
+        approved: pairs(heading("Approved policy")?.querySelector("dl")),
+        noPolicy: Boolean(heading("Approved policy")?.textContent.includes("No policy is approved for this site.")),
+        proposal: heading("Proposal awaiting review")?.querySelector("h2").textContent ?? null,
+        proposed: pairs(heading("Proposal awaiting review")?.querySelector("dl")),
+        rows: [...main.querySelectorAll("tbody tr")].map(row => [...row.children].slice(0, 6).map(cell => cell.textContent)
+          .concat(Boolean([...row.querySelectorAll("button")].find(button => button.textContent === "Close after review")))),
+        noFindings: Boolean(heading("License findings")?.textContent.includes("No license findings for this site.")),
+        buttons: [...main.querySelectorAll("button")].filter(button => button.getClientRects().length).map(button => button.textContent).sort(),
+        confirming: Boolean(main.querySelector('form input[type="password"][name="password"]')),
+      };
+    })()`);
+    const openLicense = async target => {
+      await navigateFresh(licensePage(target));
+      await waitFor(() => evaluate(`document.querySelector("main h1")?.textContent.startsWith("License policy")
+        && document.querySelector("main > p > code")?.textContent === ${JSON.stringify(target)}
+        && Boolean(document.querySelector("main tbody tr")
+          || [...document.querySelectorAll("main section p")].some(p => p.textContent === "No license findings for this site."))`),
+      `license policy page for ${target}`);
+      await evaluate('window.licenseDocumentMarker = "same document"');
+    };
+    // The page's own same-origin bridge, called as the page calls it: the session CSRF token, never an actor.
+    const bridge = (payload, { query = "", csrf = true } = {}) => inPage(`(async () => {
+      const session = await fetch("/api/operator/session", { cache: "no-store" }).then(reply => reply.ok ? reply.json() : null);
+      const headers = { "Content-Type": "application/json" };
+      if (${JSON.stringify(csrf)} && session?.csrf_token) headers["X-OpenAssetWatch-CSRF"] = session.csrf_token;
+      const response = await fetch("/license-policy/bridge" + ${JSON.stringify(query)}, { method: "POST", cache: "no-store", redirect: "error",
+        headers, body: ${JSON.stringify(JSON.stringify(payload))} });
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const refused = (reply, status, label, code) => {
+      assert.equal(reply.status, status, `${label}: refused with ${status}`);
+      assert.equal(reply.cache, "private, no-store", `${label}: refusal is private, no-store`);
+      assert.deepEqual(reply.body, { detail: "License policy request refused", ...(code ? { code } : {}) }, `${label}: constant refusal`);
+    };
+    const read = async (op, target = primary) => {
+      const reply = await bridge({ op, site_id: target });
+      assert.equal(reply.status, 200, `${op} read of ${target}`);
+      assert.equal(reply.cache, "private, no-store");
+      return reply.body;
+    };
+    const actorKeys = /^(decision_reason|proposed_by|decided_by|closed_by|operator_id|actor)$/;
+    const namesActor = value => JSON.stringify(value, (name, entry) => (actorKeys.test(name) ? "<actor>" : entry)).includes("<actor>");
+    const sessionView = () => inPage(`(async () => {
+      const response = await fetch("/api/operator/session", { cache: "no-store" });
+      const view = response.ok ? await response.json() : null;
+      return { status: response.status, operator: view?.account.operator_id, administrator: view?.administrator, csrf: view?.csrf_token,
+        sites: view?.sites.map(grant => [grant.site_id, grant.role]) };
+    })()`);
+    const cookieValue = async () => (await call("Network.getCookies", { urls: [origin + "/"] })).cookies
+      .find(cookie => cookie.name === sessionCookie)?.value;
+    const signIn = async role => {
+      await navigateFresh(origin + "/");
+      await waitFor(() => evaluate('document.querySelector("main.operator-entry h1")?.textContent === "Operator sign-in"'), "standalone sign-in");
+      await fill('main.operator-entry input[name="username"]', credentials[role].username);
+      await fill('main.operator-entry input[name="password"]', credentials[role].password);
+      await evaluate('document.querySelector("main.operator-entry form button[type=submit]").focus()');
+      await key("Enter", 13);
+      await waitFor(async () => !await atEntry() && await evaluate('Boolean(document.querySelector(".account-control"))'), `${role} workspace after sign-in`);
+      const view = await sessionView();
+      assert.equal(view.status, 200);
+      assert.equal(view.operator, operatorId(role), `The ${role} session belongs to the seeded account.`);
+      return view;
+    };
+    // Ends the session through the product's sign-out route from the signed-in page; no session cookie remains.
+    const signOut = async () => {
+      const status = await inPage(`(async () => {
+        const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+        return (await fetch("/api/operator/logout", { method: "POST", cache: "no-store", redirect: "error",
+          headers: { "X-OpenAssetWatch-CSRF": session.csrf_token } })).status;
+      })()`);
+      assert.equal(status, 204, "Sign-out ended the session.");
+      assert.equal(await cookieValue(), undefined, "No session cookie remains after sign-out.");
+      assert.equal((await sessionView()).status, 401);
+      await navigateFresh(origin + "/");
+      await waitFor(atEntry, "standalone entry after sign-out");
+    };
+    const chooser = async () => {
+      await navigateFresh(`${origin}/license-policy`);
+      await waitFor(() => evaluate('Boolean(document.querySelector(\'nav[aria-label="Sites with license policy access"] a\'))'), "site chooser");
+      return evaluate(`[...document.querySelectorAll('nav[aria-label="Sites with license policy access"] a')]
+        .map(link => [link.textContent, new URL(link.href).pathname, new URL(link.href).searchParams.get("site")])`);
+    };
+    const choice = target => [names[target], "/license-policy", target];
+    const seededRow = closure => ["p-browser-asset-a", "pkg:generic/p-browser-retired", "gpl-3.0-only", "1.0.0", "open",
+      "Not in current declarations", closure];
+
+    for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
+    // Fetch interception is never enabled in this mode; a paused request would be counted and fail the check.
+    await call("Page.bringToFront");
+    await viewport(1280);
+
+    // 1. Without a session: the page shows only the sign-in entry and the bridge refuses before any backend read.
+    await navigateFresh(licensePage(primary));
+    await waitFor(atEntry, "sign-in entry for an anonymous license policy request");
+    assert.equal(await evaluate(`(() => {
+      const signin = document.querySelector("main.operator-entry > section.operator-signin");
+      return !signin
+        || [...document.querySelectorAll("main section")].some(section => section !== signin)
+        || Boolean(document.querySelector("main table, main.workspace-detail, .sidebar, .account-control, .workspace-navigation-desktop, .workspace-site, .workspace-table"))
+        || ["Approved policy", "License findings", "Proposal awaiting review"].some(marker => document.body.innerText.includes(marker))
+        || ["p-browser-asset-a", "pkg:generic/p-browser-retired", "gpl-3.0-only"].some(marker => document.body.textContent.includes(marker));
+    })()`), false, "No license data or workspace shell before sign-in.");
+    refused(await bridge({ op: "policy", site_id: primary }), 401, "anonymous read", "authentication_required");
+    refused(await bridge({ op: "policy", site_id: primary }, { query: `?site_id=${primary}` }), 400, "anonymous query string");
+
+    // 2. Administrator: both seeded sites, the seeded policy and finding, the stripped wire shape and negative probes.
+    const adminView = await signIn("administrator");
+    assert.equal(adminView.administrator, true);
+    const adminChoices = (await chooser()).filter(([, , siteId]) => siteId?.startsWith("p-browser-"));
+    assert.deepEqual(adminChoices.sort((a, b) => a[2].localeCompare(b[2])), [choice(primary), choice(foreign)], "The chooser lists both seeded sites.");
+    await openLicense(primary);
+    let page = await rendered();
+    assert.deepEqual(page.approved, { Revision: "1", Denied: "gpl-3.0-only", Allowed: "mit" });
+    assert.deepEqual(page.rows, [seededRow(true)]);
+    assert.ok(["Evaluate current declarations", "Submit for review"].every(action => page.buttons.includes(action)));
+    const policyRead = await read("policy");
+    assert.deepEqual(Object.keys(policyRead).sort(), ["approved", "latest_revision", "proposed", "site_id"]);
+    assert.deepEqual(Object.keys(policyRead.approved).sort(), ["decided_at", "digest", "proposed_at", "revision", "rules", "site_id", "state"],
+      "The bridge forwards no decision reason or actor, though the backend answer carries the seeded decision reason.");
+    assert.deepEqual([policyRead.latest_revision, policyRead.approved.digest, policyRead.proposed], [1, manifest.policy.primary.approved.digest, null]);
+    const findingsRead = await read("findings");
+    assert.equal(namesActor(findingsRead), false, "The findings projection names no actor.");
+    assert.deepEqual(findingsRead.findings.map(finding => [finding.finding_key, finding.status, finding.revision]),
+      [[manifest.findings.primary[0].finding_key, "open", 2]]);
+    for (const dotOnly of [".", ".."]) refused(await bridge({ op: "policy", site_id: dotOnly }), 400, `dot-only site ${dotOnly}`);
+    refused(await bridge({ op: "policy", site_id: primary, actor: operatorId("administrator") }), 400, "extra key");
+    refused(await bridge({ op: "policy", site_id: primary }, { query: "?op=policy" }), 400, "query string with a session");
+    refused(await bridge({ op: "policy", site_id: primary }, { csrf: false }), 403, "missing CSRF token", "csrf_failed");
+    await openLicense(foreign);
+    page = await rendered();
+    assert.deepEqual([page.noPolicy, page.noFindings, page.rows], [true, true, []], "Site B holds no policy and no finding.");
+    assert.deepEqual(await read("policy", foreign), { site_id: foreign, latest_revision: 0, approved: null, proposed: null });
+    await signOut();
+
+    // 3. Viewer: reads site A only, offered no action, refused every write and site B, at desktop and narrow widths.
+    const viewerView = await signIn("viewer");
+    assert.deepEqual([viewerView.administrator, viewerView.sites], [false, [[primary, "viewer"]]]);
+    assert.deepEqual(await chooser(), [choice(primary)], "The viewer's chooser lists only the granted site.");
+    for (const width of [1280, 390]) {
+      await viewport(width);
+      await openLicense(primary);
+      page = await rendered();
+      assert.deepEqual(page.rows, [seededRow(false)], `viewer at ${width}`);
+      assert.deepEqual(page.buttons, [], `The viewer is offered no policy or closure action at ${width}.`);
+    }
+    await viewport(1280);
+    const closeRetired = { op: "close", site_id: primary, finding_key: manifest.findings.primary[0].finding_key, expected_revision: 2,
+      reason: "Refused probe" };
+    const managementProbes = [
+      ["propose", { op: "propose", site_id: primary, expected_revision: 1, deny: ["MPL-2.0"], allow: [] }],
+      ["approve", { op: "approve", site_id: primary, revision: 1, digest: manifest.policy.primary.approved.digest }],
+      ["reject", { op: "reject", site_id: primary, revision: 1, digest: manifest.policy.primary.approved.digest, reason: "Refused probe" }],
+      ["evaluate", { op: "evaluate", site_id: primary }],
+    ];
+    for (const [label, payload] of [...managementProbes, ["close", closeRetired]]) {
+      refused(await bridge(payload), 403, `viewer ${label}`, "permission_denied");
+    }
+    refused(await bridge({ op: "policy", site_id: foreign }), 404, "viewer read of site B");
+    await navigateFresh(licensePage(foreign));
+    await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'),
+      "viewer's ungranted site falls back to Overview");
+    await signOut();
+
+    // 4. Reviewer: refused policy management, then closes the retired finding through the page after review.
+    const reviewerView = await signIn("reviewer");
+    assert.deepEqual([reviewerView.administrator, reviewerView.sites], [false, [[primary, "reviewer"]]]);
+    assert.deepEqual(await chooser(), [choice(primary)], "The reviewer's chooser lists only the granted site.");
+    for (const [label, payload] of managementProbes) refused(await bridge(payload), 403, `reviewer ${label}`, "permission_denied");
+    refused(await bridge({ ...closeRetired, site_id: foreign }), 404, "reviewer close through site B");
+    await openLicense(primary);
+    page = await rendered();
+    assert.deepEqual(page.buttons, ["Close after review"], "The reviewer is offered closure only.");
+    const reviewerReason = "Retired component removed from current declarations";
+    await fill("main tbody tr form input", reviewerReason);
+    await press("Close after review");
+    await messageIs("Finding closed.", "reviewer closure");
+    page = await rendered();
+    assert.deepEqual(page.rows, [["p-browser-asset-a", "pkg:generic/p-browser-retired", "gpl-3.0-only", "1.0.0",
+      `closed: ${reviewerReason}`, "Not in current declarations", false]]);
+    await signOut();
+
+    // 5. The seed's administrator session, signed in longer ago than recent authentication allows: refused, a wrong
+    // password changes nothing, a correct one rotates the session without replaying the refused proposal, then the
+    // administrator explicitly proposes, approves exactly the reviewed digest and evaluates.
+    await call("Network.clearBrowserCookies");
+    const adopted = await call("Network.setCookie", { name: sessionCookie, value: credentials.step_up.session_token, url: origin + "/",
+      path: "/", secure: true, httpOnly: true, sameSite: "Strict" });
+    assert.equal(adopted.success, true, "The browser adopted the seeded administrator session.");
+    const staleView = await sessionView();
+    assert.deepEqual([staleView.status, staleView.operator, staleView.administrator], [200, operatorId("administrator"), true]);
+    await openLicense(primary);
+    await fill("main form textarea[required]", "GPL-3.0-only\nAGPL-3.0-only");
+    await fill("main form textarea:not([required])", "MIT");
+    await press("Submit for review");
+    await messageIs("Confirm your password, then try again.", "recent authentication refusal");
+    assert.equal((await rendered()).confirming, true, "The page offers an in-place password confirmation.");
+    assert.equal((await read("policy")).latest_revision, 1, "The refused proposal was not recorded.");
+    const staleCookie = await cookieValue();
+    const wrongPassword = `not ${credentials.administrator.password}`;
+    await fill('main form input[type="password"]', wrongPassword);
+    await press("Confirm password");
+    await messageIs("The password was not correct. Nothing was changed.", "wrong password");
+    assert.equal(await evaluate('document.querySelector(\'main form input[type="password"]\').value'), "", "The password field was cleared.");
+    assert.equal(await evaluate(`document.body.innerText.includes(${JSON.stringify(wrongPassword)})`), false, "The password is never shown.");
+    assert.equal(await cookieValue(), staleCookie, "A wrong password rotates nothing.");
+    assert.equal((await sessionView()).csrf, staleView.csrf);
+    assert.equal((await read("policy")).latest_revision, 1);
+    await fill('main form input[type="password"]', credentials.administrator.password);
+    await press("Confirm password");
+    await messageIs("Password confirmed. Nothing was submitted for you: choose the action again to continue.", "password confirmed");
+    assert.equal(await evaluate(`document.body.innerText.includes(${JSON.stringify(credentials.administrator.password)})`), false);
+    assert.notEqual(await cookieValue(), staleCookie, "The session cookie rotated.");
+    assert.notEqual((await sessionView()).csrf, staleView.csrf, "The CSRF token rotated.");
+    assert.equal((await read("policy")).latest_revision, 1, "Confirming the password replayed nothing.");
+    const retiredToken = await fetch(new URL("/api/v1/auth/session", api),
+      { headers: { Cookie: `${sessionCookie}=${credentials.step_up.session_token}` }, redirect: "error" });
+    await retiredToken.body?.cancel();
+    assert.equal(retiredToken.status, 401, "The pre-confirmation session no longer authenticates.");
+    assert.equal(await evaluate("window.licenseDocumentMarker"), "same document", "The page was not reloaded or re-entered.");
+    await press("Submit for review");
+    await messageIs("Proposal recorded. It does not apply until reviewed and approved.", "explicit proposal");
+    page = await rendered();
+    assert.equal(page.proposal, "Proposal awaiting review (revision 2)");
+    assert.deepEqual([page.proposed.Denied, page.proposed.Allowed], ["agpl-3.0-only, gpl-3.0-only", "mit"]);
+    const reviewed = (await read("policy")).proposed;
+    assert.equal(page.proposed.Digest, reviewed.digest, "The page shows the exact digest it approves.");
+    await press("Approve these rules");
+    await messageIs("Policy approved.", "approval");
+    await press("Evaluate current declarations");
+    await messageIs("Evaluated 1 declarations under policy revision 2: 1 opened, 0 reopened, 0 updated, 0 no longer in current declarations. "
+      + "Components: 1 denied, 0 need a license choice, 1 allowed, 0 not covered, 1 unresolved.", "evaluation");
+    page = await rendered();
+    assert.deepEqual(page.approved, { Revision: "2", Denied: "agpl-3.0-only, gpl-3.0-only", Allowed: "mit" });
+    assert.deepEqual([...page.rows].sort((a, b) => a[1].localeCompare(b[1])), [
+      ["p-browser-asset-a", "pkg:generic/p-browser-network", "agpl-3.0-only", "2.0.0", "open", "In current declarations", false],
+      ["p-browser-asset-a", "pkg:generic/p-browser-retired", "gpl-3.0-only", "1.0.0", `closed: ${reviewerReason}`, "Not in current declarations", false],
+    ], "A finding in current declarations offers no closure.");
+    const network = (await read("findings")).findings.find(finding => finding.component === "pkg:generic/p-browser-network");
+    refused(await bridge({ op: "close", site_id: primary, finding_key: network.finding_key, expected_revision: network.revision, reason: "Probe" }),
+      409, "closing current evidence", "denied_in_current_evidence");
+
+    // 6. The exact final durable state, read back through the bridge.
+    const finalPolicy = await read("policy");
+    assert.deepEqual([finalPolicy.latest_revision, finalPolicy.approved.revision, finalPolicy.approved.digest, finalPolicy.approved.rules,
+      finalPolicy.proposed], [2, 2, reviewed.digest, { deny: ["agpl-3.0-only", "gpl-3.0-only"], allow: ["mit"] }, null]);
+    const finalFindings = (await read("findings")).findings.map(finding => [finding.component, finding.status, finding.evidence_state,
+      finding.revision, finding.close_reason]).sort((a, b) => a[0].localeCompare(b[0]));
+    assert.deepEqual(finalFindings, [["pkg:generic/p-browser-network", "open", "current", 1, null],
+      ["pkg:generic/p-browser-retired", "closed", "not_current", 3, reviewerReason]]);
+    assert.deepEqual(await read("policy", foreign), { site_id: foreign, latest_revision: 0, approved: null, proposed: null });
+    assert.deepEqual((await read("findings", foreign)).findings, []);
+    await signOut();
+
+    // 7. Every exchange was real, private and unstored.
+    assert.equal(intercepted, 0, "No browser request was intercepted or fulfilled synthetically.");
+    assert.deepEqual(unexpected, []);
+    assert.deepEqual(failures, []);
+    const bridgeAnswers = exchanges.filter(entry => entry.pathname === "/license-policy/bridge");
+    assert.deepEqual(bridgeAnswers.filter(entry => entry.cache !== "private, no-store"), [], "Every bridge answer is private, no-store.");
+    assert.deepEqual([...new Set(bridgeAnswers.map(entry => entry.status))].sort(), [200, 400, 401, 403, 404, 409]);
+    const reauthAnswers = exchanges.filter(entry => entry.pathname === "/api/operator/reauthenticate");
+    assert.deepEqual(reauthAnswers.map(entry => [entry.status, /\bno-store\b/.test(entry.cache)]), [[401, true], [200, true]]);
+    const documents = exchanges.filter(entry => entry.pathname === "/license-policy" && entry.type === "Document");
+    assert.ok(documents.length > 0);
+    assert.deepEqual(documents.filter(entry => !/\bno-store\b/.test(entry.cache)), [], "The license policy document is not stored.");
+    const tally = {};
+    for (const entry of exchanges) {
+      const name = `${entry.method} ${entry.pathname} ${entry.status}`;
+      tally[name] = (tally[name] ?? 0) + 1;
+    }
+    const receipt = JSON.stringify({ result: "PASS", mode: "real-api", contract: manifest.contract, api, frontend: origin, sites: manifest.sites,
+      roles: ["administrator", "viewer", "reviewer", "administrator (seeded aged session)"], viewports, narrowViewport: "viewer read-only page only",
+      intercepted, exchanges: tally,
+      finalState: { primary: { latest_revision: 2, approved_revision: 2, findings: finalFindings.map(row => row.slice(0, 4)) },
+        foreign: { latest_revision: 0, findings: 0 } },
+      setup: "the seed's aged administrator session adopted as the browser cookie through the DevTools protocol; no request was intercepted",
+      notVerified: "repeated wrong-password rate limiting, and expiry or revocation during an open page (covered by the PostgreSQL and fixture suites)" });
+    await new Promise(resolve => process.stdout.write(receipt + "\n", resolve));
+  } finally {
+    ws?.close();
+    chrome?.kill();
+    next?.kill();
+    await delay(700);
+    const resolved = await realpath(profile);
+    assert.equal(dirname(resolved), tempRoot);
+    assert.ok(resolved.startsWith(join(tempRoot, "oaw-p-browser-")));
+    await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+  }
+}
+
+if (pRealApi) {
+  await runPRealApi();
+  process.exit(0);
+}
+
 const reservation = createServer();
 // Each real-API backend trusts exactly one frontend origin, so those checks serve on their fixed port.
 reservation.listen(realSeed?.port ?? 0, "127.0.0.1");
@@ -1130,6 +1957,11 @@ const failures = [];
 const unexpectedBrowserRequests = [];
 const ownerBridgeBrowserRequests = [];
 const ownerBridgeBrowserResponses = [];
+const licenseResponses = [];
+let licenseVerified = false;
+// A browser password confirmation is expected only inside the fixture license policy check; anywhere else, including
+// every ownership mode, it counts as an unexpected request.
+let licenseReauthenticationExpected = false;
 // Real-API suppression check bookkeeping: every same-origin bridge exchange the page made, any request leaving
 // 127.0.0.1, and (counted below with every other mode) each intercepted request: Fetch is never enabled in that mode, so it stays zero.
 const lBridge = new Map();
@@ -1233,7 +2065,8 @@ try {
       if (monitoringBrowserActive && /^(https?|wss?):/i.test(request.url) && !request.url.startsWith(origin + "/")) {
         externalMonitoringRequests.push(new URL(request.url).host);
       }
-      const approvedFixturePost = request.method === "POST" && /^\/api\/operator\/(login|password|logout)$/.test(new URL(request.url).pathname);
+      const approvedFixturePost = request.method === "POST" && (/^\/api\/operator\/(login|password|logout)$/.test(new URL(request.url).pathname)
+        || (licenseReauthenticationExpected && new URL(request.url).pathname === "/api/operator/reauthenticate"));
       if (request.url.startsWith(origin) && request.url.includes("/api/") &&
         ((request.method !== "GET" && !approvedFixturePost) || Object.keys(request.headers).some(key => /^(authorization|x-openassetwatch-.*token)$/i.test(key)))) {
         unexpectedBrowserRequests.push(request.method);
@@ -1258,6 +2091,12 @@ try {
         const headers = Object.fromEntries(Object.entries(response.headers ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
         ownerBridgeBrowserResponses.push({ status: response.status, cacheControl: headers["cache-control"] ?? "", nosniff: headers["x-content-type-options"],
           cached: Boolean(response.fromDiskCache || response.fromPrefetchCache || response.fromServiceWorker) });
+      }
+      const { url, status, headers } = response;
+      const { pathname } = new URL(url);
+      if (url.startsWith(origin) && (pathname === "/license-policy" || pathname === "/license-policy/bridge" || pathname === "/api/operator/reauthenticate")) {
+        const cache = Object.entries(headers).find(([name]) => name.toLowerCase() === "cache-control")?.[1] ?? "";
+        licenseResponses.push({ pathname, status, cache, type: message.params.type });
       }
     } else if (message.method === "Fetch.requestPaused") {
       interceptedRequests += 1;
@@ -4113,6 +4952,301 @@ try {
       "self-approval and stale revision refused", "second reviewer approval through the button", "immutable history shown",
       "viewer narrow-screen read without controls", "administrator final read", "sign-out hides state"]);
   }
+  if (useFixtures) {
+    // License policy through the real page, entry gate and same-origin bridge against the loopback copy of the mounted
+    // contracts. Each principal signs in through the standalone entry; no session cookie is set by the harness.
+    licenseReauthenticationExpected = true;
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    const licensePage = target => target ? `/license-policy?${new URLSearchParams({ site: target })}` : "/license-policy";
+    const route = () => evaluate("location.pathname + location.search");
+    const mainText = () => evaluate('document.querySelector("main")?.textContent ?? ""');
+    const licenseMessage = text => waitFor(() => evaluate(`document.querySelector("main .message")?.textContent === ${JSON.stringify(text)}`), text);
+    const named = (selector, label) => `[...document.querySelectorAll(${JSON.stringify(selector)})].find(node => node.textContent.trim() === ${JSON.stringify(label)})`;
+    const hasNamed = (selector, label) => evaluate(`Boolean(${named(selector, label)})`);
+    const press = async (selector, label) => {
+      await waitFor(() => evaluate(`(node => Boolean(node) && !node.disabled)(${named(selector, label)})`), `${label} enabled`);
+      await evaluate(`${named(selector, label)}.focus()`);
+      await key("Enter", 13);
+    };
+    const typeInto = async (expression, ...lines) => {
+      await evaluate(`(${expression}).focus()`);
+      for (const [index, line] of lines.entries()) {
+        if (index) await key("Enter", 13);
+        await call("Input.insertText", { text: line });
+      }
+    };
+    const rowFor = component => `[...document.querySelectorAll("main tbody tr")].find(row => row.cells[1].textContent === ${JSON.stringify(component)})`;
+    const rows = () => evaluate('[...document.querySelectorAll("main tbody tr")].map(row => [...row.cells].slice(0, 6).map(cell => cell.textContent)).sort()');
+    const licenseLoaded = label => waitFor(async () => {
+      const text = await mainText();
+      return text.includes("License findings") && (text.includes("No license findings for this site.")
+        || await evaluate('Boolean(document.querySelector("main tbody tr"))')) && !await evaluate('Boolean(document.querySelector("main[aria-busy=true]"))');
+    }, label).catch(async error => {
+      // Diagnostics only: the visible page text and the upstream routes reached, never cookies or tokens.
+      console.error(JSON.stringify({ label, page: (await mainText()).slice(0, 600),
+        upstream: licenseUpstream.slice(-6).map(entry => [entry.site, entry.rest, entry.status]),
+        bridge: licenseResponses.slice(-4) }));
+      throw error;
+    });
+    const signInAt = async (username, target) => {
+      await waitFor(atEntry, `entry for ${username}`);
+      await assertNoShell(`before ${username} signs in`);
+      assert.equal(await evaluate('Boolean(document.querySelector("main .details-list, main table, main textarea"))'), false, "The entry shows no policy data.");
+      await entryFill("username", username);
+      await entryFill("password", licenseAccounts[username].password);
+      await activate(entrySubmit);
+      await waitFor(async () => !await atEntry() && await route() === target, `${username} at ${target}`);
+    };
+    // A new principal: the previous session cookie is dropped and the page itself presents the entry.
+    const licenseEnter = async (username, target) => {
+      await call("Network.clearBrowserCookies");
+      await call("Page.navigate", { url: origin + target });
+      await signInAt(username, target);
+    };
+    const upstreamFor = (siteId, rest) => licenseUpstream.filter(entry => entry.site === siteId && (rest === undefined || entry.rest === rest));
+    const sessionsOf = username => [...licenseSessions.values()].filter(entry => entry.username === username);
+    // A direct bridge request from the signed-in page with its own CSRF token: what a modified client could send.
+    const bridge = async body => (await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression: `(async () => {
+      const session = await (await fetch("/api/operator/session", { cache: "no-store" })).json();
+      const reply = await fetch("/license-policy/bridge", { method: "POST", cache: "no-store",
+        headers: { "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": session.csrf_token }, body: ${JSON.stringify(JSON.stringify(body))} });
+      return { status: reply.status, cache: reply.headers.get("Cache-Control"), body: await reply.json() };
+    })()` })).result.value;
+    const state = licenseState[site];
+
+    // 1. Administrator, chooser and a write refused for missing recent authentication: nothing is persisted.
+    licenseControl.staleLogin = true;
+    await licenseEnter("license-admin", licensePage());
+    await waitFor(() => evaluate('Boolean(document.querySelector("main nav[aria-label=\'Sites with license policy access\'] a"))'), "administrator site chooser");
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("main nav a")].map(link => [link.textContent, link.getAttribute("href")])'),
+      [["Fixture site", licensePage(site)], ["Other fixture site", licensePage("another-fixture-site")], ["Second fixture site", licensePage(secondSite)]]);
+    await activate(`main nav a[href="${licensePage(site)}"]`);
+    await waitFor(async () => await route() === licensePage(site), "chosen site");
+    await licenseLoaded("administrator policy page");
+    assert.ok((await mainText()).includes("No policy is approved for this site."));
+    assert.equal(await hasNamed("main button", "Evaluate current declarations"), false, "Evaluation needs an approved policy.");
+    const denyField = 'document.querySelectorAll("main textarea")[0]';
+    const allowField = 'document.querySelectorAll("main textarea")[1]';
+    await typeInto(denyField, "GPL-3.0-only", "AGPL-3.0-only");
+    await typeInto(allowField, "MIT");
+    await press("main button", "Submit for review");
+    await licenseMessage("Confirm your password, then try again.");
+    assert.equal(state.revisions.length, 0, "A refused proposal persists nothing.");
+    assert.deepEqual(JSON.parse(upstreamFor(site, "/proposals").at(-1).body),
+      { expected_revision: 0, rules: { deny: ["GPL-3.0-only", "AGPL-3.0-only"], allow: ["MIT"] } });
+    assert.ok((await mainText()).includes("Approved policy"), "A recoverable refusal keeps the page.");
+
+    // 2. In-place password confirmation, not sign-out and sign-in: a wrong password changes nothing; the right one
+    //    rotates the session cookie, CSRF token and authentication time on this page, and nothing is replayed.
+    licenseControl.staleLogin = false;
+    const tokenOf = entry => [...licenseSessions].find(([, value]) => value === entry)?.[0];
+    const [adminSession] = sessionsOf("license-admin").filter(entry => entry.active);
+    const [staleToken, staleCsrf, staleAt] = [tokenOf(adminSession), adminSession.csrf, adminSession.authenticatedAt.getTime()];
+    const browserSession = async () => (await call("Network.getCookies", { urls: [origin] })).cookies.find(c => c.name === "__Host-oaw_session")?.value;
+    assert.equal(await browserSession(), staleToken);
+    await evaluate('window.licenseDocumentMarker = "same document"');
+    const documentsBefore = licenseResponses.filter(entry => entry.pathname === "/license-policy" && entry.type === "Document").length;
+    const proposalsBefore = upstreamFor(site, "/proposals").length;
+    const serverRefreshes = () => licenseResponses.filter(entry => entry.pathname === "/license-policy" && entry.type !== "Document").length;
+    const refreshesBefore = serverRefreshes();
+    const passwordField = '[...document.querySelectorAll("main form")].find(form => form.querySelector("h2")?.textContent === "Confirm your password")?.querySelector("input")';
+    await waitFor(() => evaluate(`(${passwordField})?.type === "password"`), "password confirmation offered");
+    assert.equal(await evaluate(`(${passwordField}).autocomplete`), "current-password");
+    const wrongPassword = "not-the-administrator-password";
+    await typeInto(passwordField, wrongPassword);
+    await press("main button", "Confirm password");
+    await licenseMessage("The password was not correct. Nothing was changed.");
+    assert.equal(await evaluate(`(${passwordField}).value`), "", "A refused password is cleared.");
+    assert.equal(tokenOf(adminSession), staleToken, "A wrong password rotates nothing.");
+    assert.equal(adminSession.csrf, staleCsrf);
+    await typeInto(passwordField, licenseAccounts["license-admin"].password);
+    await press("main button", "Confirm password");
+    await licenseMessage("Password confirmed. Nothing was submitted for you: choose the action again to continue.");
+    assert.equal(await evaluate(`Boolean(${passwordField})`), false, "The confirmation closes after success.");
+    assert.equal(state.revisions.length, 0, "The refused proposal is not replayed.");
+    assert.equal(upstreamFor(site, "/proposals").length, proposalsBefore, "No write is sent by the confirmation.");
+    const freshToken = tokenOf(adminSession);
+    assert.notEqual(freshToken, staleToken, "The session cookie token rotated.");
+    assert.equal(licenseSessions.has(staleToken), false, "The previous cookie no longer names a session.");
+    assert.notEqual(adminSession.csrf, staleCsrf, "The CSRF token rotated.");
+    assert.ok(adminSession.authenticatedAt.getTime() > staleAt, "The authentication time is renewed.");
+    assert.equal(await browserSession(), freshToken, "The rotated cookie reached the browser through the bridge.");
+    const sessionCsrf = (await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true,
+      expression: 'fetch("/api/operator/session", { cache: "no-store" }).then(reply => reply.json()).then(view => view.csrf_token)' })).result.value;
+    assert.equal(sessionCsrf, adminSession.csrf);
+    assert.deepEqual(licenseReauthentications.map(entry => [entry.status, entry.token, entry.csrf]),
+      [[401, staleToken, staleCsrf], [200, staleToken, staleCsrf]]);
+    for (const entry of licenseReauthentications) {
+      assert.deepEqual(entry.cookieNames, ["__Host-oaw_session"]);
+      assert.deepEqual(entry.keys, ["password"]);
+      assert.ok(entry.headers.includes("origin") && entry.headers.includes("x-openassetwatch-csrf"));
+      assert.deepEqual(entry.headers.filter(name => /^(authorization|x-openassetwatch-admin-token)$/.test(name)), []);
+    }
+    const reauthAnswers = licenseResponses.filter(entry => entry.pathname === "/api/operator/reauthenticate");
+    assert.deepEqual(reauthAnswers.map(entry => [entry.status, /\bno-store\b/.test(entry.cache)]), [[401, true], [200, true]]);
+    assert.equal(await evaluate("window.licenseDocumentMarker"), "same document", "The page was not reloaded or re-entered.");
+    assert.equal(licenseResponses.filter(entry => entry.pathname === "/license-policy" && entry.type === "Document").length, documentsBefore);
+    // The server entry gate re-renders in place under the rotated session, so the session guard follows it without a reload.
+    await waitFor(() => serverRefreshes() > refreshesBefore, "server refresh under the confirmed session");
+    assert.equal(await route(), licensePage(site), "The selected site is kept.");
+    assert.deepEqual([await evaluate(`${denyField}.value`), await evaluate(`${allowField}.value`)], ["GPL-3.0-only\nAGPL-3.0-only", "MIT"],
+      "The administrator's drafts are kept for an explicit retry.");
+    const shown = await evaluate("document.documentElement.outerHTML");
+    assert.equal(shown.includes(licenseAccounts["license-admin"].password) || shown.includes(wrongPassword), false, "No password is displayed.");
+
+    // Explicit retry under the confirmed session: propose, reject with a reason, propose again, approve.
+    await press("main button", "Submit for review");
+    await licenseMessage("Proposal recorded. It does not apply until reviewed and approved.");
+    assert.equal(await hasNamed("main h2", "Proposal awaiting review (revision 1)"), true);
+    assert.ok((await mainText()).includes(state.revisions[0].digest), "The reviewed digest is the stored one.");
+    assert.ok((await mainText()).includes("AGPL-3.0-only, GPL-3.0-only"), "Rules are shown as stored (canonical order).");
+    await typeInto('[...document.querySelectorAll("main label")].find(label => label.textContent === "Rejection reason").nextElementSibling', "Needs a narrower deny list");
+    await press("main button", "Reject");
+    await licenseMessage("Proposal rejected.");
+    assert.deepEqual(JSON.parse(upstreamFor(site, "/revisions/1/reject").at(-1).body), { digest: state.revisions[0].digest, reason: "Needs a narrower deny list" });
+    assert.equal(state.revisions[0].state, "rejected");
+    assert.equal(await evaluate('[...document.querySelectorAll("main h2")].some(h => h.textContent.startsWith("Proposal awaiting review"))'), false);
+    await press("main button", "Submit for review");
+    await licenseMessage("Proposal recorded. It does not apply until reviewed and approved.");
+    assert.equal(JSON.parse(upstreamFor(site, "/proposals").at(-1).body).expected_revision, 1, "A new proposal names the latest revision of any state.");
+    await press("main button", "Approve these rules");
+    await licenseMessage("Policy approved.");
+    assert.deepEqual(JSON.parse(upstreamFor(site, "/revisions/2/approve").at(-1).body), { digest: state.revisions[1].digest });
+    assert.deepEqual(await evaluate('[...document.querySelector("main .details-list").children].map(node => node.textContent)'),
+      ["Revision", "2", "Denied", "AGPL-3.0-only, GPL-3.0-only", "Allowed", "MIT"]);
+
+    // 3. Evaluation opens one finding per asset, component and denied set; current evidence cannot be closed.
+    await press("main button", "Evaluate current declarations");
+    await licenseMessage("Evaluated 2 declarations under policy revision 2: 2 opened, 0 reopened, 0 updated, 0 no longer in current declarations. "
+      + "Components: 2 denied, 0 need a license choice, 1 allowed, 1 not covered, 0 unresolved.");
+    assert.equal(upstreamFor(site, "/evaluate").at(-1).body, "", "Evaluation sends no client content.");
+    assert.deepEqual(await rows(), [
+      ["fixture-asset", "pkg:npm/fixture-copyleft", "GPL-3.0-only", "1.2.0", "open", "In current declarations"],
+      ["fixture-asset-2", "pkg:npm/fixture-network", "AGPL-3.0-only", "2.0.0", "open", "In current declarations"]]);
+    assert.equal(await evaluate('Boolean(document.querySelector("main tbody form"))'), false, "No closure while current evidence shows the denied set.");
+
+    // 4. A later import drops both components; closure still needs an evaluation of exactly the current declarations.
+    const remaining = allLicensePackages.filter(pkg => pkg.license === "MIT" || pkg.license === "BSD-3-Clause");
+    state.declarations = licenseDeclarations(2, remaining);
+    await press("main button", "Evaluate current declarations");
+    await licenseMessage("Evaluated 2 declarations under policy revision 2: 0 opened, 0 reopened, 0 updated, 2 no longer in current declarations. "
+      + "Components: 0 denied, 0 need a license choice, 1 allowed, 1 not covered, 0 unresolved.");
+    assert.equal(await evaluate('document.querySelectorAll("main tbody form").length'), 2);
+    state.declarations = licenseDeclarations(3, remaining);
+    await typeInto(`${rowFor("pkg:npm/fixture-copyleft")}.querySelector("input")`, "Component removed from current declarations");
+    const closeRow = async component => {
+      await evaluate(`${rowFor(component)}.querySelector("button").focus()`);
+      await key("Enter", 13);
+    };
+    await closeRow("pkg:npm/fixture-copyleft");
+    await licenseMessage("The policy or declarations changed since the last evaluation. Evaluate again first.");
+    assert.equal([...state.findings.values()].every(finding => finding.status === "open"), true);
+    await press("main button", "Evaluate current declarations");
+    await licenseMessage("Evaluated 2 declarations under policy revision 2: 0 opened, 0 reopened, 0 updated, 0 no longer in current declarations. "
+      + "Components: 0 denied, 0 need a license choice, 1 allowed, 1 not covered, 0 unresolved.");
+    const copyleft = [...state.findings.values()].find(finding => finding.component === "pkg:npm/fixture-copyleft");
+    await closeRow("pkg:npm/fixture-copyleft");
+    await licenseMessage("Finding closed.");
+    assert.deepEqual(JSON.parse(upstreamFor(site, `/findings/${copyleft.finding_key}/close`).at(-1).body),
+      { expected_revision: 2, reason: "Component removed from current declarations" });
+    assert.equal(await evaluate(`${rowFor("pkg:npm/fixture-copyleft")}.cells[4].textContent`), "closed: Component removed from current declarations");
+    assert.equal(await evaluate(`Boolean(${rowFor("pkg:npm/fixture-copyleft")}.querySelector("form"))`), false);
+    await capture("license-policy-administrator", 1280);
+
+    // 5. A revocation during a write: nothing persists, everything shown is removed, and sign-in returns to this site.
+    const evaluations = state.evaluations.length;
+    licenseControl.revokeOnWrite = true;
+    await press("main button", "Evaluate current declarations");
+    await waitFor(() => evaluate('document.querySelector("main [role=status]")?.textContent === "Your operator session expired. Sign in again."'), "revoked write ends the page");
+    assert.equal(state.evaluations.length, evaluations);
+    assert.equal(await evaluate('Boolean(document.querySelector("main table, main .details-list, main textarea, main h2"))'), false, "No policy data remains.");
+    const signInLink = new URL(await evaluate('[...document.querySelectorAll("main a")].find(a => a.textContent === "Sign in to continue").href'));
+    assert.equal(signInLink.searchParams.get("returnTo"), licensePage(site));
+    await activate('main a[href*="returnTo"]');
+    await signInAt("license-admin", licensePage(site));
+    await licenseLoaded("administrator after signing in again");
+
+    // 6. Reviewer: read and authorized close only. Expiry before a write sends nothing; a forged management write is refused.
+    await licenseEnter("license-reviewer", licensePage(site));
+    await licenseLoaded("reviewer policy page");
+    for (const label of ["Evaluate current declarations", "Approve these rules", "Submit for review"]) assert.equal(await hasNamed("main button", label), false, label);
+    assert.equal(await evaluate('Boolean(document.querySelector("main textarea"))'), false);
+    assert.equal(await evaluate('document.querySelectorAll("main tbody form").length'), 1, "Only the open finding outside current evidence can be closed.");
+    await typeInto(`${rowFor("pkg:npm/fixture-network")}.querySelector("input")`, "Network component retired");
+    const network = [...state.findings.values()].find(finding => finding.component === "pkg:npm/fixture-network");
+    const closeRequests = upstreamFor(site, `/findings/${network.finding_key}/close`).length;
+    for (const entry of sessionsOf("license-reviewer")) Object.assign(entry, { active: false, expired: true });
+    await closeRow("pkg:npm/fixture-network");
+    await waitFor(() => evaluate('document.querySelector("main [role=status]")?.textContent === "Your operator session has ended. Sign in again."'), "expired session before a write");
+    assert.equal(upstreamFor(site, `/findings/${network.finding_key}/close`).length, closeRequests, "An expired session sends no write.");
+    assert.equal(await evaluate('Boolean(document.querySelector("main table"))'), false);
+    await licenseEnter("license-reviewer", licensePage(site));
+    await licenseLoaded("reviewer after signing in again");
+    await typeInto(`${rowFor("pkg:npm/fixture-network")}.querySelector("input")`, "Network component retired");
+    await closeRow("pkg:npm/fixture-network");
+    await licenseMessage("Finding closed.");
+    assert.equal(network.status, "closed");
+    const revisions = state.revisions.length;
+    const forgedProposal = await bridge({ op: "propose", site_id: site, expected_revision: revisions, deny: ["MPL-2.0"], allow: [] });
+    assert.deepEqual(forgedProposal, { status: 403, cache: "private, no-store", body: { detail: "License policy request refused", code: "permission_denied" } });
+    assert.equal(state.revisions.length, revisions, "A refused management write persists nothing.");
+
+    // 7. Viewer: navigation, read-only view, refused writes, cross-site denial and expiry at the entry gate.
+    await licenseEnter("license-viewer", "/");
+    await call("Page.navigate", { url: `${origin}/?${new URLSearchParams({ site })}` });
+    const findingsToggle = '.workspace-navigation-desktop button[title="Findings"]';
+    const licenseLink = '.workspace-navigation-desktop a[title="License policy"]';
+    await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(findingsToggle)}))`), "Findings section");
+    if (await evaluate(`document.querySelector(${JSON.stringify(findingsToggle)}).getAttribute("aria-expanded")`) !== "true") await activate(findingsToggle);
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(licenseLink)}).getAttribute("href")`), licensePage(site));
+    await activate(licenseLink);
+    await waitFor(async () => await route() === licensePage(site), "License policy from the Findings section");
+    await licenseLoaded("viewer policy page");
+    assert.equal(await evaluate('document.querySelectorAll("main button, main textarea, main input, main form").length'), 0, "A viewer gets no controls.");
+    assert.deepEqual(await rows(), [
+      ["fixture-asset", "pkg:npm/fixture-copyleft", "GPL-3.0-only", "1.2.0", "closed: Component removed from current declarations", "Not in current declarations"],
+      ["fixture-asset-2", "pkg:npm/fixture-network", "AGPL-3.0-only", "2.0.0", "closed: Network component retired", "Not in current declarations"]]);
+    for (const write of [{ op: "evaluate", site_id: site },
+      { op: "close", site_id: site, finding_key: network.finding_key, expected_revision: network.revision, reason: "Forged closure" }]) {
+      assert.deepEqual(await bridge(write), { status: 403, cache: "private, no-store", body: { detail: "License policy request refused", code: "permission_denied" } }, write.op);
+    }
+    for (const foreign of ["another-fixture-site", secondSite]) {
+      assert.deepEqual(await bridge({ op: "findings", site_id: foreign }), { status: 404, cache: "private, no-store", body: { detail: "License policy request refused" } }, foreign);
+    }
+    const foreignReads = upstreamFor("another-fixture-site").length;
+    await call("Page.navigate", { url: origin + licensePage("another-fixture-site") });
+    await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'), "ungranted site falls back to Overview");
+    assert.equal(upstreamFor("another-fixture-site").length, foreignReads, "No license read starts for an ungranted site.");
+    await call("Page.navigate", { url: origin + licensePage() });
+    await waitFor(() => evaluate('Boolean(document.querySelector("main nav a"))'), "viewer site chooser");
+    assert.deepEqual(await evaluate('[...document.querySelectorAll("main nav a")].map(link => [link.textContent, link.getAttribute("href")])'),
+      [["Fixture site", licensePage(site)]]);
+    const viewerReads = upstreamFor(site).length;
+    for (const entry of sessionsOf("license-viewer")) Object.assign(entry, { active: false, expired: true });
+    await call("Page.navigate", { url: origin + licensePage(site) });
+    await waitFor(() => evaluate('document.querySelector("main.operator-entry [role=status]")?.textContent.includes("Your operator session expired.") ?? false'), "expired viewer entry");
+    await assertNoShell("for an expired license session");
+    assert.equal(await evaluate('Boolean(document.querySelector("main table, main .details-list"))'), false);
+    assert.equal(upstreamFor(site).length, viewerReads, "An expired session starts no license read.");
+    assert.equal(await route(), licensePage(site));
+
+    // 8. Every answer is no-store; the bridge forwarded only the session cookie, origin and CSRF token and never an actor.
+    const bridgeAnswers = licenseResponses.filter(entry => entry.pathname === "/license-policy/bridge");
+    assert.deepEqual([...new Set(bridgeAnswers.map(entry => entry.status))].sort(), [200, 401, 403, 404, 409]);
+    assert.deepEqual(bridgeAnswers.filter(entry => entry.cache !== "private, no-store"), [], "Every bridge answer is private, no-store.");
+    const documents = licenseResponses.filter(entry => entry.pathname === "/license-policy" && entry.type === "Document");
+    assert.ok(documents.length > 0);
+    assert.deepEqual(documents.filter(entry => !/\bno-store\b/.test(entry.cache)), [], "The license policy document is not stored.");
+    assert.ok(licenseUpstream.length > 0);
+    for (const entry of licenseUpstream) {
+      assert.deepEqual(entry.cookieNames, ["__Host-oaw_session"]);
+      assert.deepEqual(entry.headers.filter(name => /^(authorization|x-openassetwatch-admin-token|x-forwarded-for|cookie2)$/.test(name)), []);
+      assert.ok(entry.headers.includes("x-openassetwatch-csrf") && entry.headers.includes("origin"));
+      assert.equal(/actor|operator|evidence|status/.test(entry.body), false, "Writes carry no actor, evidence or status.");
+    }
+    licenseReauthenticationExpected = false;
+    licenseVerified = true;
+  }
   // Real-API web monitoring (EXPERIMENTAL): signed-in roles against the seeded loopback backend, nothing intercepted.
   let xReceipt;
   if (xSeed) {
@@ -4650,7 +5784,8 @@ try {
       verified: "seed binding, viewer/reviewer page and backend refusal, ungranted-site fallback, real listing, preview with enforced admission, retire through the page, replay of the page's request, request/revision/state conflicts, claimed-actor refusal, re-enable, seeded history preserved, cross-site source indistinguishable from unknown, site B unchanged, no-store bridge replies",
       notVerified: "step-up refusal of an older sign-in (needs a controlled clock; covered by the PostgreSQL suite), refused-submission journal (needs a collector submission)" }));
   } else console.log(JSON.stringify({ result: "PASS", widths: completed, site, api: useFixtures ? "synthetic loopback fixtures" : "live validation API", verified: "expanded sidebar, scoped records, search/reset, selection and history reset, drawer focus, Escape, local drafts, quick views, evidence, metric windows, standalone operator entry, operator account and access", fixtureOnly: useFixtures ? "entry gate, sign-out, expiry, revocation, ungranted-site fallback, auth/denial/readiness, shareable site-scoped Asset details, local Software, Findings and Vulnerabilities views, site-scoped Asset owners (navigation, viewer read-only, reviewer and administrator changes, stale revision, safe retry, cross-site denial, expiry), and experimental web monitoring (site-scoped listing, capture history, duplicate replay, authorized pause/resume and conflict, viewer, cross-site, withdrawn-grant, expired-scope and expired-session denial, no-store, no external requests); source retirement entry, viewer/reviewer/administrator authority, preview, lost-reply replay, refusal journal, re-enable, revision conflict, history, not-wired legacy notice, per-site isolation, step-up, expiry and no-store bridge refusals" : undefined,
-    modules: useFixtures ? "duplicate review, retest queue and remediation notifications: grant-scoped navigation, ungranted-site fallback, revoked and expired entry, backend refusal, retest create/duplicate/replay and foreign-site and actor refusal, one queued notification with text-only preview, administrator candidate refresh, foreign-site reply withheld, no-store bridge replies" : undefined }));
+    modules: useFixtures ? "duplicate review, retest queue and remediation notifications: grant-scoped navigation, ungranted-site fallback, revoked and expired entry, backend refusal, retest create/duplicate/replay and foreign-site and actor refusal, one queued notification with text-only preview, administrator candidate refresh, foreign-site reply withheld, no-store bridge replies" : undefined,
+    licensePolicy: licenseVerified ? "synthetic loopback copy of the mounted contracts through the real bridge: navigation, site chooser, administrator recent-auth refusal, in-place password confirmation with session rotation and explicit retry, propose/reject/approve/evaluate, findings read and authorized close, viewer and reviewer refusals, cross-site denial, revocation and expiry, no-store" : undefined }));
 } finally {
   ws?.close();
   chrome?.kill();
