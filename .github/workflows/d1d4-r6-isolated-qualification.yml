@@ -175,7 +175,14 @@ jobs:
           go version -m "$out" | grep -F 'vcs.modified=false'
           test "$("$out" version)" = 'OpenAssetWatch 0.1.0-foundation (f62e89552194)'
           "$out" version
-          "$out" config validate --config packaging/sensor/linux/examples/sensor.example.json > "$RUNNER_TEMP/sensor-config-valid.json"
+          # Preserve configuration security: private disposable fixture, exact committed bytes.
+          fixture="$RUNNER_TEMP/oaw-private-config"
+          install -d -m 0700 "$fixture"
+          install -m 0600 packaging/sensor/linux/examples/sensor.example.json "$fixture/sensor.json"
+          cmp packaging/sensor/linux/examples/sensor.example.json "$fixture/sensor.json"
+          test "$(stat -c %a "$fixture")" = 700
+          test "$(stat -c %a "$fixture/sensor.json")" = 600
+          "$out" config validate --config "$fixture/sensor.json" > "$RUNNER_TEMP/sensor-config-valid.json"
           python -c 'import json,sys; x=json.load(open(sys.argv[1])); assert x["valid"] is True; print("Native ARM64 config validate: PASS")' "$RUNNER_TEMP/sensor-config-valid.json"
           # No capture, service start, network probe, installation, deployment, artifact publication or credentials.
       - name: Verify candidate remains unchanged
