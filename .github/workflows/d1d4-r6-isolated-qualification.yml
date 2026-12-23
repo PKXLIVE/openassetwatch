@@ -24,15 +24,15 @@ jobs:
       CGO_ENABLED: "0"
       GOTOOLCHAIN: local
       GOFLAGS: ""
-      EXPECTED_CANDIDATE: f62e8955219496b24faa2600ddb1e7e73077170b
-      EXPECTED_TREE: c700a56f615f7aa2084f20fa4897b2ed2b2e6b87
+      EXPECTED_CANDIDATE: e1b4f38a7bc1bf37ca2e6981a9f31a9dd707ccdb
+      EXPECTED_TREE: 8e9b88d6441fb876af80cdb281db4c1f5ce573f1
       EXPECTED_ARCH: ${{ matrix.arch }}
       EXPECTED_MACHINE: ${{ matrix.machine }}
     steps:
       - name: Checkout immutable reviewed candidate, not qualification branch
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # verified v4
         with:
-          ref: f62e8955219496b24faa2600ddb1e7e73077170b
+          ref: e1b4f38a7bc1bf37ca2e6981a9f31a9dd707ccdb
           persist-credentials: false
           fetch-depth: 1
       - name: Verify exact immutable source and native architecture
@@ -166,14 +166,14 @@ jobs:
           export GOOS=linux GOARCH=arm64 GOARM64=v8.0 CGO_ENABLED=0 GOPROXY=off
           export GOCACHE="$RUNNER_TEMP/oaw-go-cache"
           out="$RUNNER_TEMP/oaw-sensor"
-          go build -trimpath -mod=readonly -buildvcs=true -ldflags "-s -w -X github.com/openassetwatch/openassetwatch/pkg/version.Number=0.1.0-foundation -X github.com/openassetwatch/openassetwatch/pkg/version.Commit=f62e89552194" -o "$out" ./cmd/oaw-sensor
+          go build -trimpath -mod=readonly -buildvcs=true -ldflags "-s -w -X github.com/openassetwatch/openassetwatch/pkg/version.Number=0.1.0-foundation -X github.com/openassetwatch/openassetwatch/pkg/version.Commit=e1b4f38a7bc1" -o "$out" ./cmd/oaw-sensor
           sha256sum "$out"
-          echo "d34d55ec0eb2858a09b4bccf4d0633c30b082cd29cb9c0e4a7f0131a02988fe9  $out" | sha256sum -c -
+          echo "690aa7b7c2041fcae978fb65c5750f7d5c38e2d5b6b943f614b40e34e6dd4005  $out" | sha256sum -c -
           file "$out"
           go version -m "$out"
-          go version -m "$out" | grep -F 'vcs.revision=f62e8955219496b24faa2600ddb1e7e73077170b'
+          go version -m "$out" | grep -F 'vcs.revision=e1b4f38a7bc1bf37ca2e6981a9f31a9dd707ccdb'
           go version -m "$out" | grep -F 'vcs.modified=false'
-          test "$("$out" version)" = 'OpenAssetWatch 0.1.0-foundation (f62e89552194)'
+          test "$("$out" version)" = 'OpenAssetWatch 0.1.0-foundation (e1b4f38a7bc1)'
           "$out" version
           # Preserve configuration security: private disposable fixture, exact committed bytes.
           fixture="$RUNNER_TEMP/oaw-private-config"
