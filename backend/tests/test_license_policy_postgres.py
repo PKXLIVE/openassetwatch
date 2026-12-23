@@ -879,7 +879,11 @@ if os.getenv("OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST") == "1":
             def seed_dir(name):
                 directory = Path(scratch.name) / name
                 directory.mkdir(mode=0o700)
-                (directory / "administrator-password").write_text(access.ADMIN_PASSWORD + "\n", "utf-8")
+                password_path = directory / "administrator-password"
+                descriptor = os.open(password_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                    handle.write(access.ADMIN_PASSWORD + "\n")
+                self.assertEqual(stat.S_IMODE(password_path.stat().st_mode), 0o600)
                 return directory
 
             first = seed_dir("first")

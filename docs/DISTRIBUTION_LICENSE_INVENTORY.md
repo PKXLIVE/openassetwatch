@@ -9,10 +9,10 @@ separate decisions. Resolve open entries against the exact build being shipped.
 ## Go binaries
 
 [go.mod](../go.mod) and [go.sum](../go.sum) name one external module,
-`golang.org/x/sys v0.50.0`. The module download matched both committed Go
+`golang.org/x/sys v0.51.0`. The module download matched both committed Go
 checksums. Its BSD-3-Clause text requires the copyright, conditions, and
 disclaimer to accompany binary redistribution.
-[Upstream license](https://raw.githubusercontent.com/golang/sys/v0.50.0/LICENSE)
+[Upstream license](https://raw.githubusercontent.com/golang/sys/v0.51.0/LICENSE)
 
 A local Go 1.26.4 dependency graph for agent and sensor entry points, with CGO
 disabled, located `x/sys/windows` and related service and registry packages on
@@ -20,15 +20,19 @@ Windows amd64, and `x/sys/unix` on Linux amd64. Darwin amd64 and arm64 showed no
 direct `v0.50.0` import in those graphs. All four target graphs included Go
 standard library packages and toolchain-vendored code from the modules below.
 These are package-resolution observations. The release build's toolchain
-version and binary SBOM still need to be recorded.
+version and binary SBOM still need to be recorded. On 2026-12-22 the Go 1.26.11
+toolchain that `go.mod` now requires was checked against revision
+`f62e8955219496b24faa2600ddb1e7e73077170b`; the table records its vendored
+module versions. Only the Linux arm64 sensor graph was observed at that
+revision.
 
 | Component | Observed version | License | Distribution |
 | --- | --- | --- | --- |
-| Go runtime and standard library | 1.26.4 local toolchain | BSD-3-Clause | Compiled into binaries. [Go license](https://raw.githubusercontent.com/golang/go/go1.26.4/LICENSE) |
-| Toolchain-vendored `golang.org/x/crypto` | `v0.46.1-0.20251210140736-7dacc380ba00` | BSD-3-Clause | Standard library dependency. [Go vendor license](https://github.com/golang/go/blob/go1.26.4/src/vendor/golang.org/x/crypto/LICENSE) |
-| Toolchain-vendored `golang.org/x/net` | `v0.47.1-0.20260417193450-705de46f8788` | BSD-3-Clause | Standard library dependency. [Go vendor license](https://github.com/golang/go/blob/go1.26.4/src/vendor/golang.org/x/net/LICENSE) |
-| Toolchain-vendored `golang.org/x/sys` | `v0.39.0` | BSD-3-Clause | Standard library dependency. [Go vendor license](https://github.com/golang/go/blob/go1.26.4/src/vendor/golang.org/x/sys/LICENSE) |
-| Toolchain-vendored `golang.org/x/text` | `v0.32.0` | BSD-3-Clause | Standard library dependency. Verify additional upstream data notices for generated Unicode tables. [Go vendor license](https://github.com/golang/go/blob/go1.26.4/src/vendor/golang.org/x/text/LICENSE) |
+| Go runtime and standard library | 1.26.11 toolchain | BSD-3-Clause | Compiled into binaries. [Go license](https://raw.githubusercontent.com/golang/go/go1.26.11/LICENSE) |
+| Toolchain-vendored `golang.org/x/crypto` | `v0.46.1-0.20251210140736-7dacc380ba00` | BSD-3-Clause | Standard library dependency. [Go vendor license](https://github.com/golang/go/blob/go1.26.11/src/vendor/golang.org/x/crypto/LICENSE) |
+| Toolchain-vendored `golang.org/x/net` | `v0.47.1-0.20261008201845-026a91c07857` | BSD-3-Clause | Standard library dependency. [Go vendor license](https://github.com/golang/go/blob/go1.26.11/src/vendor/golang.org/x/net/LICENSE) |
+| Toolchain-vendored `golang.org/x/sys` | `v0.39.0` | BSD-3-Clause | Standard library dependency. [Go vendor license](https://github.com/golang/go/blob/go1.26.11/src/vendor/golang.org/x/sys/LICENSE) |
+| Toolchain-vendored `golang.org/x/text` | `v0.32.0` | BSD-3-Clause | Standard library dependency. Verify additional upstream data notices for generated Unicode tables. [Go vendor license](https://github.com/golang/go/blob/go1.26.11/src/vendor/golang.org/x/text/LICENSE) |
 
 The [notice file](../THIRD_PARTY_NOTICES.md) reproduces the common verified
 license text for these Go sources. Recheck generated tables, toolchain changes,
