@@ -117,6 +117,8 @@ SITE_SCOPED = {
     "/api/v1/sites/{site_id}/asset-owners/asset": "inventory.read",
     "/api/v1/sites/{site_id}/asset-owners/history": "inventory.read",
     "/api/v1/sites/{site_id}/asset-owners/candidates": "inventory.read,ownership.manage",
+    # EXPERIMENTAL source retirement: only an administrator holds ingestion.manage, so any other session sees no site.
+    "/api/v1/sites/{site_id}/source-retirements": "ingestion.manage",
     # Both permissions on the site, through the router's site-read helper (see ``site_read_helper``).
     "/api/v1/sites/{site_id}/web-monitoring/watches": "exposure.read,scope.read",
     "/api/v1/sites/{site_id}/web-monitoring/watches/{watch_id}": "exposure.read,scope.read",
@@ -124,6 +126,8 @@ SITE_SCOPED = {
 
 # Every answer on an ownership path is no-store from request entry, including the 405 and 307 given before the gate.
 OWNERSHIP_READS = {path for path in SITE_SCOPED if "/asset-owners" in path}
+# Source retirement paths are likewise marked no-store at request entry, before routing.
+SOURCE_RETIREMENT_READS = {path for path in SITE_SCOPED if "/source-retirements" in path}
 
 # Reviewed suppression: each read enters suppression_review_api._read_store once, which refuses a site the session
 # cannot read (findings.read) and, for the preview, a readable site without findings.suppress, before the store is
@@ -872,9 +876,10 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
             for path in sorted(set(SITE_SCOPED) | set(ADMINISTRATOR) | HELD | set(DELEGATING) | set(SUPPRESSION_READS)):
                 target = url(self.routes[path])
                 base, _, query = target.partition("?")
-                # Answered before the gate, with no data; an ownership, suppression review or web monitoring path is
-                # still no-store from request entry, and every other read sends no caching header.
-                early_no_store = path in OWNERSHIP_READS or path in SUPPRESSION_READS or path in ROUTE_WIDE_NO_STORE
+                # Answered before the gate, with no data; an ownership, source retirement, suppression review or web
+                # monitoring path is still no-store from request entry, and every other read sends no caching header.
+                early_no_store = (path in OWNERSHIP_READS or path in SOURCE_RETIREMENT_READS or path in SUPPRESSION_READS
+                                  or path in ROUTE_WIDE_NO_STORE)
                 cache = "no-store" if early_no_store else None
                 for method in ("HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "POST"):
                     if (path, method) in declared_writes:
@@ -891,7 +896,8 @@ class ImplicitMethodAndAliasTests(unittest.TestCase):
                     status, headers, body = self.server.exchange("GET", alias, session=True,
                                                                  follow_redirects=False)
                     self.assertEqual(status, 307, body)
-                    self.assertEqual(headers["Cache-Control"], cache)
+                    # Source retirement marks only its exact paths at entry; its slash alias is a data-free redirect.
+                    self.assertEqual(headers["Cache-Control"], None if path in SOURCE_RETIREMENT_READS else cache)
                     self.assertTrue(headers["location"].endswith(target), headers["location"])
                     self.assertIn(body, (None, ""))
 

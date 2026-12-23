@@ -343,18 +343,19 @@ class MountedApplicationTests(unittest.TestCase):
 
 class MigrationTests(unittest.TestCase):
     """The ownership migration through the existing framework: version 25, after the current-main chain 1..24. The
-    serially placed suppression review migration 26 and web monitoring migration 27 follow it and change nothing it
-    declares."""
+    serially placed suppression review migration 26, web monitoring migration 27 and provisional source retirement
+    migration 28 follow it and change nothing it declares."""
 
     def test_the_framework_discovers_it_as_the_next_contiguous_version(self) -> None:
         from app.schema_migrations import discover_migrations
 
         migrations = discover_migrations()
-        self.assertEqual([item.version for item in migrations], list(range(1, 28)))
+        self.assertEqual([item.version for item in migrations], list(range(1, 29)))
         self.assertEqual(migrations[24].identifier, "0025_asset_ownership")
         self.assertEqual(migrations[23].identifier, "0024_my_work")
         self.assertEqual(migrations[25].identifier, "0026_suppression_review")
         self.assertEqual(migrations[26].identifier, "0027_web_monitoring")
+        self.assertEqual(migrations[27].identifier, "0028_source_retirement")
         self.assertEqual([item.identifier for item in migrations if "asset_owner" in item.sql], ["0025_asset_ownership"])
 
     def test_it_is_additive_and_writes_no_existing_row(self) -> None:

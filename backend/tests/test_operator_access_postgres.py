@@ -2457,9 +2457,10 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual([(event["operator_id"], event["site_id"], event["outcome"]) for event in events],
                          [(rita_summary["operator_id"], "site-a", "refused")])
 
-    def seed_kev_factors(self) -> tuple[dict[str, Any], Any]:
-        """The two-site pipeline plus a KEV catalog that correlates with its advisory, so both sites hold
-        current priority factors derived by the production import path."""
+    def seed_kev_factors(self, sites: dict[str, tuple[Any, Any]] | None = None) -> tuple[dict[str, Any], Any]:
+        """The two-site pipeline (``sites`` as for ``seed_pipeline``) plus a KEV catalog that correlates
+        with its advisory, so both sites hold current priority factors derived by the production import
+        path."""
 
         import hashlib
         from pathlib import Path
@@ -2467,7 +2468,7 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         from app.kev_catalog import canonical_kev_bytes, normalize_cisa_kev_catalog, parse_cisa_kev_bytes
         from app.kev_store import import_kev_catalog
 
-        seeded = self.seed_pipeline()
+        seeded = self.seed_pipeline(sites)
         fixture = Path(__file__).resolve().parent / "fixtures" / "cisa-kev" / "catalog-v1.json"
         catalog = normalize_cisa_kev_catalog(parse_cisa_kev_bytes(fixture.read_bytes()))
         with self.database_engine.begin() as connection:
@@ -2479,6 +2480,25 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                                imported_at=seeded["now"], catalog_sequence=1, source_digest="c" * 64,
                                provenance={"source": catalog.source.model_dump(mode="json")})
         return seeded, catalog
+
+    def acknowledge_one_finding_per_site(self) -> dict[str, str]:
+        """Acknowledge, through the production store, one active finding of each seeded site that
+        still leaves the site an active finding. Returns site -> acknowledged finding."""
+
+        from app.finding_service import VULNERABILITY_RULE_IDS
+        from app.finding_store import SqlFindingStore
+
+        acknowledged: dict[str, str] = {}
+        for site in ("site-a", "site-b"):
+            active = self.rows("SELECT finding_id, rule_id FROM findings WHERE site_id = :s AND status = 'active' "
+                               "ORDER BY finding_id", s=site)
+            candidates = [row["finding_id"] for row in active if row["rule_id"] not in VULNERABILITY_RULE_IDS]
+            self.assertTrue(candidates and len(active) >= 2, (site, active))
+            finding = SqlFindingStore().acknowledge(candidates[0], actor="postgres-test",
+                                                    at=datetime.now(timezone.utc))
+            self.assertEqual(finding["status"], "acknowledged", finding)
+            acknowledged[site] = candidates[0]
+        return acknowledged
 
     def site_vulnerability_rows(self) -> dict[str, dict[str, set[str]]]:
         """Current matches and priority factors held by each site."""
@@ -2530,20 +2550,159 @@ class OperatorAccessPostgresTests(unittest.TestCase):
                 for key in site_keys
                 for value in (bound[key] if isinstance(bound[key], (list, tuple)) else [bound[key]])
             }
+            finding_values = sorted({
+                str(item)
+                for key, value in bound.items() if key.startswith("finding_id") and value
+                for item in (value if isinstance(value, (list, tuple)) else [value])
+            })
             reads.append({
                 "statement": " ".join(statement.split()),
+                "parameters": bound,
                 "site_values": sorted(site_values),
                 "match_values": sorted({
                     str(item)
                     for key, value in bound.items() if key.startswith("match_id")
                     for item in (value if isinstance(value, (list, tuple)) else [value])
                 }),
+                "finding_values": finding_values,
+                # The site that owns each bound finding, read from the findings table (None: no such finding).
+                "finding_sites": {value: self.finding_owner(value) for value in finding_values},
+                "correlation": (self.finding_correlation_probe(statement, parameters, finding_values[0])
+                                if len(finding_values) == 1 and not site_keys else None),
                 "result_sites": sites,
                 "row_count": len(result),
                 "result": result,
                 "site_value_filters": bool(site_keys) and elsewhere != result,
             })
         return reads
+
+    def finding_owner(self, finding_id: str) -> str | None:
+        rows = self.rows("SELECT site_id FROM findings WHERE finding_id = :f", f=finding_id)
+        return rows[0]["site_id"] if rows else None
+
+    def finding_correlation_probe(self, statement: str, parameters: Any, finding_id: str) -> dict[str, Any] | None:
+        """Prove a finding-keyed read's vulnerability-match EXISTS is correlated to the finding's own site.
+
+        The probe runs the captured statement with admission enforced: a laboratory binding
+        (``lab_scope``) would satisfy the admission disjunction before the EXISTS is reached, so it is
+        bound false, every completed import is admitted (a foreign match is then never excluded by
+        admission, only by correlation) and the mixed-history ordering is set aside. In one rolled-back
+        transaction the statement runs as so bound (control), then again after the finding's
+        vulnerability-match evidence is re-bound to a match of the same advisory held by another site on
+        an asset with the finding's own asset ID (a foreign binding), and then once more to a match of
+        the same advisory held by the same site on a different asset (an other-asset binding). Asset
+        identity is (site_id, asset_id), so the same asset ID may name a different asset at another site.
+        A read correlated on the owning site and asset loses the finding under both; an EXISTS correlated
+        on the asset ID alone still returns it under the foreign binding, and one correlated on the site
+        alone still returns it under the other-asset binding. None when the finding has no
+        vulnerability-match evidence or no such foreign match exists to bind (the probe then proves
+        nothing and the read is not accepted). The other-asset binding is ``None`` when the site holds no
+        such match; the read is then not accepted either."""
+
+        enforced = dict(parameters) if isinstance(parameters, dict) else {}
+        if "lab_scope" in enforced:
+            enforced.update(lab_scope=False, mixed_history=False, operational_imports=[
+                row["import_id"] for row in self.rows(
+                    "SELECT import_id FROM advisory_catalog_imports WHERE status = 'completed'")])
+        raw = self.database_engine.raw_connection()
+        try:
+            cursor = raw.cursor()
+            cursor.execute(statement, enforced)
+            control = len(cursor.fetchall())
+            cursor.execute(
+                "SELECT f.site_id, fe.evidence_ref, f.asset_id, vm.advisory_id FROM findings f "
+                "JOIN finding_evidence fe "
+                "ON fe.finding_id = f.finding_id AND fe.evidence_type = 'vulnerability-match' "
+                "JOIN vulnerability_matches vm ON vm.match_id = fe.evidence_ref "
+                "WHERE f.finding_id = %(f)s", {"f": finding_id})
+            own = cursor.fetchall()
+            if not own:
+                return None
+            owner, _, finding_asset, advisory = own[0]
+            # A same-site match of the same advisory on a different asset, read before any re-binding.
+            cursor.execute("SELECT match_id, site_id, asset_id FROM vulnerability_matches "
+                           "WHERE site_id = %(s)s AND asset_id <> %(a)s AND advisory_id = %(v)s "
+                           "ORDER BY match_id LIMIT 1", {"s": owner, "a": finding_asset, "v": advisory})
+            other_asset = cursor.fetchone()
+            # Another site's match of the same advisory on an asset with the finding's own asset ID:
+            # only the site term of the correlation can exclude it.
+            cursor.execute("SELECT match_id, site_id, asset_id, advisory_id FROM vulnerability_matches "
+                           "WHERE site_id <> %(s)s AND asset_id = %(a)s AND advisory_id = %(v)s "
+                           "ORDER BY match_id LIMIT 1", {"s": owner, "a": finding_asset, "v": advisory})
+            foreign = cursor.fetchone()
+            if foreign is None:
+                return None
+            cursor.execute("UPDATE finding_evidence SET evidence_ref = %(m)s "
+                           "WHERE finding_id = %(f)s AND evidence_type = 'vulnerability-match'",
+                           {"m": foreign[0], "f": finding_id})
+            cursor.execute(statement, enforced)
+            rebound = len(cursor.fetchall())
+            other_asset_binding = None
+            if other_asset is not None:
+                cursor.execute("UPDATE finding_evidence SET evidence_ref = %(m)s "
+                               "WHERE finding_id = %(f)s AND evidence_type = 'vulnerability-match'",
+                               {"m": other_asset[0], "f": finding_id})
+                cursor.execute(statement, enforced)
+                other_asset_binding = {"match_id": other_asset[0], "match_site": other_asset[1],
+                                       "match_asset": other_asset[2], "finding_asset": finding_asset,
+                                       "rows": len(cursor.fetchall())}
+            return {"owner": owner, "admission_enforced": enforced.get("lab_scope") is not True,
+                    "control_rows": control, "foreign_binding_rows": rebound,
+                    "foreign_binding": {"match_id": foreign[0], "match_site": foreign[1],
+                                        "match_asset": foreign[2], "match_advisory": foreign[3],
+                                        "finding_asset": finding_asset, "finding_advisory": advisory},
+                    "other_asset_binding": other_asset_binding}
+        finally:
+            raw.rollback()
+            raw.close()
+
+    @staticmethod
+    def read_violations(read: dict[str, Any], site: str, matches: set[str]) -> list[str]:
+        """Why a captured read is not proven restricted to ``site`` (empty when it is)."""
+
+        problems: list[str] = []
+        if not read["statement"].lstrip().upper().startswith(("SELECT", "WITH")):
+            problems.append("not a read")
+        # The read is restricted by a bound value: the site itself, match identifiers of the site, or
+        # finding identifiers owned by the site.
+        if not (read["site_values"] or read["match_values"] or read["finding_values"]):
+            problems.append("no bound site, match or finding value")
+        if not set(read["site_values"]) <= {site}:
+            problems.append("bound site value outside the authorized site")
+        if not set(read["match_values"]) <= matches:
+            problems.append("bound match value outside the authorized site")
+        if any(owner != site for owner in read["finding_sites"].values()):
+            problems.append("bound finding is not owned by the authorized site")
+        if read["finding_values"] and not read["site_values"] and not read["match_values"]:
+            # Keyed only by a finding: the vulnerability-match EXISTS must be correlated to that
+            # finding's own site, proven by the foreign-binding probe under enforced admission.
+            probe = read["correlation"]
+            if probe is None:
+                problems.append("finding-keyed read has no correlation proof")
+            elif not probe["admission_enforced"]:
+                problems.append("finding-keyed read without enforced admission cannot prove correlation")
+            elif probe["owner"] != site or probe["control_rows"] < 1 or probe["control_rows"] != read["row_count"]:
+                problems.append("finding-keyed read control does not match the observed read")
+            elif (probe["foreign_binding"]["match_site"] == probe["owner"]
+                  or probe["foreign_binding"]["match_asset"] != probe["foreign_binding"]["finding_asset"]
+                  or probe["foreign_binding"]["match_advisory"] != probe["foreign_binding"]["finding_advisory"]):
+                problems.append("foreign binding is not a different-site same-asset-ID match of the advisory")
+            elif probe["foreign_binding_rows"] != 0:
+                problems.append("vulnerability-match EXISTS is not correlated to the owning site")
+            elif probe["other_asset_binding"] is None:
+                problems.append("finding-keyed read has no same-site other-asset correlation proof")
+            elif (probe["other_asset_binding"]["match_site"] != probe["owner"]
+                  or probe["other_asset_binding"]["match_asset"] == probe["other_asset_binding"]["finding_asset"]):
+                problems.append("other-asset binding is not a same-site different-asset match")
+            elif probe["other_asset_binding"]["rows"] != 0:
+                problems.append("vulnerability-match EXISTS is not correlated to the owning asset")
+        # Run again with the same bound values, every row is attributable to the site; a row that names
+        # no site or match (an aggregate) is accepted only when the bound site value filters it.
+        if not (read["result_sites"] - {None}) <= {site}:
+            problems.append("returned rows attributable to another site")
+        if None in read["result_sites"] and not (read["site_values"] == [site] and read["site_value_filters"]):
+            problems.append("unattributable aggregate not filtered by the bound site")
+        return problems
 
     def execute_again(self, statement: str, parameters: Any) -> list[dict[str, Any]]:
         raw = self.database_engine.raw_connection()
@@ -2561,18 +2720,14 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertTrue(reads, "no vulnerability read was executed")
         for read in reads:
             with self.subTest(statement=read["statement"][:160]):
-                self.assertTrue(read["statement"].lstrip().upper().startswith(("SELECT", "WITH")), read)
-                # The read is restricted by a bound value: the site itself, or match identifiers of the site.
-                self.assertTrue(read["site_values"] or read["match_values"], read)
-                self.assertLessEqual(set(read["site_values"]), {site}, read)
-                self.assertLessEqual(set(read["match_values"]), matches, read)
-                # Run again with the same bound values, every row is attributable to the site; a row that
-                # names no site or match (an aggregate) is accepted only when the bound site value filters it.
-                attributable = read["result_sites"] - {None}
-                self.assertLessEqual(attributable, {site}, read)
-                if None in read["result_sites"]:
-                    self.assertEqual(read["site_values"], [site], read)
-                    self.assertTrue(read["site_value_filters"], read)
+                self.assertEqual(self.read_violations(read, site, matches), [], read)
+
+    def assert_harness_rejects(self, statement: str, parameters: Any, site: str, matches: set[str],
+                               expected: str) -> None:
+        """An adversarial variant of a captured read must be refused by the same observation."""
+
+        (read,) = self.executed_vulnerability_reads([(statement, parameters)])
+        self.assertIn(expected, self.read_violations(read, site, matches), read)
 
     def test_kev_reads_on_an_operator_request_are_restricted_to_the_authorized_site(self) -> None:
         from sqlalchemy import event
@@ -2587,6 +2742,9 @@ class OperatorAccessPostgresTests(unittest.TestCase):
             self.assertTrue(held[site]["factors"], site)
         self.assertFalse(held["site-a"]["matches"] & held["site-b"]["matches"])
         self.assertFalse(held["site-a"]["factors"] & held["site-b"]["factors"])
+        # The advisor counts open findings per status. Each site holds an acknowledged finding, so the
+        # acknowledged count is positive for site-a and a read that ignored its bound site would differ.
+        acknowledged = self.acknowledge_one_finding_per_site()
         admin = self.admin()
         _, rita = self.ready_operator(admin, "rita", site="site-a", role="responder")
         statements: list[tuple[str, Any]] = []
@@ -2605,6 +2763,26 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(reply.status, 200, reply.body)
         reads = self.executed_vulnerability_reads(statements)
         self.assert_reads_restricted_to(reads, "site-a", held["site-a"]["matches"])
+        # Each per-status open-finding count is positive and filtered by its bound site.
+        counts = {read["parameters"].get("status"): read for read in reads
+                  if read["statement"].startswith("SELECT COUNT(*) FROM findings WHERE site_id = %(site_id)s")}
+        self.assertEqual(set(counts), {"active", "acknowledged"}, list(counts))
+        for status, read in counts.items():
+            with self.subTest(count=status):
+                self.assertGreaterEqual(read["result"][0]["count"], 1, read)
+                self.assertTrue(read["site_value_filters"], read)
+        # Adversarial: the same acknowledged count without its site restrictions reads site-b's
+        # acknowledged finding too, and the observation refuses it.
+        count = counts["acknowledged"]
+        cross_site = count["statement"].replace("site_id = %(site_id)s AND ", "", 1).replace(
+            " AND site_id = ANY(CAST(%(authorized_sites)s AS text[]))", "", 1)
+        self.assertNotEqual(cross_site, count["statement"])
+        self.assertNotIn("%(site_id)s", cross_site)
+        self.assertGreater(self.execute_again(cross_site, count["parameters"])[0]["count"],
+                           count["result"][0]["count"])
+        self.assertIn("site-b", {self.finding_owner(value) for value in acknowledged.values()})
+        self.assert_harness_rejects(cross_site, count["parameters"], "site-a", held["site-a"]["matches"],
+                                    "unattributable aggregate not filtered by the bound site")
         # Site A's own matches and factors were read; none of site B's.
         self.assertTrue(any(read["row_count"] and "vulnerability_priority_factors" in read["statement"]
                             for read in reads))
@@ -2637,10 +2815,22 @@ class OperatorAccessPostgresTests(unittest.TestCase):
 
         from sqlalchemy import event
 
-        _, catalog = self.seed_kev_factors()
+        # Site A holds the same packages on two assets, so a same-site different-asset match exists. Site B
+        # holds its own asset plus distinct assets that reuse site A's asset IDs with the same packages:
+        # asset identity is (site_id, asset_id), so a foreign match of the same advisory and asset ID exists.
+        _, catalog = self.seed_kev_factors(sites={
+            "site-a": (("host-a", "host-a2"), self.PIPELINE_SITES["site-a"][1]),
+            "site-b": (("host-b", "host-a", "host-a2"), self.PIPELINE_SITES["site-a"][1])})
         held = self.site_vulnerability_rows()
         for site in ("site-a", "site-b"):
             self.assertTrue(held[site]["factors"], site)
+        self.assertFalse(held["site-a"]["matches"] & held["site-b"]["matches"])
+        pairs = {site: {(row["asset_id"], row["advisory_id"]) for row in self.rows(
+            "SELECT DISTINCT asset_id, advisory_id FROM vulnerability_matches WHERE site_id = :s", s=site)}
+            for site in ("site-a", "site-b")}
+        self.assertEqual({asset for asset, _ in pairs["site-a"]}, {"host-a", "host-a2"})
+        self.assertEqual({asset for asset, _ in pairs["site-b"]}, {"host-a", "host-a2", "host-b"})
+        self.assertTrue(pairs["site-a"] and pairs["site-a"] <= pairs["site-b"], pairs)
         admin = self.admin()
         _, alice = self.ready_operator(admin, "alice", site="site-a")
         statements: list[tuple[str, Any]] = []
@@ -2660,6 +2850,58 @@ class OperatorAccessPostgresTests(unittest.TestCase):
         self.assertEqual(detail["temporal"]["inputs"]["exploitation"]["version"], catalog.catalog_version)
         reads = self.executed_vulnerability_reads(statements)
         self.assert_reads_restricted_to(reads, "site-a", held["site-a"]["matches"])
+        # Finding-keyed reads were accepted only on ownership plus the foreign-binding correlation proof.
+        keyed = [read for read in reads if read["finding_values"] and not read["site_values"]
+                 and not read["match_values"]]
+        self.assertTrue(keyed, "no finding-keyed vulnerability read was observed")
+        for read in keyed:
+            self.assertEqual(set(read["finding_sites"].values()), {"site-a"}, read)
+            self.assertEqual((read["correlation"]["control_rows"], read["correlation"]["foreign_binding_rows"]),
+                             (read["row_count"], 0), read)
+            # The foreign binding was site B's match of the same advisory on the same asset ID, and the
+            # finding was lost: the site term, not the asset term, excluded it.
+            foreign_binding = read["correlation"]["foreign_binding"]
+            self.assertEqual(foreign_binding["match_site"], "site-b", read)
+            self.assertEqual(foreign_binding["match_asset"], foreign_binding["finding_asset"], read)
+            self.assertEqual(foreign_binding["match_advisory"], foreign_binding["finding_advisory"], read)
+            self.assertNotIn(foreign_binding["match_id"], held["site-a"]["matches"], read)
+            # The same-site different-asset match existed and was re-bound, then the finding was lost.
+            other = read["correlation"]["other_asset_binding"]
+            self.assertIsNotNone(other, read)
+            self.assertEqual(other["match_site"], "site-a", read)
+            self.assertEqual(self.finding_owner(read["finding_values"][0]), other["match_site"], read)
+            self.assertNotEqual(other["match_asset"], other["finding_asset"], read)
+            self.assertEqual(other["rows"], 0, read)
+        # Adversarial: the same read bound to site-b's finding, and the same read with its
+        # vulnerability-match EXISTS no longer correlated to the finding's site and asset.
+        probe = keyed[0]
+        (foreign,) = self.rows("SELECT finding_id FROM findings WHERE site_id = 'site-b' "
+                               "AND rule_id = 'vulnerable-component' AND status = 'active' "
+                               "ORDER BY finding_id LIMIT 1")
+        self.assert_harness_rejects(probe["statement"], {**probe["parameters"], "finding_id": foreign["finding_id"]},
+                                    "site-a", held["site-a"]["matches"],
+                                    "bound finding is not owned by the authorized site")
+        uncorrelated = re.sub(r"vm\.site_id = (\w+)\.site_id AND vm\.asset_id = \1\.asset_id AND ", "",
+                              probe["statement"], count=1)
+        self.assertNotEqual(uncorrelated, probe["statement"])
+        self.assert_harness_rejects(uncorrelated, probe["parameters"], "site-a", held["site-a"]["matches"],
+                                    "vulnerability-match EXISTS is not correlated to the owning site")
+        # Adversarial: the EXISTS still correlated to the finding's asset but not its site. Asset identity
+        # is (site_id, asset_id), so only a foreign match with the same asset ID and advisory exposes it.
+        asset_only = re.sub(r"vm\.site_id = (\w+)\.site_id AND (vm\.asset_id = \1\.asset_id) AND ", r"\2 AND ",
+                            probe["statement"], count=1)
+        self.assertNotEqual(asset_only, probe["statement"])
+        self.assertNotIn("vm.site_id = ", asset_only)
+        self.assertRegex(asset_only, r"vm\.asset_id = \w+\.asset_id AND ")
+        self.assert_harness_rejects(asset_only, probe["parameters"], "site-a", held["site-a"]["matches"],
+                                    "vulnerability-match EXISTS is not correlated to the owning site")
+        # Adversarial: the EXISTS still correlated to the finding's site but not its asset.
+        site_only = re.sub(r"(vm\.site_id = (\w+)\.site_id) AND vm\.asset_id = \2\.asset_id AND ", r"\1 AND ",
+                           probe["statement"], count=1)
+        self.assertNotEqual(site_only, probe["statement"])
+        self.assertIn("vm.site_id = ", site_only)
+        self.assert_harness_rejects(site_only, probe["parameters"], "site-a", held["site-a"]["matches"],
+                                    "vulnerability-match EXISTS is not correlated to the owning asset")
         flat = [" ".join(statement.split()) for statement, _ in statements]
         # Membership is one catalog-only statement per projection; it never touches site data.
         membership = [s for s in flat if "FROM kev_catalog_imports kci" in s and "kev_records kr" in s]

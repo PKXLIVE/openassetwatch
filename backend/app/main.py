@@ -135,6 +135,7 @@ from .finding_service import evaluate_findings, evaluate_site_best_effort
 from .finding_store import SqlFindingStore
 from .connector_contracts import ConnectorReceipt
 from .connector_store import CredentialRejected, ReceiptConflict, admit
+from .source_retirement_store import SourceRetired, SourceRetirementError
 from .finding_work_contracts import (
     OperatorWorkCreate,
     OperatorWorkOwner,
@@ -287,6 +288,7 @@ from .vulnerability_store import SqlVulnerabilityStore
 from .kev_store import SqlKevStore
 from .operator_access import OperatorAccessError
 from .operator_access_api import (
+    PROTECTED_READ_STATE,
     operator_advisor_provider,
     ProtectedReadNoStoreMiddleware,
     mark_protected_request,
@@ -435,6 +437,14 @@ app.add_exception_handler(RequestValidationError, request_validation_error_respo
 for _route in operator_access_router.routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
                       response_model=_route.response_model, status_code=_route.status_code)
+# EXPERIMENTAL source retirement, mounted flat like every other router so route inventories see each route.
+# Each route keeps its own dependencies, including the protected-request mark its router declares.
+from .source_retirement_api import router as source_retirement_router  # noqa: E402
+
+for _route in source_retirement_router.routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      dependencies=list(_route.dependencies))
+SOURCE_RETIREMENT_PATH = re.compile(r"/api/v1/sites/[^/]+/source-retirements(?:/preview)?")
 
 
 # Web page monitoring (EXPERIMENTAL). Only recording a capture may carry a
@@ -509,6 +519,8 @@ class BoundedRequestBodyMiddleware:
         "/api/v1/admin/vulnerabilities/import": 8 << 20,
         "/api/v1/admin/kev/evaluate": 8 << 10,
     }
+    # The same-origin bridge forwards at most 4 KiB; these exact paths accept no more.
+    SOURCE_RETIREMENT_LIMIT = 4 << 10
     PREFIX_LIMITS = {
         "/api/v1/sites/": 16 << 10,
         "/api/v1/admin/advisory-feed": 16 << 10,
@@ -526,6 +538,11 @@ class BoundedRequestBodyMiddleware:
             return
         path = str(scope.get("path") or "")
         limit = self.LIMITS.get(path)
+        if SOURCE_RETIREMENT_PATH.fullmatch(path):
+            # Marked at entry, so every answer on these paths is no-store, early refusals below included.
+            scope.setdefault("state", {})[PROTECTED_READ_STATE] = True
+            if scope.get("method") == "POST":
+                limit = self.SOURCE_RETIREMENT_LIMIT
         if scope.get("method") == "POST" and re.fullmatch(r"/api/v1/sites/[^/]+/exclusions", path):
             limit = 32 << 10
         if scope.get("method") == "POST" and DISPOSITION_WRITE_PATH.fullmatch(path):
@@ -5353,6 +5370,10 @@ def authenticated_endpoint_inventory(
                 received_at=received_at,
             )
         )
+    except SourceRetired as exc:
+        raise HTTPException(status_code=403, detail="source retired") from exc
+    except SourceRetirementError as exc:
+        raise HTTPException(status_code=503, detail="endpoint inventory unavailable") from exc
     except CanonicalReplayConflict as exc:
         raise HTTPException(status_code=409, detail="inventory batch content conflict") from exc
     except CanonicalAdmissionRejected as exc:
@@ -5497,15 +5518,27 @@ def connector_evidence(payload: ConnectorReceipt, request: Request):
         ADMIN_TOKEN_HEADER, COLLECTOR_TOKEN_HEADER, AGENT_CREDENTIAL_HEADER, "Authorization", "Cookie"
     )):
         raise HTTPException(status_code=401, detail="connector credential required")
+    from . import database
+    from . import source_retirement_store as retirement
+
     try:
-        from . import database
-        with database.get_engine().begin() as connection:
-            inserted = admit(connection, tokens[0], payload)
+        # The credential is verified and bound to the receipt's exact scope before retirement is checked, in the
+        # same transaction that stores the evidence.
+        inserted = retirement.guarded_admission(
+            database.get_engine(),
+            authenticate=retirement.connector_receipt_authenticator(tokens[0], payload),
+            route_name="connectors.evidence",
+            submission_sha256=retirement.connector_submission_digest(payload),
+            item_count=1,
+            work=lambda connection: admit(connection, tokens[0], payload),
+        )
     except CredentialRejected as exc:
         raise HTTPException(status_code=401, detail="connector credential required") from exc
+    except retirement.SourceRetired as exc:
+        raise HTTPException(status_code=403, detail="source retired") from exc
     except ReceiptConflict as exc:
         raise HTTPException(status_code=409, detail="receipt conflict") from exc
-    except SQLAlchemyError as exc:
+    except (SQLAlchemyError, retirement.SourceRetirementError) as exc:
         raise HTTPException(status_code=503, detail="connector evidence unavailable") from exc
     return {"receipt_id": payload.receipt_id, "stored": inserted}
 
@@ -5536,6 +5569,10 @@ def observation_batch(
         )
     except CanonicalAuthorizationRejected as exc:
         raise HTTPException(status_code=401, detail="valid sensor credential required") from exc
+    except SourceRetired as exc:
+        raise HTTPException(status_code=403, detail="source retired") from exc
+    except SourceRetirementError as exc:
+        raise HTTPException(status_code=503, detail="observation batch unavailable") from exc
     except CanonicalReplayConflict as exc:
         raise HTTPException(
             status_code=409,

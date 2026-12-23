@@ -218,18 +218,19 @@ class WebMonitoringPostgresTests(unittest.TestCase):
     # ------------------------------------------------------------------ tests
 
     def test_the_registered_migration_creates_and_verifies_the_lane_schema(self) -> None:
-        latest = discover_migrations()[-1]
-        self.assertEqual((latest.version, latest.name), (27, "web_monitoring"))
-        self.assertEqual(self.migration.current_version, latest.version)
-        applied = self._rows("SELECT version, name, checksum FROM oaw_schema_migrations WHERE version = :v", v=latest.version)
-        self.assertEqual(applied, [{"version": 27, "name": "web_monitoring", "checksum": latest.checksum}])
+        # Serially placed: the provisional source retirement migration 0028 follows this lane's 0027.
+        registered = discover_migrations()[26]
+        self.assertEqual((registered.version, registered.name), (27, "web_monitoring"))
+        self.assertEqual(self.migration.current_version, 28)
+        applied = self._rows("SELECT version, name, checksum FROM oaw_schema_migrations WHERE version = :v", v=registered.version)
+        self.assertEqual(applied, [{"version": 27, "name": "web_monitoring", "checksum": registered.checksum}])
         names = {row["tablename"] for row in self._rows("SELECT tablename FROM pg_tables WHERE tablename LIKE 'web_monitor%'")}
         self.assertEqual(names, {"web_monitor_watches", "web_monitor_captures", "web_monitor_events"})
         # A second run applies nothing, and the database matches the canonical contract.
         again = migrate_database_schema(self.database_engine)
-        self.assertEqual((again.current_version, again.pending_migration_count), (27, 0))
+        self.assertEqual((again.current_version, again.pending_migration_count), (28, 0))
         status = verify_database_schema(self.database_engine)
-        self.assertEqual((status.state, status.compatibility_state, status.current_version), ("ready", "compatible", 27))
+        self.assertEqual((status.state, status.compatibility_state, status.current_version), ("ready", "compatible", 28))
 
     def test_watch_needs_a_currently_verified_exact_scope_for_its_host_and_source(self) -> None:
         self._refused("scope_refused", self._watch, "https://other.example.com/")

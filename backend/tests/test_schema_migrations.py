@@ -73,7 +73,11 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], list(range(1, 28)))
+        self.assertEqual([item.version for item in migrations], list(range(1, 29)))
+        # Provisional serial placement after 0027; the final number is fixed when this lane is released.
+        self.assertEqual(migrations[27].name, "source_retirement")
+        self.assertEqual(migrations[27].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0028_source_retirement.sql").read_bytes()).hexdigest())
         # Provisional serial placement after 0026; the final number is fixed when this lane is released.
         self.assertEqual(migrations[26].name, "web_monitoring")
         self.assertEqual(migrations[26].checksum,
@@ -195,6 +199,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         schema24 = schema_contract(migrations[:24])
         schema25 = schema_contract(migrations[:25])
         schema26 = schema_contract(migrations[:26])
+        schema27 = schema_contract(migrations[:27])
         self.assertEqual(set(schema20.columns) - set(schema19.columns), {"exclusion_events"})
         self.assertEqual(set(schema21.columns) - set(schema20.columns), {
             "asset_duplicate_candidates", "asset_identity_merges",
@@ -212,12 +217,13 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertEqual(set(schema25.columns) - set(schema24.columns), {"asset_owner_sets", "asset_owner_links", "asset_owner_events"})
         self.assertEqual(set(schema26.columns) - set(schema25.columns),
                          {"suppression_review_subjects", "suppression_reviews", "suppression_review_events"})
-        self.assertEqual(set(contract.columns) - set(schema26.columns),
+        self.assertEqual(set(schema27.columns) - set(schema26.columns),
                          {"web_monitor_watches", "web_monitor_captures", "web_monitor_events"})
+        self.assertEqual(set(contract.columns) - set(schema27.columns), {"source_retirement_events", "source_retirement_refusals"})
         self.assertEqual(set(schema19.columns) - set(schema18.columns), {"nvd_supplemental_history"})
         for before, after in ((schema17, schema18), (schema18, schema19), (schema19, schema20), (schema20, schema21),
                               (schema21, schema22), (schema22, schema23), (schema23, schema24), (schema24, schema25),
-                              (schema25, schema26), (schema26, contract)):
+                              (schema25, schema26), (schema26, schema27), (schema27, contract)):
             for table, columns in before.columns.items():
                 self.assertEqual(after.columns[table], columns, table)
         self.assertIn("oaw_schema_migrations", contract.columns)

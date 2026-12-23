@@ -477,7 +477,8 @@ class MigrationRegistrationTests(unittest.TestCase):
     """The reviewed schema is migration 0026, placed serially after migrations 0001-0025,
     and must pass the canonical migration verifier, which compares every declared
     check with its PostgreSQL rendering after the migration runs. The serially placed
-    web monitoring migration 0027 follows it and changes nothing it declares."""
+    web monitoring migration 0027 and provisional source retirement migration 0028 follow it
+    and change nothing it declares."""
 
     def setUp(self) -> None:
         from app.schema_migrations import MIGRATION_DIRECTORY, discover_migrations, schema_contract
@@ -494,9 +495,10 @@ class MigrationRegistrationTests(unittest.TestCase):
         self.assertEqual((registered.version, registered.name), (26, "suppression_review"))
         self.assertEqual(registered.identifier, "0026_suppression_review")
         self.assertEqual(registered.checksum, hashlib.sha256(self.path.read_bytes()).hexdigest())
-        self.assertEqual([item.version for item in self.migrations], list(range(1, 28)))
+        self.assertEqual([item.version for item in self.migrations], list(range(1, 29)))
         self.assertEqual(self.migrations[24].identifier, "0025_asset_ownership")
         self.assertEqual(self.migrations[26].identifier, "0027_web_monitoring")
+        self.assertEqual(self.migrations[27].identifier, "0028_source_retirement")
         self.assertTrue(registered.sql.startswith("-- Migration 0026"))
 
     def test_the_later_serial_migration_changes_nothing_this_one_declares(self) -> None:
