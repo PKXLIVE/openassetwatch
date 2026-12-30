@@ -580,7 +580,10 @@ def _expected_indexes(
 
 
 def schema_contract(
-    migrations: Sequence[Migration], *, before_operator_work: bool = False
+    migrations: Sequence[Migration],
+    *,
+    before_operator_work: bool = False,
+    before_router_connectors: bool = False,
 ) -> SchemaContract:
     sql = "\n".join(item.sql for item in migrations)
     columns: dict[str, dict[str, ExpectedColumn]] = {}
@@ -666,7 +669,8 @@ def schema_contract(
                 f"{principal} ~ '^opr_[0-9a-f]{{32}}$' AND {label} = {principal}"
             ))
     # 0030 widens exactly seven canonical-ingestion vocabulary constraints to admit the router connector.
-    if any(m.identifier == "0030_router_connectors" for m in migrations):
+    # Like 0015, a schema older than 0030 is checked against the vocabulary in force at its own revision.
+    if not before_router_connectors and any(m.identifier == "0030_router_connectors" for m in migrations):
         vocabulary = {
             "source_type": (("endpoint-agent", "passive-sensor", "legacy-collector", "transitional"),
                             ("endpoint-agent", "passive-sensor", "router-connector", "legacy-collector", "transitional")),
@@ -1312,8 +1316,18 @@ def migrate_database_schema(
                 # the replacement runs. All other preflight checks still apply.
                 current = int(applied[-1]["version"]) if applied else 0
                 preflight = full_contract
-                if current < 15 and any(m.identifier == "0015_operator_work" for m in available):
-                    preflight = schema_contract(available, before_operator_work=True)
+                before_operator_work = current < 15 and any(
+                    m.identifier == "0015_operator_work" for m in available
+                )
+                before_router_connectors = current < 30 and any(
+                    m.identifier == "0030_router_connectors" for m in available
+                )
+                if before_operator_work or before_router_connectors:
+                    preflight = schema_contract(
+                        available,
+                        before_operator_work=before_operator_work,
+                        before_router_connectors=before_router_connectors,
+                    )
                 verify_schema_compatibility(
                     connection, preflight, allow_missing_objects=True
                 )

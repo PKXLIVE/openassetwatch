@@ -410,6 +410,32 @@ class RouterConnectorPostgresTests(unittest.TestCase):
         with self.assertRaises(CanonicalAuthorizationRejected):
             ingest(envelope)
 
+    def test_existing_databases_upgrade_through_0030(self) -> None:
+        from app.schema_migrations import discover_migrations
+
+        available = discover_migrations()
+        for applied in (18, 29):  # the deployed lab revision, and the revision just before router connectors
+            name = f"openassetwatch_router_connector_test_{secrets.token_hex(8)}"
+            with self.admin_engine.connect() as connection:
+                connection.exec_driver_sql(f'CREATE DATABASE "{name}"')
+            engine = create_engine(self.engine.url.set(database=name), poolclass=NullPool)
+            try:
+                migrate_database_schema(engine, migrations=available[:applied])
+                migrate_database_schema(engine, migrations=available)
+                with engine.connect() as connection:
+                    latest = connection.execute(text("SELECT max(version) FROM oaw_schema_migrations")).scalar_one()
+                    widened = connection.execute(text(
+                        "SELECT count(*) FROM pg_constraint WHERE contype = 'c'"
+                        " AND pg_get_constraintdef(oid) LIKE '%router-connector%'")).scalar_one()
+                self.assertEqual(latest, available[-1].version, f"upgrade from {applied}")
+                self.assertGreaterEqual(widened, 7)
+            finally:
+                engine.dispose()
+                with self.admin_engine.connect() as connection:
+                    connection.execute(text("SELECT pg_terminate_backend(pid) FROM pg_stat_activity"
+                                            " WHERE datname = :n AND pid <> pg_backend_pid()"), {"n": name})
+                    connection.exec_driver_sql(f'DROP DATABASE "{name}"')
+
     def test_missing_key_fails_closed(self) -> None:
         with patch.dict(os.environ, {KEY_FILE_ENV: str(Path(self.key_dir.name) / "absent")}):
             reply = self.admin.call("POST", "/sites/site-a/router-connectors",
