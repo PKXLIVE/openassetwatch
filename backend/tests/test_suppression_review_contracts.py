@@ -495,7 +495,7 @@ class MigrationRegistrationTests(unittest.TestCase):
         self.assertEqual((registered.version, registered.name), (26, "suppression_review"))
         self.assertEqual(registered.identifier, "0026_suppression_review")
         self.assertEqual(registered.checksum, hashlib.sha256(self.path.read_bytes()).hexdigest())
-        self.assertEqual([item.version for item in self.migrations], list(range(1, 30)))
+        self.assertEqual([item.version for item in self.migrations], list(range(1, 31)))
         self.assertEqual(self.migrations[24].identifier, "0025_asset_ownership")
         self.assertEqual(self.migrations[26].identifier, "0027_web_monitoring")
         self.assertEqual(self.migrations[27].identifier, "0028_source_retirement")
