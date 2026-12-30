@@ -356,9 +356,16 @@ async def application_lifespan(_application: FastAPI):
     drainer = FindingObligationDrainer.from_environment()
     if drainer is not None:
         drainer.start()
+    from .router_connectors_api import RouterConnectorScheduler
+
+    router_scheduler = RouterConnectorScheduler.from_environment()
+    if router_scheduler is not None:
+        router_scheduler.start()
     try:
         yield
     finally:
+        if router_scheduler is not None:
+            router_scheduler.stop()
         if drainer is not None:
             drainer.stop()
 
@@ -2079,6 +2086,12 @@ for _route in build_license_policy_router().routes:
 
 # Web page monitoring (EXPERIMENTAL): records imported capture metadata only; nothing fetches a URL.
 for _route in build_web_monitoring_router().routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name)
+
+# Router connectors (EXPERIMENTAL): read-only router and mesh-network inventory through provider sign-in.
+from .router_connectors_api import build_router_connectors_router  # noqa: E402
+
+for _route in build_router_connectors_router().routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name)
 
 

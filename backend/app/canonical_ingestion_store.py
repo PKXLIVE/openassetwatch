@@ -17,6 +17,8 @@ CANONICAL_ADMISSION_WINDOW = timedelta(minutes=1)
 CANONICAL_ADMISSION_LIMITS = {
     "endpoint-agent": 12,
     "passive-sensor": 120,
+    # A connector collects at most once a minute (shared claim); a small bound per source and minute suffices.
+    "router-connector": 4,
     "python-collector": 30,
     "transitional-local": 30,
 }
@@ -128,12 +130,41 @@ def _verify_bound_credential(connection: Any, *, envelope: Any) -> None:
             raise CanonicalAuthorizationRejected(
                 "bound passive-sensor credential is no longer active"
             )
+    elif envelope.source_authority == "authenticated-router-connector":
+        # The connector is the bound identity and its current sealed provider session generation is the credential:
+        # a disconnected, reauthorization-pending or re-sessioned connector can no longer admit a collection.
+        row = connection.execute(
+            text(
+                """
+                SELECT 1
+                FROM router_connectors
+                WHERE connector_id = :identity_id
+                  AND site_id = :site_id
+                  AND session_generation = :credential_id
+                  AND network_ref = :network_ref
+                  AND status = 'active'
+                FOR UPDATE
+                """
+            ),
+            {
+                "credential_id": envelope.credential_id,
+                "identity_id": envelope.bound_identity_id,
+                "site_id": envelope.site_id,
+                # A collection for a network the connector no longer selects is refused.
+                "network_ref": envelope.provenance.get("network_ref"),
+            },
+        ).scalar_one_or_none()
+        if row is None:
+            raise CanonicalAuthorizationRejected(
+                "bound router connector session is no longer active"
+            )
 
 
 # Refusal journal names for the authenticated canonical admission routes that check source retirement.
 RETIREMENT_ROUTE_NAMES = {
     "authenticated-endpoint": "agents.inventory",
     "authenticated-passive-sensor": "observations.batches",
+    "authenticated-router-connector": "router-connectors.sync",
 }
 
 

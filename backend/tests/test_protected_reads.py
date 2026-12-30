@@ -166,6 +166,11 @@ SITE_SCOPED = {
     # Both permissions on the site, through the router's site-read helper (see ``site_read_helper``).
     "/api/v1/sites/{site_id}/web-monitoring/watches": "exposure.read,scope.read",
     "/api/v1/sites/{site_id}/web-monitoring/watches/{watch_id}": "exposure.read,scope.read",
+    # EXPERIMENTAL router connectors: the provider catalogue needs inventory.read on some site; connector reads need it
+    # on the site itself, through the router's site-read helper.
+    "/api/v1/router-connectors/providers": "inventory.read",
+    "/api/v1/sites/{site_id}/router-connectors": "inventory.read",
+    "/api/v1/sites/{site_id}/router-connectors/{connector_id}": "inventory.read",
 }
 
 # Every answer on an ownership path is no-store from request entry, including the 405 and 307 given before the gate.
@@ -287,6 +292,7 @@ SAMPLE_PATH = {
     "merge_id": "adm_" + "b" * 32,
     "review_id": "srv_" + "b" * 32,
     "watch_id": "wmw_" + "0123456789abcdef" * 2,
+    "connector_id": "rtc_" + "0123456789abcdef" * 2,
 }
 
 SAMPLE_QUERY = {

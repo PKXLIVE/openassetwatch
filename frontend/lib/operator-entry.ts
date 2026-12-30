@@ -35,6 +35,8 @@ const internalOrigin = "https://openassetwatch.invalid";
 const settingsPath = "/workspaces/settings";
 // Web page monitoring (EXPERIMENTAL): one exact page; its bridge and any longer path are not entry routes.
 const webMonitoringPath = "/web-monitoring";
+// Router connectors (EXPERIMENTAL): likewise one exact page; its bridge is not an entry route.
+const routerConnectorsPath = "/router-connectors";
 
 // A protected route the entry gate may render or return to: Overview, a known workspace section, Settings or
 // web monitoring.
@@ -42,7 +44,7 @@ function entryRoute(value: string) {
   // Settings and web monitoring are validated exactly like Overview, so their query and fragment pass the same
   // character checks.
   const path = value.split(/[?#]/, 1)[0];
-  if (path === settingsPath || path === webMonitoringPath) return operatorReturnPath("/" + value.slice(path.length)) && value;
+  if (path === settingsPath || path === webMonitoringPath || path === routerConnectorsPath) return operatorReturnPath("/" + value.slice(path.length)) && value;
   return operatorReturnPath(value);
 }
 
