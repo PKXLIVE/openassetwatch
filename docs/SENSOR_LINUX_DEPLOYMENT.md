@@ -42,6 +42,42 @@ interface. Vendor-specific switch syntax varies and is not a universal part of
 this guide. Confirm the switch documentation, direction (ingress, egress, or
 both), oversubscription behavior, and authorization before enabling mirroring.
 
+### Communication plane requirements
+
+Sensor deployments follow the communication-plane requirement in
+`docs/architecture/sensor-communication-planes.md` (ADR-0009). Status:
+requirement; the Downstream Management Plane is planned and not implemented.
+
+- **Sensor-initiated by default.** The sensor initiates Control Plane
+  connections from the management interface. Evidence delivery is always
+  sensor-initiated. Do not expose a listener on the sensor, unless the
+  authorized Control Tower-initiated management channel (design section 5.7)
+  is explicitly enabled for that sensor. That channel binds to the management
+  interface only and admits only the Control Plane.
+- **Dedicated ingestion endpoint.** Set `hub_url` to the Control Plane's
+  evidence ingestion listener by DNS name (for example
+  `https://ingest.<site-domain>:<port>`), not to the Control Tower operator
+  address and not to a loopback name reached through a tunnel. That listener
+  must present a certificate for that name from a publicly trusted CA or the
+  organisation's declared private PKI.
+- **Trust.** Trust the issuing CA or root, never a pinned leaf, so listener
+  certificate renewal never requires a sensor restart. The sensor uses the
+  platform trust store. It has no CA-file option today; a private CA is
+  supplied through `SSL_CERT_FILE` in a systemd drop-in. That file replaces
+  the platform store for the sensor process, so it must contain every CA
+  needed for the configured endpoint. A publicly trusted listener certificate
+  needs no override.
+- **No standing tunnels.** SSH tunnels or port forwards for delivery are a
+  transition aid only, retired through the gates in the design (section 10)
+  after the ingestion path is verified and the backlog reconciled.
+- **Network policy.** Admit the sensor's management address to the ingestion
+  listener (and, once available, the Control Plane sensor-management
+  listener) only; the Control
+  Tower operator interface is not required by the sensor.
+- **Restart budget.** Changing `hub_url` or `SSL_CERT_FILE` takes effect at the
+  next sensor start; schedule it as an approved, counted restart and reconcile
+  delivery across the change.
+
 ## Supported Linux targets
 
 The installer is intended for systemd-based Debian, Ubuntu, Raspberry Pi OS,
