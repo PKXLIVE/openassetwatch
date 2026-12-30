@@ -303,8 +303,10 @@ class RouterConnectorStore:
         conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('oaw.router-connectors.site:' || :s, 0))"),
                      dict(s=site_id))
         expired = conn.execute(text(f"""
-            UPDATE router_connectors SET status = 'disconnected', session_sealed = NULL, session_generation = NULL,
-                challenge_expires_at = NULL, updated_at = :now
+            UPDATE router_connectors
+            SET status = CASE WHEN network_ref IS NULL THEN 'disconnected' ELSE 'reauthorization_required' END,
+                session_sealed = NULL, session_generation = NULL, challenge_expires_at = NULL, next_sync_at = NULL,
+                updated_at = :now
             WHERE site_id = :s AND status = 'verification_pending' AND challenge_expires_at <= :now
             RETURNING {_COLUMNS}"""), dict(s=site_id, now=self._clock())).mappings().all()
         for row in expired:
@@ -462,10 +464,15 @@ class RouterConnectorStore:
         try:
             return self._collect(row, actor=actor)
         finally:
-            with self._tx() as conn:
-                conn.execute(text("UPDATE router_connectors SET collecting_until = NULL "
-                                  "WHERE connector_id = :c AND last_attempt_at = :claimed"),
-                             dict(c=row["connector_id"], claimed=row["last_attempt_at"]))
+            try:
+                with self._tx() as conn:
+                    conn.execute(text("UPDATE router_connectors SET collecting_until = NULL "
+                                      "WHERE connector_id = :c AND last_attempt_at = :claimed"),
+                                 dict(c=row["connector_id"], claimed=row["last_attempt_at"]))
+            except Exception as exc:  # The claim expires on its own; never mask the collection's own outcome.
+                import logging
+
+                logging.getLogger(__name__).warning("router connector claim release failed: %s", type(exc).__name__)
 
     def sync_now(self, *, site_id: str, connector_id: str, actor: str) -> dict[str, Any]:
         with self._tx() as conn:

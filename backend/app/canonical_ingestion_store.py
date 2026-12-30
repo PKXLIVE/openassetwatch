@@ -141,6 +141,7 @@ def _verify_bound_credential(connection: Any, *, envelope: Any) -> None:
                 WHERE connector_id = :identity_id
                   AND site_id = :site_id
                   AND session_generation = :credential_id
+                  AND network_ref = :network_ref
                   AND status = 'active'
                 FOR UPDATE
                 """
@@ -149,6 +150,8 @@ def _verify_bound_credential(connection: Any, *, envelope: Any) -> None:
                 "credential_id": envelope.credential_id,
                 "identity_id": envelope.bound_identity_id,
                 "site_id": envelope.site_id,
+                # A collection for a network the connector no longer selects is refused.
+                "network_ref": envelope.provenance.get("network_ref"),
             },
         ).scalar_one_or_none()
         if row is None:

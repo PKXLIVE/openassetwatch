@@ -379,6 +379,37 @@ class RouterConnectorPostgresTests(unittest.TestCase):
         self.assertIsNone(self._rows("SELECT collecting_until FROM router_connectors WHERE connector_id = :c",
                                      c=connector_id)[0]["collecting_until"])
 
+    def test_lapsed_reconnect_requires_reauthorization_not_disconnection(self) -> None:
+        connector_id = self._connect()
+        self.admin.call("POST", f"/sites/site-a/router-connectors/{connector_id}/reconnect", {"login": LOGIN})
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE router_connectors SET challenge_expires_at = NOW() - interval '1 second'"
+                                    " WHERE connector_id = :c"), dict(c=connector_id))
+        self.assertEqual(self.admin.call("POST", "/sites/site-a/router-connectors",
+                                         {"provider": "synthetic-mesh", "login": LOGIN}).status, 201)
+        row = self._rows("SELECT status, session_sealed, network_ref FROM router_connectors WHERE connector_id = :c",
+                         c=connector_id)[0]
+        self.assertEqual((row["status"], row["session_sealed"], row["network_ref"]),
+                         ("reauthorization_required", None, "net-1001"))
+        reply = self.admin.call("POST", f"/sites/site-a/router-connectors/{connector_id}/reconnect", {"login": LOGIN})
+        self.assertEqual(reply.status, 200, reply.body)
+
+    def test_collection_for_a_previous_network_cannot_admit_inventory(self) -> None:
+        from app.canonical_ingestion import CanonicalAuthorizationRejected, ingest
+        from app.router_connectors_store import router_envelope
+        from datetime import datetime, timezone
+
+        connector_id = self._connect()
+        row = dict(self._rows("SELECT connector_id, site_id, provider, network_ref, session_generation"
+                              " FROM router_connectors WHERE connector_id = :c", c=connector_id)[0])
+        self.admin.call("POST", f"/sites/site-a/router-connectors/{connector_id}/network", {"network_ref": "net-1002"})
+        snapshot = framework.validate_snapshot(framework.SyntheticProvider().collect("synthetic-session", "net-1001"),
+                                               network_ref="net-1001")
+        envelope = router_envelope(row=row, snapshot=snapshot, snapshot_id="rsn_" + "2" * 32,
+                                   collected_at=datetime.now(timezone.utc))
+        with self.assertRaises(CanonicalAuthorizationRejected):
+            ingest(envelope)
+
     def test_missing_key_fails_closed(self) -> None:
         with patch.dict(os.environ, {KEY_FILE_ENV: str(Path(self.key_dir.name) / "absent")}):
             reply = self.admin.call("POST", "/sites/site-a/router-connectors",

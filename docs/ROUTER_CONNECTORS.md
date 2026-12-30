@@ -84,8 +84,10 @@ any --disconnect--> disconnected (session material erased)
 ```
 
 - A verification request expires after 10 minutes and allows 5 attempts. An
-  expired request is erased (and stops counting toward the limit of 4
-  connectors per site) the next time a connector is created in that site.
+  expired request is erased the next time a connector is created in that site:
+  a lapsed first sign-in becomes `disconnected` (and stops counting toward the
+  limit of 4 connectors per site); a lapsed reconnect becomes
+  `reauthorization_required` and keeps its network.
 - A disconnected connector cannot be reconnected; connect the router again.
 - Reconnecting keeps the selected network, and collection resumes after
   verification.
@@ -108,9 +110,10 @@ authority `authenticated-router-connector`:
 | Inventory mode | `partial` |
 
 - **Credential binding.** The connector is the bound identity, and its current
-  session generation is the credential. Canonical ingestion re-verifies both
-  inside its own transaction, so a disconnected, re-sessioned or
-  reauthorization-pending connector cannot admit a collection.
+  session generation is the credential. Canonical ingestion re-verifies both,
+  and the selected network, inside its own transaction, so a disconnected,
+  re-sessioned, reauthorization-pending or re-pointed connector cannot admit a
+  collection.
 - **Correlation.** Devices and mesh nodes with a unicast MAC address become
   assets with the identifier `mac-<12 hex>`. That is the identifier the passive
   sensor uses for an untagged interface, so router and sensor evidence for one
