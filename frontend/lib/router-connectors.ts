@@ -263,6 +263,7 @@ const codeText: Record<string, string> = {
   provider_unavailable: "This router provider is not available on this Control Tower.",
   ingestion_failed: "Inventory was collected but could not be stored. Try again shortly.",
   router_connectors_unavailable: "Router connectors are not available until the Control Tower database is upgraded.",
+  bridge_unavailable: "The Control Tower did not answer in time, so the result is unknown. Reload to check the connector.",
   csrf_failed: "The request could not be verified for this session. Reload the page and try again.",
   session_expired: "Your operator session expired. Sign in again.",
   authentication_required: "Sign in with an operator account.",

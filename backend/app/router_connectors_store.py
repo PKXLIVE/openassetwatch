@@ -55,6 +55,17 @@ class RouterConnectorError(Exception):
         self.detail = detail
 
 
+def _guarded(call: Callable[[], Any]) -> Any:
+    """Run one provider call; any failure other than a ProviderError becomes a fixed provider_error code."""
+
+    try:
+        return call()
+    except framework.ProviderError:
+        raise
+    except Exception:
+        raise framework.ProviderError("provider_error") from None
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -151,11 +162,11 @@ class RouterConnectorStore:
             VALUES (:c, :s, :e, :a, :d)"""),
                      dict(c=row["connector_id"], s=row["site_id"], e=event, a=actor[:160], d=detail))
 
-    def _locked(self, conn: Any, site_id: str, connector_id: str) -> Any:
+    def _locked(self, conn: Any, site_id: str, connector_id: str, *, lock: bool = True) -> Any:
         if not CONNECTOR_ID.fullmatch(connector_id or ""):
             raise RouterConnectorError(404, "connector_not_found", "router connector not found")
         row = conn.execute(text(f"SELECT {_COLUMNS} FROM router_connectors "
-                                "WHERE connector_id = :c AND site_id = :s FOR UPDATE"),
+                                "WHERE connector_id = :c AND site_id = :s" + (" FOR UPDATE" if lock else "")),
                            dict(c=connector_id, s=site_id)).mappings().one_or_none()
         if row is None:
             raise RouterConnectorError(404, "connector_not_found", "router connector not found")
@@ -205,12 +216,12 @@ class RouterConnectorStore:
 
     def get(self, site_id: str, connector_id: str) -> dict[str, Any]:
         with self._tx() as conn:
-            row = self._locked(conn, site_id, connector_id)
+            row = self._locked(conn, site_id, connector_id, lock=False)
         return _public(row)
 
     def latest_snapshot(self, site_id: str, connector_id: str) -> dict[str, Any] | None:
         with self._tx() as conn:
-            self._locked(conn, site_id, connector_id)
+            self._locked(conn, site_id, connector_id, lock=False)
             row = conn.execute(text("""
                 SELECT snapshot_id, collected_at, snapshot_sha256, device_count, node_count, canonical_collection_id,
                        snapshot
@@ -235,24 +246,27 @@ class RouterConnectorStore:
         provider = self._provider(provider_id)
         login = _valid_login(login)
         self._sealer()
+        expected: tuple[str, str | None] | None = None
         if connector_id is not None:
             with self._tx() as conn:
                 row = self._locked(conn, site_id, connector_id)
+                if row["status"] == "disconnected":
+                    raise RouterConnectorError(409, "connector_disconnected",
+                                               "this connector was disconnected; connect the router again")
                 if row["provider"] != provider_id:
                     raise RouterConnectorError(409, "provider_mismatch", "this connector uses a different provider")
+                expected = (row["status"], row["session_generation"])
         else:
             with self._tx() as conn:
-                count = conn.execute(text("SELECT count(*) FROM router_connectors WHERE site_id = :s "
-                                          "AND status <> 'disconnected'"), dict(s=site_id)).scalar_one()
-                if count >= MAX_CONNECTORS_PER_SITE:
-                    raise RouterConnectorError(409, "connector_limit", "this site already has the maximum number of router connectors")
+                self._check_capacity(conn, site_id)
         try:
-            provisional = provider.start_sign_in(login)
+            provisional = _guarded(lambda: provider.start_sign_in(login))
         except framework.ProviderError as exc:
             raise self._provider_failure(exc) from None
         now = self._clock()
         with self._tx() as conn:
             if connector_id is None:
+                self._check_capacity(conn, site_id)
                 connector_id = f"rtc_{secrets.token_hex(16)}"
                 ids = dict(connector_id=connector_id, site_id=site_id, provider=provider_id)
                 sealed, generation = self._sealed(provisional, ids)
@@ -268,6 +282,9 @@ class RouterConnectorStore:
                 self._event(conn, row, "sign_in_started", actor)
             else:
                 row = self._locked(conn, site_id, connector_id)
+                # A disconnect, reconnect or sign-in that committed while the provider answered always wins.
+                if (row["status"], row["session_generation"]) != expected:
+                    raise RouterConnectorError(409, "connector_changed", "this connector changed during sign-in; reload")
                 ids = dict(connector_id=connector_id, site_id=site_id, provider=provider_id)
                 sealed, generation = self._sealed(provisional, ids)
                 conn.execute(text("""
@@ -279,6 +296,23 @@ class RouterConnectorStore:
                                   exp=now + CHALLENGE_LIFETIME, now=now))
                 self._event(conn, row, "reconnect_started", actor)
             return _public(self._locked(conn, site_id, connector_id))
+
+    def _check_capacity(self, conn: Any, site_id: str) -> None:
+        """Serialize connector creation per site, erase expired sign-in requests and enforce the per-site limit."""
+
+        conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended('oaw.router-connectors.site:' || :s, 0))"),
+                     dict(s=site_id))
+        expired = conn.execute(text(f"""
+            UPDATE router_connectors SET status = 'disconnected', session_sealed = NULL, session_generation = NULL,
+                challenge_expires_at = NULL, updated_at = :now
+            WHERE site_id = :s AND status = 'verification_pending' AND challenge_expires_at <= :now
+            RETURNING {_COLUMNS}"""), dict(s=site_id, now=self._clock())).mappings().all()
+        for row in expired:
+            self._event(conn, row, "sign_in_expired", "router-connector-cleanup")
+        count = conn.execute(text("SELECT count(*) FROM router_connectors WHERE site_id = :s "
+                                  "AND status <> 'disconnected'"), dict(s=site_id)).scalar_one()
+        if count >= MAX_CONNECTORS_PER_SITE:
+            raise RouterConnectorError(409, "connector_limit", "this site already has the maximum number of router connectors")
 
     def verify(self, *, site_id: str, connector_id: str, code: Any, actor: str) -> dict[str, Any]:
         if type(code) is not str or not framework.CODE.fullmatch(code.strip()):
@@ -299,7 +333,7 @@ class RouterConnectorStore:
             provisional = self._open(row)
         provider = self._provider(row["provider"])
         try:
-            session = provider.complete_sign_in(provisional, code)
+            session = _guarded(lambda: provider.complete_sign_in(provisional, code))
         except framework.ProviderError as exc:
             with self._tx() as conn:
                 current = self._locked(conn, site_id, connector_id)
@@ -346,30 +380,35 @@ class RouterConnectorStore:
             self._event(conn, current, "reauthorization_required", actor, code)
 
     def networks(self, *, site_id: str, connector_id: str, actor: str) -> list[dict[str, str]]:
+        return self._networks(site_id=site_id, connector_id=connector_id, actor=actor)[0]
+
+    def _networks(self, *, site_id: str, connector_id: str, actor: str) -> tuple[list[dict[str, str]], str]:
         row, session = self._session_for(site_id, connector_id, {"network_selection", "active"})
+        provider = self._provider(row["provider"])
         try:
-            found = self._provider(row["provider"]).list_networks(session)
+            found = _guarded(lambda: provider.list_networks(session))
         except framework.ProviderError as exc:
             if exc.reauthorize:
                 self._reauthorize(row, actor, exc.code)
             raise self._provider_failure(exc) from None
         result = []
-        for network in found[:framework.MAX_NETWORKS]:
-            if framework.NETWORK_REF.fullmatch(network.network_ref or ""):
-                result.append({"network_ref": network.network_ref,
-                               "name": framework._label(network.name) or "Unnamed network"})
-        return result
+        for network in (found if type(found) is list else [])[:framework.MAX_NETWORKS]:
+            ref = getattr(network, "network_ref", None)
+            if type(ref) is str and framework.NETWORK_REF.fullmatch(ref):
+                result.append({"network_ref": ref,
+                               "name": framework._label(getattr(network, "name", None)) or "Unnamed network"})
+        return result, row["session_generation"]
 
     def select_network(self, *, site_id: str, connector_id: str, network_ref: Any, actor: str) -> dict[str, Any]:
         if type(network_ref) is not str or not framework.NETWORK_REF.fullmatch(network_ref):
             raise RouterConnectorError(400, "invalid_network", "select one of the listed networks")
-        available = {n["network_ref"]: n["name"]
-                     for n in self.networks(site_id=site_id, connector_id=connector_id, actor=actor)}
+        listed, generation = self._networks(site_id=site_id, connector_id=connector_id, actor=actor)
+        available = {n["network_ref"]: n["name"] for n in listed}
         if network_ref not in available:
             raise RouterConnectorError(404, "network_not_found", "that network is not available to this account")
         with self._tx() as conn:
             row = self._locked(conn, site_id, connector_id)
-            if row["status"] not in {"network_selection", "active"}:
+            if row["status"] not in {"network_selection", "active"} or row["session_generation"] != generation:
                 raise RouterConnectorError(409, "connector_changed", "this connector changed; reload")
             conn.execute(text("""
                 UPDATE router_connectors SET status = 'active', network_ref = :n, network_name = :name,
@@ -408,13 +447,25 @@ class RouterConnectorStore:
     def _claim(self, conn: Any, *, site_id: str, connector_id: str, manual: bool) -> Any:
         now = self._clock()
         row = conn.execute(text(f"""
-            UPDATE router_connectors SET last_attempt_at = :now, updated_at = :now
+            UPDATE router_connectors SET last_attempt_at = :now, collecting_until = :until, updated_at = :now
             WHERE connector_id = :c AND site_id = :s AND status = 'active'
               AND (last_attempt_at IS NULL OR last_attempt_at <= :spacing)
+              AND (collecting_until IS NULL OR collecting_until <= :now)
               {'' if manual else 'AND next_sync_at IS NOT NULL AND next_sync_at <= :now'}
-            RETURNING {_COLUMNS}"""), dict(c=connector_id, s=site_id, now=now,
+            RETURNING {_COLUMNS}"""), dict(c=connector_id, s=site_id, now=now, until=now + STALE_CLAIM,
                                          spacing=now - MIN_ATTEMPT_SPACING)).mappings().one_or_none()
         return row
+
+    def _collect_claimed(self, row: Any, *, actor: str) -> dict[str, Any]:
+        """Collect under a claim and always release it; a claim left by a stopped process expires (STALE_CLAIM)."""
+
+        try:
+            return self._collect(row, actor=actor)
+        finally:
+            with self._tx() as conn:
+                conn.execute(text("UPDATE router_connectors SET collecting_until = NULL "
+                                  "WHERE connector_id = :c AND last_attempt_at = :claimed"),
+                             dict(c=row["connector_id"], claimed=row["last_attempt_at"]))
 
     def sync_now(self, *, site_id: str, connector_id: str, actor: str) -> dict[str, Any]:
         with self._tx() as conn:
@@ -423,13 +474,20 @@ class RouterConnectorStore:
                 raise RouterConnectorError(409, "connector_not_active", "select a network before synchronizing")
             claimed = self._claim(conn, site_id=site_id, connector_id=connector_id, manual=True)
             if claimed is None:
-                raise RouterConnectorError(429, "sync_too_soon", "a synchronization ran within the last minute")
+                raise RouterConnectorError(429, "sync_too_soon",
+                                           "a synchronization is running or ran within the last minute")
             self._event(conn, row, "sync_requested", actor)
-        return self._collect(claimed, actor=actor)
+        return self._collect_claimed(claimed, actor=actor)
 
     def run_due(self, *, limit: int = 4) -> int:
-        """Collect every due connector once (scheduler entry point). Returns the number attempted."""
+        """Collect every due connector once (scheduler entry point). Returns the number attempted.
 
+        Without a usable sealing key nothing is claimed or changed: sessions are kept for when the key returns."""
+
+        try:
+            self._sealer()
+        except RouterConnectorError:
+            return 0
         with self._tx() as conn:
             due = conn.execute(text("""
                 SELECT connector_id, site_id FROM router_connectors
@@ -443,7 +501,7 @@ class RouterConnectorStore:
                 continue
             attempted += 1
             try:
-                self._collect(claimed, actor="router-connector-scheduler")
+                self._collect_claimed(claimed, actor="router-connector-scheduler")
             except RouterConnectorError:
                 pass  # Recorded on the connector by _collect.
         return attempted
@@ -464,12 +522,15 @@ class RouterConnectorStore:
     def _collect(self, row: Any, *, actor: str) -> dict[str, Any]:
         try:
             session = self._open(row)
-        except RouterConnectorError:
-            self._reauthorize(row, actor, "session_unreadable")
+        except RouterConnectorError as exc:
+            # Only a sealed value that fails authentication under the configured key ends the session. A missing
+            # key is a deployment fault: nothing is erased, and collection resumes once the key is back.
+            if exc.code == "session_unreadable":
+                self._reauthorize(row, actor, "session_unreadable")
             raise
-        provider = self._provider(row["provider"])
         try:
-            raw = provider.collect(session, row["network_ref"])
+            provider = self._registry_factory().get(row["provider"])
+            raw = _guarded(lambda: provider.collect(session, row["network_ref"]))
             snapshot = framework.validate_snapshot(raw, network_ref=row["network_ref"])
         except framework.ProviderError as exc:
             if exc.reauthorize:
@@ -498,7 +559,8 @@ class RouterConnectorStore:
         digest = hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
         with self._tx() as conn:
             current = self._locked(conn, row["site_id"], row["connector_id"])
-            if current["session_generation"] != row["session_generation"] or current["status"] != "active":
+            if (current["session_generation"] != row["session_generation"] or current["status"] != "active"
+                    or current["network_ref"] != row["network_ref"]):
                 raise RouterConnectorError(409, "connector_changed", "this connector changed during collection")
             conn.execute(text("""
                 INSERT INTO router_connector_snapshots (snapshot_id, connector_id, site_id, collected_at,
@@ -574,6 +636,10 @@ def router_envelope(*, row: Any, snapshot: dict[str, Any], snapshot_id: str, col
                        "router_role": "client", "router_device": device, "router_provenance": provenance})
     if not assets:
         return None
+    limitations = ["router-reported inventory is provider-reported and unvalidated"]
+    if len(assets) > 1000:
+        limitations.append(f"{len(assets) - 1000} router-reported records beyond the 1000-asset collection bound "
+                           "are kept only in the connector snapshot")
     assets = assets[:1000]
     canonical = [_asset_from_mapping(item, index=index) for index, item in enumerate(assets)]
     return _envelope(
@@ -593,7 +659,7 @@ def router_envelope(*, row: Any, snapshot: dict[str, Any], snapshot_id: str, col
         payload_digest=_digest({"assets": assets}),
         original_identifier=snapshot_id,
         assets=canonical,
-        limitations=("router-reported inventory is provider-reported and unvalidated",),
+        limitations=tuple(limitations),
         provenance={key: str(value) for key, value in provenance.items()},
         credential_id=row["session_generation"],
         bound_identity_id=row["connector_id"],

@@ -112,6 +112,14 @@ class SnapshotValidationTests(unittest.TestCase):
         self.assertEqual(len(snapshot["devices"]), 2)  # the repeated MAC is dropped
         self.assertEqual(snapshot["unsupported"], ["upnp-mappings"])
 
+    def test_odd_values_become_unknown_instead_of_failing_the_snapshot(self) -> None:
+        snapshot = framework.validate_snapshot({
+            "devices": [{"mac": "02:00:5e:10:00:30", "last_seen": "9999-12-31T23:59:59-01:00"}],
+            "unsupported": [["unhashable"], {"x": 1}, "upnp-mappings"],
+        }, network_ref="n1")
+        self.assertIsNone(snapshot["devices"][0]["last_seen"])
+        self.assertEqual(snapshot["unsupported"], ["upnp-mappings"])
+
     def test_oversized_collections_are_refused(self) -> None:
         with self.assertRaises(framework.ProviderError) as caught:
             framework.validate_snapshot({"devices": [{}] * (framework.MAX_DEVICES + 1)}, network_ref="n1")

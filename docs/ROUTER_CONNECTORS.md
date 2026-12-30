@@ -83,7 +83,10 @@ active --provider ends session--> reauthorization_required --reconnect--> verifi
 any --disconnect--> disconnected (session material erased)
 ```
 
-- A verification request expires after 10 minutes and allows 5 attempts.
+- A verification request expires after 10 minutes and allows 5 attempts. An
+  expired request is erased (and stops counting toward the limit of 4
+  connectors per site) the next time a connector is created in that site.
+- A disconnected connector cannot be reconnected; connect the router again.
 - Reconnecting keeps the selected network, and collection resumes after
   verification.
 - A provider call never runs inside a database transaction. Every state change
@@ -130,7 +133,9 @@ The scheduler runs only when a provider is enabled. Disable it with
   at least 5 minutes.
 - **Claim.** **Synchronize now** and the scheduler share one claim, so at most
   one collection per connector runs at a time and never more often than once a
-  minute.
+  minute. A claim left by a stopped process expires after 10 minutes.
+- **Missing key.** Without the sealing key the scheduler claims nothing and no
+  session is erased; collection resumes when the key is back.
 - **Backoff.** Failures back off exponentially from the interval, capped at 6
   hours.
 - **Session end.** If the provider ends the session, the connector moves to
@@ -175,6 +180,13 @@ The scheduler runs only when a provider is enabled. Disable it with
   status and limitations, and the UI shows them.
 - Router-reported facts are provider claims, not observations, and are labelled
   as such.
+- Correlation with passive-sensor assets works for untagged interfaces only.
+  The sensor names a VLAN-tagged interface `mac-<hex>-vlan-<id>`; the router
+  reports no VLAN, so router evidence for that device forms a separate asset.
+- A collection admits at most 1000 assets to canonical ingestion; records
+  beyond that remain in the connector snapshot and the collection says so.
+- Migration 0030 validates the widened canonical constraints while holding
+  their tables' locks; on a large deployment, apply it in a maintenance window.
 - Topology (which node a client attaches to) is reported only as a location
   label when the provider gives one.
 - The migration number `0030` is provisional; serial integration may renumber

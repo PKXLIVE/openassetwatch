@@ -34,7 +34,8 @@ function refuse(status: number, code?: string) {
   return Response.json({ detail: refusals[status] ?? refusals[400], ...(code ? { code } : {}) }, { status, headers: noStore });
 }
 function unavailable() {
-  return Response.json({ detail: "Router connectors are unavailable", code: "router_connectors_unavailable" }, { status: 502, headers: noStore });
+  // Not the backend's own code: this answer means the bridge got no usable reply (timeout, transport or parse failure).
+  return Response.json({ detail: "Router connectors did not answer", code: "bridge_unavailable" }, { status: 502, headers: noStore });
 }
 
 async function readLimited(stream: ReadableStream<Uint8Array> | null, limit: number) {

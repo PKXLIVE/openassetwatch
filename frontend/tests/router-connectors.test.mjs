@@ -75,6 +75,7 @@ test("entitlement, failures, link and entry route", () => {
   assert.equal(connectorEntitlement(sessionWith(["findings.read"]), "site-a"), "denied");
   assert.match(connectorFailure(400, { code: "verification_refused" }), /verification code was not accepted/);
   assert.match(connectorFailure(418, {}), /unavailable/);
+  assert.match(connectorFailure(502, { code: "bridge_unavailable" }), /result is unknown/);
   assert.equal(routerConnectorsHref("site-a"), "/router-connectors?site=site-a");
   assert.equal(operatorEntryTarget("/router-connectors", "?site=site-a"), "/router-connectors?site=site-a");
   assert.equal(operatorEntryTarget("/router-connectors/bridge", ""), "/");
@@ -97,7 +98,9 @@ test("GET forwards only the session and parses the reply for the requested site"
 
 test("GET refuses a reply for another site", async t => {
   t.mock.method(globalThis, "fetch", async () => Response.json({ site_id: "site-b", connectors: [connector("site-b")] }));
-  assert.equal((await GET(get("site_id=site-a"))).status, 502);
+  const reply = await GET(get("site_id=site-a"));
+  assert.equal(reply.status, 502);
+  assert.equal((await reply.json()).code, "bridge_unavailable");
 });
 
 test("POST forwards the rebuilt body with origin and CSRF, and keeps the refusal code", async t => {

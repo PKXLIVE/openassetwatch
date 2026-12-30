@@ -145,11 +145,11 @@ def _time(value: Any) -> str | None:
         return None
     try:
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-    except ValueError:
+        if parsed.tzinfo is None:
+            return None
+        return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _rows(value: Any, limit: int, code: str) -> list[dict[str, Any]]:
@@ -239,7 +239,7 @@ def validate_snapshot(raw: Any, *, network_ref: str) -> dict[str, Any]:
         "port_forwards": forwards,
         "reservations": reservations,
         "upnp_mappings": None,  # unknown unless a provider explicitly supports them (none do yet)
-        "unsupported": sorted({c for c in unsupported if c in CAPABILITIES}),
+        "unsupported": sorted({c for c in unsupported if type(c) is str and c in CAPABILITIES}),
     }
 
 
@@ -359,7 +359,13 @@ def registry() -> ProviderRegistry:
     global _REGISTRY
     with _REGISTRY_LOCK:
         if _REGISTRY is None:
-            _REGISTRY = build_registry()
+            try:
+                _REGISTRY = build_registry()
+            except Exception as exc:
+                import logging
+
+                logging.getLogger(__name__).error("router provider modules failed to load: %s", type(exc).__name__)
+                _REGISTRY = ProviderRegistry()
         return _REGISTRY
 
 

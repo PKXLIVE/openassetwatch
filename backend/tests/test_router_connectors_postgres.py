@@ -318,6 +318,67 @@ class RouterConnectorPostgresTests(unittest.TestCase):
                          ("active", 1, "provider_unreachable"))
         self.assertGreater(row["wait"], timedelta(minutes=10))
 
+    def test_missing_key_never_erases_active_sessions(self) -> None:
+        connector_id = self._connect()
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE router_connectors SET next_sync_at = NOW() - interval '1 second'"
+                                    " WHERE connector_id = :c"), dict(c=connector_id))
+        with patch.dict(os.environ, {KEY_FILE_ENV: str(Path(self.key_dir.name) / "absent")}):
+            RouterConnectorStore().run_due()
+            reply = self.admin.call("POST", f"/sites/site-a/router-connectors/{connector_id}/sync", {})
+            self.assertEqual((reply.status, reply.code), (503, "connector_key_unavailable"))
+        row = self._rows("SELECT status, session_sealed IS NOT NULL AS sealed FROM router_connectors WHERE connector_id = :c",
+                         c=connector_id)[0]
+        self.assertEqual((row["status"], row["sealed"]), ("active", True))
+
+    def test_disconnected_connector_cannot_be_reconnected_or_revived_by_a_racing_reconnect(self) -> None:
+        connector_id = self._connect()
+        store = RouterConnectorStore()
+        original = framework.SyntheticProvider.start_sign_in
+
+        def racing_start(provider_self, login):
+            # A disconnect commits while the reconnect waits on the provider.
+            store.disconnect(site_id="site-a", connector_id=connector_id, actor="other-operator")
+            return original(provider_self, login)
+
+        with patch.object(framework.SyntheticProvider, "start_sign_in", racing_start):
+            with self.assertRaises(Exception) as caught:
+                store.start(site_id="site-a", provider_id="synthetic-mesh", login=LOGIN, actor="admin",
+                            connector_id=connector_id)
+        self.assertEqual(getattr(caught.exception, "code", None), "connector_changed")
+        row = self._rows("SELECT status, session_sealed FROM router_connectors WHERE connector_id = :c", c=connector_id)[0]
+        self.assertEqual((row["status"], row["session_sealed"]), ("disconnected", None))
+        reply = self.admin.call("POST", f"/sites/site-a/router-connectors/{connector_id}/reconnect", {"login": LOGIN})
+        self.assertEqual((reply.status, reply.code), (409, "connector_disconnected"))
+
+    def test_expired_sign_in_requests_are_erased_and_do_not_count_toward_the_limit(self) -> None:
+        for _ in range(4):
+            reply = self.admin.call("POST", "/sites/site-a/router-connectors", {"provider": "synthetic-mesh", "login": LOGIN})
+            self.assertEqual(reply.status, 201)
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE router_connectors SET challenge_expires_at = NOW() - interval '1 second'"))
+        reply = self.admin.call("POST", "/sites/site-a/router-connectors", {"provider": "synthetic-mesh", "login": LOGIN})
+        self.assertEqual(reply.status, 201, reply.body)
+        expired = self._rows("SELECT status, session_sealed FROM router_connectors WHERE status = 'disconnected'")
+        self.assertEqual(len(expired), 4)
+        self.assertTrue(all(row["session_sealed"] is None for row in expired))
+
+    def test_a_running_collection_blocks_a_second_claim_until_it_expires(self) -> None:
+        connector_id = self._connect()
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE router_connectors SET last_attempt_at = NOW() - interval '5 minutes',"
+                                    " collecting_until = NOW() + interval '5 minutes' WHERE connector_id = :c"),
+                               dict(c=connector_id))
+        reply = self.admin.call("POST", f"/sites/site-a/router-connectors/{connector_id}/sync", {})
+        self.assertEqual((reply.status, reply.code), (429, "sync_too_soon"))
+        with self.engine.begin() as connection:
+            connection.execute(text("UPDATE router_connectors SET collecting_until = NOW() - interval '1 second'"
+                                    " WHERE connector_id = :c"), dict(c=connector_id))
+        reply = self.admin.call("POST", f"/sites/site-a/router-connectors/{connector_id}/sync", {})
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertIsNone(self._rows("SELECT collecting_until FROM router_connectors WHERE connector_id = :c",
+                                     c=connector_id)[0]["collecting_until"])
+
     def test_missing_key_fails_closed(self) -> None:
         with patch.dict(os.environ, {KEY_FILE_ENV: str(Path(self.key_dir.name) / "absent")}):
             reply = self.admin.call("POST", "/sites/site-a/router-connectors",

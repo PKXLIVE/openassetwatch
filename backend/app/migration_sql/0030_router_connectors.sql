@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS router_connectors (
     sync_interval_seconds INTEGER NOT NULL DEFAULT 900,
     next_sync_at TIMESTAMPTZ,
     last_attempt_at TIMESTAMPTZ,
+    collecting_until TIMESTAMPTZ,
     last_success_at TIMESTAMPTZ,
     last_error_code TEXT,
     consecutive_failures INTEGER NOT NULL DEFAULT 0,
