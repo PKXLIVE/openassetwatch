@@ -8,6 +8,7 @@ import { licensePolicyHref } from "../lib/license-policy";
 import { myWorkHref } from "../lib/my-work";
 import { suppressionReviewHref } from "../lib/suppression-review";
 import { webMonitoringHref } from "../lib/web-monitoring";
+import { routerConnectorsHref } from "../lib/router-connectors";
 import { sectionRoutes, sourceRetirementHref, workspaceHref, workspaceSections } from "../lib/workspaces";
 
 const sectionIcons: Record<string, string> = {
@@ -87,6 +88,10 @@ export function WorkspaceNavigation({ scope, view, active, findingTotal, classNa
             <Link href={licensePolicyHref(scope.site)} prefetch={false} title="License policy" onNavigate={onNavigate}>
               License policy
             </Link>
+          </li>}
+          {section.id === "inventory" && <li>
+            <Link href={routerConnectorsHref(scope.site)} prefetch={false} title="Router connectors (experimental)"
+              onNavigate={onNavigate}>Router connectors (experimental)</Link>
           </li>}
           {section.id === "exposure" && <li>
             <Link href={webMonitoringHref(scope.site)} prefetch={false} title="Web monitoring (experimental)"

@@ -665,6 +665,32 @@ def schema_contract(
                 f"{principal} = 'api-admin-token' OR "
                 f"{principal} ~ '^opr_[0-9a-f]{{32}}$' AND {label} = {principal}"
             ))
+    # 0030 widens exactly seven canonical-ingestion vocabulary constraints to admit the router connector.
+    if any(m.identifier == "0030_router_connectors" for m in migrations):
+        vocabulary = {
+            "source_type": (("endpoint-agent", "passive-sensor", "legacy-collector", "transitional"),
+                            ("endpoint-agent", "passive-sensor", "router-connector", "legacy-collector", "transitional")),
+            "adapter_type": (("endpoint-agent", "passive-sensor", "python-collector", "transitional-local"),
+                             ("endpoint-agent", "passive-sensor", "router-connector", "python-collector",
+                              "transitional-local")),
+            "source_authority": (("authenticated-endpoint", "authenticated-passive-sensor", "legacy-collector",
+                                  "untrusted-transitional"),
+                                 ("authenticated-endpoint", "authenticated-passive-sensor",
+                                  "authenticated-router-connector", "legacy-collector", "untrusted-transitional")),
+        }
+        for table, column in (
+            ("canonical_ingestion_sources", "source_type"),
+            ("canonical_ingestion_sources", "adapter_type"),
+            ("canonical_ingestion_sources", "source_authority"),
+            ("canonical_inventory_collections", "adapter_type"),
+            ("canonical_asset_authority", "adapter_type"),
+            ("canonical_asset_authority", "source_authority"),
+            ("ingestion_compatibility_events", "adapter_type"),
+        ):
+            old, new = vocabulary[column]
+            checks = check_constraints[table]
+            checks.remove(_normalize_sql_fragment(f"{column} IN ({', '.join(repr(v) for v in old)})"))
+            checks.add(_normalize_sql_fragment(f"{column} IN ({', '.join(repr(v) for v in new)})"))
     addable: set[tuple[str, str]] = set()
     for match in _ALTER_COLUMN_PATTERN.finditer(sql):
         table_name = match.group("table").lower()

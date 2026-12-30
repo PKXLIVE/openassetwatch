@@ -117,12 +117,13 @@ class CanonicalInventoryEnvelope(StrictModel):
     site_id: str = Field(..., min_length=1, max_length=128, pattern=r"^[A-Za-z0-9._-]+$")
     source_id: str = Field(..., pattern=r"^src_[0-9a-f]{32}$")
     source_identity: str = Field(..., min_length=1, max_length=160)
-    source_type: Literal["endpoint-agent", "passive-sensor", "legacy-collector", "transitional"]
-    adapter_type: Literal["endpoint-agent", "passive-sensor", "python-collector", "transitional-local"]
+    source_type: Literal["endpoint-agent", "passive-sensor", "router-connector", "legacy-collector", "transitional"]
+    adapter_type: Literal["endpoint-agent", "passive-sensor", "router-connector", "python-collector", "transitional-local"]
     authentication_class: Literal["bound-credential", "development-shared", "legacy-shared", "unauthenticated"]
     source_authority: Literal[
         "authenticated-endpoint",
         "authenticated-passive-sensor",
+        "authenticated-router-connector",
         "legacy-collector",
         "untrusted-transitional",
     ]
@@ -190,6 +191,9 @@ class CanonicalInventoryEnvelope(StrictModel):
         expected = {
             "authenticated-endpoint": ("endpoint-agent", "endpoint-agent", "bound-credential", 90, "canonical"),
             "authenticated-passive-sensor": ("passive-sensor", "passive-sensor", "bound-credential", 75, "canonical"),
+            # Router connector evidence is provider-reported (unvalidated) and ranks below direct passive
+            # observation, so a sensor-observed field is never replaced by a router claim.
+            "authenticated-router-connector": ("router-connector", "router-connector", "bound-credential", 70, "canonical"),
             "legacy-collector": ("legacy-collector", "python-collector", None, 25, "compatibility"),
             "untrusted-transitional": ("transitional", None, None, 10, "deprecated"),
         }[self.source_authority]
@@ -218,6 +222,7 @@ class CanonicalInventoryEnvelope(StrictModel):
         return self.source_authority in {
             "authenticated-endpoint",
             "authenticated-passive-sensor",
+            "authenticated-router-connector",
         }
 
     @property
@@ -247,11 +252,14 @@ class CanonicalInventoryEnvelope(StrictModel):
                 if self.source_authority == "authenticated-endpoint"
                 else "passive-network-sensor"
                 if self.source_authority == "authenticated-passive-sensor"
+                else "router-connector"
+                if self.source_authority == "authenticated-router-connector"
                 else "connector"
             ),
             "observation_source": {
                 "endpoint-agent": "endpoint-inventory",
                 "passive-sensor": "passive-network",
+                "router-connector": "router-connector",
                 "python-collector": "legacy-collector",
                 "transitional-local": "local-inventory",
             }[self.adapter_type],
@@ -271,7 +279,7 @@ class CanonicalInventoryEnvelope(StrictModel):
             "canonical_collection_id": self.canonical_collection_id,
             "collection_limitations": list(self.collection_limitations),
             "provenance": self.provenance,
-            "confidence": 0.9 if self.source_authority == "authenticated-endpoint" else 0.8 if self.source_authority == "authenticated-passive-sensor" else 0.35,
+            "confidence": 0.9 if self.source_authority == "authenticated-endpoint" else 0.8 if self.source_authority == "authenticated-passive-sensor" else 0.6 if self.source_authority == "authenticated-router-connector" else 0.35,
             "assets": assets,
         }
 
@@ -285,7 +293,7 @@ class CanonicalIngestionAcknowledgement(StrictModel):
     component_count: int = Field(..., ge=0, le=MAX_CANONICAL_COMPONENTS)
     evaluation_state: Literal["queued", "running", "completed", "retryable-failure", "not-required"]
     warnings: tuple[str, ...] = Field(default=(), max_length=MAX_WARNINGS)
-    adapter_type: Literal["endpoint-agent", "passive-sensor", "python-collector", "transitional-local"]
+    adapter_type: Literal["endpoint-agent", "passive-sensor", "router-connector", "python-collector", "transitional-local"]
     compatibility_status: Literal["canonical", "compatibility", "deprecated"]
     source_authority: str = Field(..., max_length=40)
     compatibility_collection_id: int = Field(..., ge=1)
@@ -767,6 +775,9 @@ def ingest(envelope: CanonicalInventoryEnvelope) -> CanonicalIngestionAcknowledg
         ),
         "authenticated-passive-sensor": (
             "passive observations do not prove endpoint ownership",
+        ),
+        "authenticated-router-connector": (
+            "router-reported inventory is provider-reported and unvalidated",
         ),
         "legacy-collector": (
             "legacy collector compatibility input is lower trust",

@@ -1448,6 +1448,7 @@ class ReadOnlyHubTools:
         if source_authority not in {
             "authenticated-endpoint",
             "authenticated-passive-sensor",
+            "authenticated-router-connector",
             "legacy-collector",
             "untrusted-transitional",
         }:
@@ -1456,6 +1457,7 @@ class ReadOnlyHubTools:
         if adapter_type not in {
             "endpoint-agent",
             "passive-sensor",
+            "router-connector",
             "python-collector",
             "transitional-local",
         }:

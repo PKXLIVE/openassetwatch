@@ -351,7 +351,7 @@ class MigrationTests(unittest.TestCase):
         from app.schema_migrations import discover_migrations
 
         migrations = discover_migrations()
-        self.assertEqual([item.version for item in migrations], list(range(1, 30)))
+        self.assertEqual([item.version for item in migrations], list(range(1, 31)))
         self.assertEqual(migrations[24].identifier, "0025_asset_ownership")
         self.assertEqual(migrations[23].identifier, "0024_my_work")
         self.assertEqual(migrations[25].identifier, "0026_suppression_review")
