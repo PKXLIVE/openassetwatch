@@ -73,11 +73,15 @@ class MigrationDiscoveryTests(unittest.TestCase):
     def test_packaged_baseline_is_ordered_checksummed_and_complete(self) -> None:
         migrations = discover_migrations()
 
-        self.assertEqual([item.version for item in migrations], list(range(1, 31)))
-        # Router connectors: provisional serial placement after 0029; serial integration may renumber it.
+        self.assertEqual([item.version for item in migrations], list(range(1, 32)))
+        # Router connectors 0030 is applied history on deployed databases; its name and bytes never change.
         self.assertEqual(migrations[29].name, "router_connectors")
         self.assertEqual(migrations[29].checksum,
             hashlib.sha256((MIGRATION_DIRECTORY / "0030_router_connectors.sql").read_bytes()).hexdigest())
+        # 0031 is the asset GUID migration (G1), allocated after the applied router connector 0030.
+        self.assertEqual(migrations[30].name, "asset_guid")
+        self.assertEqual(migrations[30].checksum,
+            hashlib.sha256((MIGRATION_DIRECTORY / "0031_asset_guid.sql").read_bytes()).hexdigest())
         # Provisional serial placement after 0027; the final number is fixed when this lane is released.
         self.assertEqual(migrations[27].name, "source_retirement")
         self.assertEqual(migrations[27].checksum,
@@ -210,6 +214,7 @@ class MigrationDiscoveryTests(unittest.TestCase):
         schema27 = schema_contract(migrations[:27])
         schema28 = schema_contract(migrations[:28])
         schema29 = schema_contract(migrations[:29])
+        schema30 = schema_contract(migrations[:30])
         self.assertEqual(set(schema20.columns) - set(schema19.columns), {"exclusion_events"})
         self.assertEqual(set(schema21.columns) - set(schema20.columns), {
             "asset_duplicate_candidates", "asset_identity_merges",
@@ -233,15 +238,21 @@ class MigrationDiscoveryTests(unittest.TestCase):
         self.assertEqual(set(schema29.columns) - set(schema28.columns), {
             "license_policy_revisions", "license_policy_evaluations", "license_policy_findings",
             "license_policy_finding_events"})
-        self.assertEqual(set(contract.columns) - set(schema29.columns),
+        self.assertEqual(set(schema30.columns) - set(schema29.columns),
                          {"router_connectors", "router_connector_events", "router_connector_snapshots"})
+        self.assertEqual(set(contract.columns) - set(schema30.columns), {"asset_guid_issuances", "asset_identity_aliases"})
         self.assertEqual(set(schema19.columns) - set(schema18.columns), {"nvd_supplemental_history"})
         for before, after in ((schema17, schema18), (schema18, schema19), (schema19, schema20), (schema20, schema21),
                               (schema21, schema22), (schema22, schema23), (schema23, schema24), (schema24, schema25),
                               (schema25, schema26), (schema26, schema27), (schema27, schema28), (schema28, schema29),
-                              (schema29, contract)):
+                              (schema29, schema30)):
             for table, columns in before.columns.items():
                 self.assertEqual(after.columns[table], columns, table)
+        # 0031 adds exactly one column to an existing table, the backfilled asset GUID; every other column is unchanged.
+        for table, columns in schema30.columns.items():
+            added = {name: column for name, column in contract.columns[table].items() if name not in columns}
+            self.assertEqual({name: contract.columns[table][name] for name in columns}, columns, table)
+            self.assertEqual(set(added), {"asset_guid"} if table == "control_tower_assets" else set(), table)
         self.assertIn("oaw_schema_migrations", contract.columns)
         self.assertIn("classification_evidence", contract.columns)
         self.assertIn("vulnerability_priority_factors", contract.columns)

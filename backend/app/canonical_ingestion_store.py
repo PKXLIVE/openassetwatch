@@ -9,6 +9,7 @@ from typing import Any, Iterator
 
 from sqlalchemy import text
 
+from . import asset_identity_store
 from . import database as db
 
 
@@ -946,6 +947,12 @@ def persist_canonical_inventory(*, envelope: Any) -> dict[str, Any]:
             for asset in normalized_assets
             if _persist_asset(connection, envelope=envelope, asset=asset)
         ]
+        # Every observed asset now has a row and a database-issued GUID. Its source key, names and addresses are
+        # recorded as site-bound aliases of this source, for authoritative and lower-trust observations alike;
+        # recording never creates, merges or re-keys an asset.
+        asset_identity_store.record_observation_aliases(
+            connection, envelope=envelope, assets=normalized_assets
+        )
         evaluation_state = "queued" if authoritative_assets else "not-required"
         connection.execute(
             text(

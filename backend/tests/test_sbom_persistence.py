@@ -23,13 +23,45 @@ if os.getenv("OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST") == "1":
     from tests import test_operator_access_postgres as access
 
     class SbomPostgres(unittest.TestCase):
-        setUp = access.OperatorAccessPostgresTests.setUp
         tearDown = access.OperatorAccessPostgresTests.tearDown
         _clock = access.OperatorAccessPostgresTests._clock
         browser = access.OperatorAccessPostgresTests.browser
         admin = access.OperatorAccessPostgresTests.admin
         create = access.OperatorAccessPostgresTests.create
         ready_operator = access.OperatorAccessPostgresTests.ready_operator
+
+        def setUp(self):
+            # The borrowed fixture declares a laboratory only for its own suite unless
+            # asked. This suite imports laboratory content, so it declares the
+            # database the fixture has just created for it, and no other.
+            access.OperatorAccessPostgresTests.setUp(self, synthetic_recovery=True)
+
+        def test_fixture_declares_only_its_created_database(self):
+            from app.advisory_store import laboratory_declared
+
+            with self.database_engine.connect() as c:
+                self.assertEqual(c.exec_driver_sql("SELECT current_database()").scalar_one(), self.database_name)
+                self.assertTrue(laboratory_declared(c))
+            with self.admin_engine.connect() as c:
+                self.assertFalse(laboratory_declared(c))
+
+        def test_unmarked_database_refuses_laboratory_import(self):
+            """Without the declaration the real direct import fails closed and writes nothing."""
+            from app.advisory_store import (LABORATORY_ISOLATED_CODE, DirectImportRefused, SqlAdvisoryStore,
+                                            laboratory_declared)
+
+            with self.admin_engine.connect() as c:
+                c.exec_driver_sql(f'ALTER DATABASE "{self.database_name}" RESET openassetwatch.isolation')
+            count = text("SELECT COUNT(*) FROM advisory_catalog_imports")
+            with self.database_engine.connect() as c:
+                self.assertFalse(laboratory_declared(c))
+                before = c.execute(count).scalar()
+            verified = self.signed_laboratory_catalog()[0]
+            with self.assertRaises(DirectImportRefused) as refused:
+                SqlAdvisoryStore().import_catalog(catalog=verified.catalog, checksum=verified.catalog_checksum)
+            self.assertEqual(refused.exception.code, LABORATORY_ISOLATED_CODE)
+            with self.database_engine.connect() as c:
+                self.assertEqual(c.execute(count).scalar(), before)
 
         def test_declaration_lifecycle(self):
             with self.database_engine.begin() as c:
@@ -78,15 +110,12 @@ if os.getenv("OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST") == "1":
                         c.execute(text("UPDATE sbom_declarations SET payload=:value"), {"value": bytes(size)})
                 self.assertEqual(error.exception.orig.pgcode, "23514")
 
-        def check_signed_correlation(self, viewer, read):
-            """Real verification, SQL matching and HTTP read. Supply only disposable feed state."""
+        def signed_laboratory_catalog(self):
+            """Really verified, disposable laboratory feed content for one test."""
             from datetime import datetime, timezone, timedelta
             from unittest.mock import patch
-            from app import main
             from app.advisory_bundle import verify_bundle
             from app.advisory_feed_registry import ReviewedFeedRegistry
-            from app.advisory_store import SqlAdvisoryStore
-            from app.advisory_sync_store import SqlAdvisorySyncStore
             from tests import test_advisory_feed_security as fixtures
 
             now = datetime.now(timezone.utc)
@@ -108,6 +137,16 @@ if os.getenv("OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST") == "1":
                                             template.keyring_document)
             retained = dict(manifest_bytes=manifest, signature_bytes=signature, payload_bytes=payload)
             verified = verify_bundle(**retained, source=source, registry=registry)
+            return verified, data, registry, retained, source_id
+
+        def check_signed_correlation(self, viewer, read):
+            """Real verification, SQL matching and HTTP read. Supply only disposable feed state."""
+            from unittest.mock import patch
+            from app import main
+            from app.advisory_store import SqlAdvisoryStore
+            from app.advisory_sync_store import SqlAdvisorySyncStore
+
+            verified, data, registry, retained, source_id = self.signed_laboratory_catalog()
             digest = verified.catalog_checksum
             retained["catalog_checksum"] = digest
             imported = SqlAdvisoryStore().import_catalog(catalog=verified.catalog, checksum=digest)

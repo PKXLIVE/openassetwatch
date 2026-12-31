@@ -784,9 +784,10 @@ class MigrationContract(unittest.TestCase):
         self.assertTrue(registered.read_bytes().startswith(
             b"-- Provisional lane-local migration 0026; the final number awaits central reconciliation.\n"))
         migrations = discover_migrations()
-        # Serially placed: the provisional license policy migration 0029 follows this lane's 0028.
+        # Serially placed: the provisional license policy migration 0029 follows this lane's 0028, then 0030 and 0031.
         self.assertEqual((migrations[27].version, migrations[27].name), (28, "source_retirement"))
-        self.assertEqual([m.version for m in migrations], list(range(1, 31)))
+        self.assertEqual((migrations[28].version, migrations[28].name), (29, "license_policy"))
+        self.assertEqual([m.version for m in migrations], list(range(1, 32)))
 
     def test_canonical_verifier_parses_the_migration_contract(self):
         from app.schema_migrations import _normalize_sql_fragment, discover_migrations, schema_contract

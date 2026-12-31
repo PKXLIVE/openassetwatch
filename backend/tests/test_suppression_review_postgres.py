@@ -1095,15 +1095,17 @@ class MountedProductTests(SuppressionReviewPostgresTests):
         from app.schema_migrations import MIGRATION_DIRECTORY, verify_database_schema
 
         ledger = self.rows("SELECT version, name, checksum FROM oaw_schema_migrations ORDER BY version")
-        self.assertEqual([entry["version"] for entry in ledger], list(range(1, 30)))
+        self.assertEqual([entry["version"] for entry in ledger], list(range(1, 32)))
         row = ledger[25]
         self.assertEqual((row["version"], row["name"]), (26, "suppression_review"))
         self.assertEqual(row["checksum"], hashlib.sha256((MIGRATION_DIRECTORY / MIGRATION).read_bytes()).hexdigest())
         self.assertEqual((ledger[26]["version"], ledger[26]["name"]), (27, "web_monitoring"))
         self.assertEqual((ledger[27]["version"], ledger[27]["name"]), (28, "source_retirement"))
         self.assertEqual((ledger[28]["version"], ledger[28]["name"]), (29, "license_policy"))
-        # Every declared table, index and check matches what PostgreSQL holds, through P's provisional 0029.
-        self.assertEqual(verify_database_schema(self.database_engine).current_version, 29)
+        self.assertEqual((ledger[29]["version"], ledger[29]["name"]), (30, "router_connectors"))
+        self.assertEqual((ledger[30]["version"], ledger[30]["name"]), (31, "asset_guid"))
+        # Every declared table, index and check matches what PostgreSQL holds, through the asset GUID migration 0031.
+        self.assertEqual(verify_database_schema(self.database_engine).current_version, 31)
 
     def test_authenticated_refusals_are_no_store_and_each_site_sees_only_its_own_subjects(self) -> None:
         from app import suppression_review_contracts as c

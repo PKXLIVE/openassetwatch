@@ -107,6 +107,14 @@ evidence, and caps the final set at 256. PostgreSQL performs the latest
 source/kind and per-asset bound before rows enter Python, so a noisy sensor
 cannot evict trusted endpoint evidence by simply supplying newer duplicates.
 
+Classification evidence stays keyed by site and asset ID. The opaque asset
+GUID and the namespaced alias provenance proposed with migration
+`0031_asset_guid` add a stable handle and per-source observation history.
+Neither replaces these keys, and neither is classification evidence. A shared
+hostname or address is never used to merge assets. See
+[Asset GUID and Site-Scoped Identity Resolution](ASSET_IDENTITY_GUID.md);
+its status is PROPOSED until the change is merged.
+
 Directness is server-derived. The authenticated observation-batch path may
 mark an `endpoint-collector` source direct after its request identity is
 validated. The transitional unauthenticated
