@@ -15,7 +15,7 @@ from typing import Any, Iterable, Literal
 from fastapi import BackgroundTasks, Body, Depends, Header, HTTPException, FastAPI, Path as ApiPath, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
@@ -30,6 +30,12 @@ from .ai_advisor import (
     ReadOnlyHubTools,
     provider_status,
     run_advisor,
+)
+from .ai_masking_api import (
+    MAX_PREVIEW_BODY_BYTES as AI_MASKING_PREVIEW_BODY_BYTES,
+    PREVIEW_PATH as AI_MASKING_PREVIEW_PATH,
+    build_ai_masking_router,
+    invalid_preview_request,
 )
 
 from .database import (
@@ -442,7 +448,15 @@ app = FastAPI(
 )
 app.add_exception_handler(OperatorAccessError, operator_access_error_response)
 # My Work paths answer invalid requests with a fixed, non-reflective 422; every other path keeps the default.
-app.add_exception_handler(RequestValidationError, request_validation_error_response)
+# The masking preview answers its own invalid requests with a fixed, non-reflective 422 as well. One handler is
+# kept per exception class, so the preview check wraps the handler above and every other path keeps it.
+async def _request_validation_error(request: Request, exc: Exception) -> Response:
+    if str(request.scope.get("path") or "") == AI_MASKING_PREVIEW_PATH:
+        return invalid_preview_request()
+    return await request_validation_error_response(request, exc)
+
+
+app.add_exception_handler(RequestValidationError, _request_validation_error)
 # Registered as plain routes so app.routes stays a flat list of routes.
 for _route in operator_access_router.routes:
     app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
@@ -613,6 +627,11 @@ class BoundedRequestBodyMiddleware:
                 ),
                 None,
             )
+        if path == AI_MASKING_PREVIEW_PATH:
+            # EXPERIMENTAL masking preview: marked at entry, so every answer on this exact path is no-store,
+            # including a malformed body or one refused below, and the body is bounded before it is read.
+            scope.setdefault("state", {})[PROTECTED_READ_STATE] = True
+            limit = AI_MASKING_PREVIEW_BODY_BYTES
         if limit is None:
             await self.app(scope, receive, send)
             return
@@ -4824,6 +4843,19 @@ def api_ai_advisor_query(
                        reason=f"run {response.run_id}")
     operator_site_done(context)
     return response
+
+
+# AI data masking preview (EXPERIMENTAL). The Advisor's own gate (advisor.query on one site) and site-scoped
+# evidence, with a capture-only provider in place of a model: nothing is sent anywhere and masking is not applied
+# to Advisor answers. Mounted flat; the route keeps its response contract and protected-request mark. The stores
+# are looked up per request, so the same builders as the Advisor query are used.
+for _route in build_ai_masking_router(
+    finding_store=lambda: _finding_store(),
+    site_tools=lambda *args, **kwargs: build_site_advisor_tools(*args, **kwargs),
+).routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      response_model=_route.response_model, status_code=_route.status_code,
+                      dependencies=list(_route.dependencies))
 
 
 @app.get("/api/v1/releases/agent", response_model=ReleaseStatusResponse)

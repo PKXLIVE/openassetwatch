@@ -584,6 +584,7 @@ and policy work.
 | `GET /api/v1/hub/sensors` | Read-only enrolled spoke identity and health summary. |
 | `GET /api/v1/ai/status` | AI provider/mode status without secrets or configured URL. |
 | `POST /api/v1/ai/advisor/query` | Read-only bounded AI Advisor query with typed evidence. |
+| `POST /api/v1/ai/masking/preview` | EXPERIMENTAL. Operator session, trusted origin and CSRF, `advisor.query` on exactly one site. Returns the masked question and Advisor context with placeholder counts; nothing is sent to a model, masking is not yet applied to Advisor runs, and responses are `no-store`. |
 
 ## Agent Configuration Direction
 

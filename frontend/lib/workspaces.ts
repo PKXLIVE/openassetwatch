@@ -3,6 +3,8 @@ import { collectorState, dashboardUrl, timestamp, type Scope } from "./dashboard
 import { myWorkEntry, myWorkPath } from "./my-work.ts";
 import { suppressionReviewEntry } from "./suppression-review.ts";
 
+import { aiMaskingEntry, aiMaskingPath } from "./ai-masking.ts";
+
 type Cell = string | number | boolean | null;
 export type WorkbenchField = { key: string; label: string; format?: "date" | "status"; detail?: true };
 type ReadSource = { source: string; envelope: string; idKey: string; titleKey?: string; paged?: true; site?: "row" | "required" | "query" };
@@ -193,6 +195,8 @@ export function sourceRetirementSite(params: URLSearchParams) {
 }
 
 export function operatorReturnPath(value: string) {
+  // EXPERIMENTAL AI data masking preview: admitted only as its bare path or its one canonical site link.
+  if (value.startsWith(aiMaskingPath)) return aiMaskingEntry(value);
   if (/[\\\u0000-\u0020\u007f]/.test(value)) return;
   // Suppression review is admitted only in its one canonical link form; its `site` is then checked against the
   // session's grants like every other protected route.

@@ -284,6 +284,7 @@ Current and planned backend endpoints include:
 | `GET /api/v1/hub/sensors` | Available | Read-only sensor/spoke health and freshness |
 | `GET /api/v1/ai/status` | Available | AI provider mode and availability without secrets |
 | `POST /api/v1/ai/advisor/query` | Available | Read-only evidence-backed AI Advisor query |
+| `POST /api/v1/ai/masking/preview` | Experimental | Preview of masked Advisor input for one site (`advisor.query`); sends nothing to a model and is not yet applied to Advisor runs |
 | `GET /api/v1/releases/agent` | Available | Agent release metadata placeholder |
 | `POST /api/v1/collectors/checkin` | Available | Legacy Python collector heartbeat/check-in |
 | `POST /api/v1/collectors/inventory` | Available | Lower-trust Python collector compatibility adapter |

@@ -25,3 +25,24 @@
 1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:466
 1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:470
 1fe453082f4eef609bfac6bc681b6cc3354afd1c:backend/tests/test_evaluation_recovery_postgres.py:generic-api-key:684
+
+# False positive: synthetic masking canaries in the AI data masking tests. Each value is fabricated
+# so the masker must detect and replace it (a fabricated 32-character token, an all-letters AWS
+# access-key-shaped placeholder, a JWT whose payload is {"sub":"synthetic"}, a truncated "synthetic" key stub and
+# synthetic-pw-N values). None is, or was derived from, a real credential.
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:aws-access-token:221
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:aws-access-token:227
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:generic-api-key:29
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:generic-api-key:386
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:generic-api-key:387
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:generic-api-key:395
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:generic-api-key:396
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:generic-api-key:543
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:generic-api-key:544
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:jwt:34
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking.py:private-key:31
+fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking_api.py:generic-api-key:50
+
+# False positive: the previous wording of the comment above quoted that AWS-shaped placeholder
+# literally; it is the same fabricated test value, not a credential.
+b78f2a87e8ecae58826d33a5004f7aa40e669270:.gitleaksignore:aws-access-token:30

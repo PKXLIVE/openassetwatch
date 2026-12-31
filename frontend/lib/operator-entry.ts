@@ -13,6 +13,8 @@ export function moduleLinks(site: string, session: OperatorSession): ModuleLink[
     { section: "inventory", label: "Duplicate review", href: "/asset-duplicates" + query },
     { section: "work", label: "Retest queue", href: "/remediation/retests" + query },
     { section: "work", label: "Remediation notifications", href: "/remediation/notifications" + query },
+    // EXPERIMENTAL: previews masked Advisor input for the site; offered only where the session holds advisor.query.
+    { section: "operations", label: "AI data masking preview (experimental)", href: "/ai-masking" + query },
   ].filter(link => authorizedOperatorTarget(link.href, session) === link.href);
 }
 
@@ -71,7 +73,8 @@ export function authorizedOperatorTarget(target: string, session: OperatorSessio
   if (sites.length > 1) return "/";
   if (sites.length && !session.administrator && !session.sites.some(site => site.site_id === sites[0])) return "/";
   const permission = url.pathname === "/asset-duplicates" ? "inventory.read"
-    : url.pathname === "/remediation/retests" || url.pathname === "/remediation/notifications" ? "work.read" : undefined;
+    : url.pathname === "/remediation/retests" || url.pathname === "/remediation/notifications" ? "work.read"
+    : url.pathname === "/ai-masking" ? "advisor.query" : undefined;
   if (permission && !session.administrator && !session.sites.some(site =>
     (!sites.length || site.site_id === sites[0]) && site.permissions.includes(permission))) return "/";
   return internal;
