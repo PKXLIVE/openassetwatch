@@ -26,6 +26,7 @@ import { OperatorReadFailure, OperatorSettings } from "./operator-settings";
 import { AdvisorLauncher } from "../advisor-launcher";
 import { AdvisorConfiguration } from "./advisor-configuration";
 import { AdvisorQuery } from "./advisor-query";
+import { WorkspaceValueFilters } from "../scoped-query-values/filter-completion";
 
 type Loaded = { key: string; result: ReturnType<typeof inventoryPage> | { error: number } };
 
@@ -285,9 +286,10 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
     <div className="workspace-controls">
       <label><span>{read.paged ? "Search this page" : "Search records"}</span>
         <input type="search" maxLength={160} value={query} onChange={event => updateSearch(event.currentTarget.value)} /></label>
-      {filterFields.map(({ key, label, values }) => <label key={key}><span>{label}</span>
+      {filterFields.map(({ key, label, values, text }) => <label key={key}><span>{label}</span>
         <select name={key} value={remoteFilters.get(key) ?? ""} onChange={event => selectFilter(key, event.currentTarget.value, read.source)}>
-          <option value="">Any</option>{values.map(value => <option key={value} value={value}>
+          <option value="">Any</option>{text ? remoteFilters.has(key) && <option value={remoteFilters.get(key) ?? ""}>{remoteFilters.get(key)}</option>
+          : values.map(value => <option key={value} value={value}>
           {value === "true" ? "Yes" : value === "false" ? "No" : value.replace(/[-_]/g, " ")}
         </option>)}</select></label>)}
       {status && <label><span>{status.label}</span><select value={visibleFilter} onChange={event => {
@@ -297,6 +299,8 @@ function WorkspaceRecords({ page, scope, baseHref, filterQuery, assetSelection }
       }}>
         <option value="">Any</option>{options.map(option => <option key={option} value={option}>{option.replaceAll("-", " ")}</option>)}
       </select></label>}
+      <WorkspaceValueFilters source={read.source} typed={filterFields} current={remoteFilters} site={site}
+        onSelect={(key, value) => selectFilter(key, value, read.source)} />
       {filterFields.length > 0 && <button className="shell-control workspace-button" type="button" onClick={copyView}>Copy view link</button>}
       <button className="shell-control workspace-button" type="button" onClick={() => { setRevision(revision + 1); resetSelection(); }}>Refresh</button>
       <button className="shell-control workspace-button" type="button" disabled={!query && !localStatus && !filterQuery && sort.field === "title" && sort.direction === "asc" && !offset}

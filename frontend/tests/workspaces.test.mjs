@@ -123,6 +123,70 @@ test("workspace asset delivery scopes records on the server and projects only di
   ] });
 });
 
+test("inventory typed filters: closed delivery states, exact bounded free text for platform, OS and source", () => {
+  const filters = filterControls.workspaceFilters("workspace-assets");
+  assert.deepEqual(filters.map(({ key, label, values, text }) => ({ key, label, values, text })), [
+    { key: "platform", label: "Platform", values: [], text: true },
+    { key: "os", label: "Operating system", values: [], text: true },
+    { key: "observation_source", label: "Observation source", values: [], text: true },
+    { key: "delivery_state", label: "Delivery state", values: ["live", "cached-retry"], text: undefined },
+  ]);
+  const query = input => filterControls.workspaceFilterQuery("workspace-assets", new URLSearchParams(input));
+  // Free text is kept exactly: no trimming or case folding, and LIKE metacharacters are plain text.
+  assert.equal(new URLSearchParams(query("os=%20Windows%2011&platform=LINUX&observation_source=50%25_off&delivery_state=cached-retry"))
+    .toString(), "platform=LINUX&os=+Windows+11&observation_source=50%25_off&delivery_state=cached-retry");
+  // Lengths count characters (code points) as the server does: 160 astral characters are 320 UTF-16 code units.
+  for (const longest of ["é".repeat(160), "𝔸".repeat(160)]) {
+    assert.equal(new URLSearchParams(query(new URLSearchParams({ os: longest }).toString())).get("os"), longest);
+  }
+  assert.equal(query(new URLSearchParams({ os: "𝔸".repeat(161) }).toString()), "");
+  // Out-of-bound, duplicated or control-character values, unknown delivery states and other keys are dropped.
+  for (const input of ["os=", `os=${"x".repeat(161)}`, "os=a%00", "os=a%7F", "os=a%C2%85", "os=a%0A", "os=a&os=b",
+    "delivery_state=queued", "delivery_state=LIVE", "site_id=north", "authorized_sites=north", "hostname=h"]) {
+    assert.equal(query(input), "", input);
+  }
+  // The shared acceptance rule the completion and the bridge apply.
+  const [platform, , , delivery] = filters;
+  assert.equal(filterControls.workspaceFilterAccepts(platform, "windows/amd64"), true);
+  assert.equal(filterControls.workspaceFilterAccepts(platform, "\ud800"), false);
+  assert.equal(filterControls.workspaceFilterAccepts(delivery, "live"), true);
+  assert.equal(filterControls.workspaceFilterAccepts(delivery, "windows/amd64"), false);
+  assert.deepEqual(filterControls.workspaceFilters("findings-list").map(({ text }) => text), [undefined, undefined]);
+});
+
+test("the inventory bridge forwards the selected site and typed filters upstream and nothing else", async (t) => {
+  const upstream = t.mock.method(globalThis, "fetch", async () => Response.json({ assets: [
+    { asset_key: "north:a", asset_id: "a", site_id: "north", hostname: "h", os: "Windows 11", observation_source: "x",
+      delivery_state: "live", metadata: { private: true } },
+    { asset_key: "south:b", asset_id: "b", site_id: "south", hostname: "other site" },
+  ] }));
+  const read = (query, cookie) => GET(new Request(`http://localhost/api/dashboard/workspace-assets?${query}`,
+    { headers: cookie ? { Cookie: cookie } : {} }), { params: Promise.resolve({ source: "workspace-assets" }) });
+  for (const query of ["delivery_state=queued", "os=a%00", `os=${"x".repeat(161)}`, "os=", "os=a&os=b", "site_id=south",
+    "authorized_sites=south", "sites=south", "offset=50", "hostname=h", "site=no%20such%20site"]) {
+    assert.equal((await read(query)).status, 400, query);
+  }
+  assert.equal(upstream.mock.callCount(), 0);
+
+  const response = await read("site=north&os=Windows%2011&platform=windows%2Famd64&observation_source=50%25_off&delivery_state=live",
+    "theme=dark; __Host-oaw_session=session-token; other=value");
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("Cache-Control"), "no-store");
+  const [url, init] = upstream.mock.calls[0].arguments;
+  assert.equal(url.pathname, "/api/v1/control-tower/assets");
+  assert.deepEqual([...url.searchParams].sort(), [["delivery_state", "live"], ["observation_source", "50%_off"],
+    ["os", "Windows 11"], ["platform", "windows/amd64"], ["site_id", "north"]]);
+  assert.equal(init.headers.get("Cookie"), "__Host-oaw_session=session-token");
+  // The projection is unchanged: only the listed display fields of the selected site's rows.
+  assert.deepEqual(await response.json(), { assets: [{ asset_key: "north:a", asset_id: "a", site_id: "north", hostname: "h" }] });
+
+  // All sites: no site filter is sent; the server's own grants decide the sites.
+  assert.equal((await read("os=Windows%2011")).status, 200);
+  assert.deepEqual([...upstream.mock.calls[1].arguments[0].searchParams], [["os", "Windows 11"]]);
+  assert.equal((await read("")).status, 200);
+  assert.equal(upstream.mock.calls[2].arguments[0].search, "");
+});
+
 test("metric results preserve zero and require the requested site and time window", () => {
   const start = "2026-11-29T00:00:00.000Z";
   const end = "2026-11-30T00:00:00.000Z";

@@ -295,6 +295,7 @@ from .vulnerability_service import (
 )
 from .vulnerability_store import SqlVulnerabilityStore
 from .kev_store import SqlKevStore
+from .scoped_query_values import parse_inventory_list_filters, router as scoped_query_values_router
 from .operator_access import OperatorAccessError
 from .operator_access_api import (
     PROTECTED_READ_STATE,
@@ -1915,7 +1916,12 @@ def api_control_tower_checkins(request: Request, limit: int = 25):
 def api_control_tower_assets(request: Request):
     try:
         with operator_read_sites(request, "inventory.read") as site_ids:
-            return {"assets": list_control_tower_assets(authorized_sites=site_ids)}
+            # Optional typed filters, read only after the session is proven: the value read's inventory allowlist,
+            # exact equality, each a further condition inside the gate's sites and the verified-site rule.
+            filters = dict(parse_inventory_list_filters(request.query_params.multi_items()))
+            site_id = filters.pop("site_id", None)
+            return {"assets": list_control_tower_assets(authorized_sites=site_ids, site_id=site_id,
+                                                        inventory_filters=filters)}
     except SQLAlchemyError as exc:
         raise HTTPException(status_code=500, detail="failed to load control tower assets") from exc
 
@@ -3273,6 +3279,14 @@ def api_finding_rules(
             "VLAN movement is deferred until normalized, durable VLAN history exists; display strings are not evidence.",
         ],
     }
+
+
+# Scoped value completion for the typed findings and inventory filters (EXPERIMENTAL). Mounted flat, so app.routes
+# stays a list of plain routes. The endpoint authorizes with the requested entity's read permission; the marker
+# makes every answer no-store, framework refusals included.
+for _route in scoped_query_values_router.routes:
+    app.add_api_route(_route.path, _route.endpoint, methods=sorted(_route.methods), name=_route.name,
+                      dependencies=[Depends(mark_protected_request), *_route.dependencies])
 
 
 @app.get("/api/v1/findings", response_model=FindingListResponse)

@@ -250,6 +250,15 @@ DELEGATING = {
     "/api/v1/vulnerabilities/assets/{asset_id}": "/api/v1/vulnerabilities",
 }
 
+# Reads whose permission depends on the entity the request names (EXPERIMENTAL scoped value completion). The read
+# checks its fixed allowlist, then enters operator_read_sites with that entity's permission and counts only in the
+# sites the gate yields. EntityScopedReadTests proves the gate, the permission of each entity and the refusals.
+ENTITY_SCOPED = {
+    "/api/v1/scoped-query-values": {"findings": "findings.read", "inventory": "inventory.read"},
+}
+# A field of each entity, so a request passes the allowlist and reaches the gate.
+ENTITY_SAMPLE_FIELD = {"findings": "severity", "inventory": "os"}
+
 # Public legacy dashboard metadata, kept public by the owner's decision.
 PUBLIC_LEGACY = {"/api/v1/releases/agent"}
 
@@ -708,7 +717,9 @@ class ReadMappingTests(unittest.TestCase):
         for index, kind in enumerate(kinds):
             for other in kinds[index + 1:]:
                 self.assertFalse(kind & other)
-        self.assertEqual(set(get_routes()), set().union(*kinds))
+        for kind in kinds:
+            self.assertFalse(kind & set(ENTITY_SCOPED))
+        self.assertEqual(set(get_routes()), set().union(*kinds, ENTITY_SCOPED))
 
     def test_each_read_uses_its_accepted_gate_and_permission(self) -> None:
         routes = get_routes()
@@ -1051,6 +1062,210 @@ class AdministratorReadGateTests(unittest.TestCase):
                 with operator_admin_read(operator_request(), "identity.manage"):
                     pass
         activity.assert_not_called()
+
+
+class EntityScopedReadTests(unittest.TestCase):
+    """Scoped value completion, read through the mounted application: one flat route, the requested entity's
+    permission at the real gate, refusals before any count, and no-store on every answer the gate marks."""
+
+    PATH = "/api/v1/scoped-query-values"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+
+    def target(self, entity: str) -> str:
+        return f"{self.PATH}?entity={entity}&field={ENTITY_SAMPLE_FIELD[entity]}"
+
+    def test_the_read_is_mounted_once_as_a_flat_route_with_its_module_endpoint(self) -> None:
+        from app import operator_access_api
+        from app import scoped_query_values as sqv
+
+        self.assertEqual(set(ENTITY_SCOPED), {self.PATH})
+        # Flat: every application entry is a plain route with a path, never an included router.
+        self.assertTrue(all(isinstance(getattr(route, "path", None), str) for route in main.app.routes))
+        mounted = [route for route in main.app.routes if getattr(route, "path", None) == self.PATH]
+        self.assertEqual(len(mounted), 1)
+        route = mounted[0]
+        self.assertIsInstance(route, APIRoute)
+        self.assertIs(route.endpoint, sqv.scoped_query_values)
+        self.assertEqual(route.methods, {"GET"})
+        self.assertEqual([(sorted(r.methods), r.path) for r in sqv.router.routes], [(["GET"], self.PATH)])
+        # Every response, framework refusals included, is marked for no-store before the endpoint runs.
+        self.assertIn(operator_access_api.mark_protected_request, [dependency.dependency for dependency in route.dependencies])
+
+    def test_the_endpoint_validates_then_enters_the_entity_permission_gate_and_answers_only_inside_it(self) -> None:
+        import ast
+        import textwrap
+
+        from app import operator_access_api
+        from app import scoped_query_values as sqv
+
+        function = ast.parse(textwrap.dedent(inspect.getsource(sqv.scoped_query_values))).body[0]
+        statements = [statement for statement in function.body
+                      if not (isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant))]
+        self.assertEqual([ast.unparse(statement) for statement in statements[:2]],
+                         ["mark_protected_request(request)", "query = parse_request(request.query_params.multi_items())"])
+        self.assertEqual(len(statements), 3)
+        gate = statements[2]
+        self.assertIsInstance(gate, ast.With)
+        self.assertEqual([ast.unparse(item) for item in gate.items],
+                         ["operator_read_sites(request, ENTITIES[query.entity].permission) as gate_sites"])
+        returns = [node for node in ast.walk(function) if isinstance(node, ast.Return)]
+        inside = {id(node) for statement in gate.body for node in ast.walk(statement)}
+        self.assertTrue(returns and all(id(node) in inside for node in returns), "every answer comes from the gate")
+        counted = [node for node in ast.walk(function) if isinstance(node, ast.Call) and ast.unparse(node.func) == "compute_values"]
+        self.assertEqual(len(counted), 1)
+        self.assertIn(id(counted[0]), inside)
+        self.assertEqual(ast.unparse(counted[0]), "compute_values(query, token=token, gate_sites=gate_sites)")
+        # The names resolve to the real gate and marker, and each entity names exactly its accepted permission.
+        self.assertIs(sqv.operator_read_sites, operator_access_api.operator_read_sites)
+        self.assertIs(sqv.mark_protected_request, operator_access_api.mark_protected_request)
+        self.assertEqual({name: entity.permission for name, entity in sqv.ENTITIES.items()}, ENTITY_SCOPED[self.PATH])
+
+    def test_each_entity_enters_the_real_gate_with_its_own_permission_and_counts_only_its_sites(self) -> None:
+        from app import scoped_query_values as sqv
+
+        real = sqv.operator_read_sites
+        entered: list[str] = []
+        counted: list[tuple[str, object]] = []
+
+        def recording(request: object, permission: str) -> object:
+            entered.append(permission)
+            return real(request, permission)
+
+        def compute(query: object, *, token: str, gate_sites: object) -> dict[str, object]:
+            counted.append((query.entity, gate_sites))
+            return sqv.counted_reply(query, [], matched_total=0)
+
+        for administrator, sites, expected in ((False, {"site-a": "viewer"}, ("site-a",)), (True, None, None)):
+            with operator_session(administrator=administrator, sites=sites), \
+                    patch.object(sqv, "operator_read_sites", recording), patch.object(sqv, "compute_values", compute):
+                for entity, permission in ENTITY_SCOPED[self.PATH].items():
+                    entered.clear()
+                    counted.clear()
+                    with self.subTest(entity=entity, administrator=administrator):
+                        status, headers, body = self.server.exchange("GET", self.target(entity), session=True)
+                        self.assertEqual(status, 200, body)
+                        self.assertEqual(headers["Cache-Control"], "no-store")
+                        self.assertEqual((body["entity"], body["field"]), (entity, ENTITY_SAMPLE_FIELD[entity]))
+                        self.assertEqual(entered, [permission])
+                        self.assertEqual(counted, [(entity, expected)])
+
+    def test_refusals_are_answered_before_any_count_and_never_cached(self) -> None:
+        from app import scoped_query_values as sqv
+
+        refused = unittest.mock.Mock(side_effect=AssertionError("a refused request reached the count"))
+        with operator_session(administrator=False, sites={"site-a": "viewer"}), \
+                patch.dict("os.environ", {"OPENASSETWATCH_ADMIN_TOKEN": TOKEN}), patch.object(sqv, "compute_values", refused):
+            for entity in ENTITY_SCOPED[self.PATH]:
+                for arguments, expected in (({"session": False}, (401, "authentication_required")),
+                                            ({"session": False, "token": TOKEN}, (401, "authentication_required")),
+                                            ({"session": True, "token": TOKEN}, (400, "ambiguous_principal"))):
+                    with self.subTest(entity=entity, **arguments):
+                        status, headers, body = self.server.exchange("GET", self.target(entity), **arguments)
+                        self.assertEqual((status, body.get("code")), expected)
+                        self.assertEqual(headers["Cache-Control"], "no-store")
+            # Requests outside the allowlist get fixed refusals; a filter of the other entity is not accepted.
+            for query, code in (("entity=operators&field=username", "unsupported_entity"),
+                                ("entity=findings&field=title", "unsupported_field"),
+                                ("entity=findings&field=severity&authorized_sites=site-b", "unsupported_parameter"),
+                                ("entity=inventory&field=os&severity=high", "unsupported_parameter"),
+                                ("entity=findings&field=os", "unsupported_field")):
+                with self.subTest(query=query):
+                    status, headers, body = self.server.exchange("GET", f"{self.PATH}?{query}", session=True)
+                    self.assertEqual((status, body.get("code")), (400, code))
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+        refused.assert_not_called()
+
+    def test_no_other_method_or_trailing_slash_alias_serves_the_read(self) -> None:
+        with operator_session():
+            for entity in ENTITY_SCOPED[self.PATH]:
+                target = self.target(entity)
+                for method in ("HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "POST"):
+                    with self.subTest(entity=entity, method=method):
+                        status, sent, body = self.server.exchange(method, target, session=True)
+                        self.assertEqual(status, 405, body)
+                        self.assertIsNone(sent["Cache-Control"])  # Answered before the endpoint; no data.
+                        self.assertEqual(body, None if method == "HEAD" else {"detail": "Method Not Allowed"})
+                base, _, query = target.partition("?")
+                with self.subTest(entity=entity, alias="trailing slash"):
+                    status, headers, body = self.server.exchange("GET", f"{base}/?{query}", session=True,
+                                                                 follow_redirects=False)
+                    self.assertEqual(status, 307, body)
+                    self.assertIsNone(headers["Cache-Control"])
+                    self.assertTrue(headers["location"].endswith(target), headers["location"])
+
+
+class InventoryListFilterRouteTests(unittest.TestCase):
+    """The inventory list's optional typed filters, through the real HTTP stack and the real gate: the session is
+    proven before any filter is read, the filters reach the list only as exact bound values next to the gate's own
+    sites, and every answer, refusals included, is no-store."""
+
+    PATH = "/api/v1/control-tower/assets"
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = cls.enterClassContext(LiveServer(main.app))
+
+    def test_the_route_keeps_its_site_gate_and_permission(self) -> None:
+        self.assertEqual(SITE_SCOPED[self.PATH], "inventory.read")
+        self.assertEqual(protection(get_routes()[self.PATH]), ("site", "inventory.read"))
+
+    def test_filters_reach_the_list_exactly_and_never_widen_the_gate_sites(self) -> None:
+        query = "platform=linux&os=Windows%2011&observation_source=local-inventory&delivery_state=live&site_id=site-b"
+        for administrator, sites, expected in ((False, {"site-a": "viewer"}, ("site-a",)), (True, None, None)):
+            listed = unittest.mock.Mock(return_value=[{"asset_key": "k", "asset_id": "a", "site_id": "site-a"}])
+            with self.subTest(administrator=administrator), operator_session(administrator=administrator, sites=sites), \
+                    patch("app.main.list_control_tower_assets", listed):
+                status, headers, body = self.server.exchange("GET", f"{self.PATH}?{query}", session=True)
+                self.assertEqual(status, 200, body)
+                self.assertEqual(headers["Cache-Control"], "no-store")
+                self.assertEqual(body, {"assets": listed.return_value})
+                # A foreign site_id is one more equality next to the gate's sites, never a replacement for them.
+                listed.assert_called_once_with(authorized_sites=expected, site_id="site-b", inventory_filters={
+                    "delivery_state": "live", "observation_source": "local-inventory", "os": "Windows 11",
+                    "platform": "linux"})
+
+    def test_no_parameter_keeps_the_unfiltered_list(self) -> None:
+        listed = unittest.mock.Mock(return_value=[])
+        with operator_session(administrator=False, sites={"site-a": "viewer"}), \
+                patch("app.main.list_control_tower_assets", listed):
+            status, headers, body = self.server.exchange("GET", self.PATH, session=True)
+        self.assertEqual((status, body, headers["Cache-Control"]), (200, {"assets": []}, "no-store"))
+        listed.assert_called_once_with(authorized_sites=("site-a",), site_id=None, inventory_filters={})
+
+    def test_an_anonymous_caller_is_refused_before_any_filter_is_read(self) -> None:
+        listed = unittest.mock.Mock(side_effect=AssertionError("an anonymous request reached the list"))
+        parse = unittest.mock.Mock(side_effect=AssertionError("an anonymous request reached the parser"))
+        with operator_session(), patch("app.main.list_control_tower_assets", listed), \
+                patch("app.main.parse_inventory_list_filters", parse, create=True):
+            for query in ("os=a", "authorized_sites=site-b", "os=a&os=b", "bogus=%00"):
+                with self.subTest(query=query):
+                    status, headers, body = self.server.exchange("GET", f"{self.PATH}?{query}", session=False)
+                    self.assertEqual((status, body.get("code")), (401, "authentication_required"))
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+        listed.assert_not_called()
+        parse.assert_not_called()
+
+    def test_refused_filters_never_reach_the_list(self) -> None:
+        listed = unittest.mock.Mock(side_effect=AssertionError("a refused request reached the list"))
+        with operator_session(administrator=False, sites={"site-a": "viewer"}), \
+                patch("app.main.list_control_tower_assets", listed):
+            for query, code in (("authorized_sites=site-b", "unsupported_parameter"),
+                                ("sites=site-b", "unsupported_parameter"),
+                                ("limit=5", "unsupported_parameter"),
+                                ("hostname=h", "unsupported_parameter"),
+                                ("os=a&os=b", "unsupported_parameter"),
+                                ("site_id=site-a&site_id=site-b", "unsupported_parameter"),
+                                ("os=", "invalid_filter"),
+                                ("platform=%7F", "invalid_filter"),
+                                ("os=" + "x" * 161, "invalid_filter")):
+                with self.subTest(query=query):
+                    status, headers, body = self.server.exchange("GET", f"{self.PATH}?{query}", session=True)
+                    self.assertEqual((status, body.get("code") if isinstance(body, dict) else body), (400, code))
+                    self.assertEqual(headers["Cache-Control"], "no-store")
+        listed.assert_not_called()
 
 
 if __name__ == "__main__":
