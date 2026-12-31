@@ -1166,6 +1166,15 @@ def _l_finding_id(label: str) -> str:
     return "fnd_" + hashlib.sha256(f"{L_BROWSER_SEED_CONTRACT} finding {label}".encode()).hexdigest()[:32]
 
 
+def _l_dedupe_key(label: str) -> str:
+    """The seeded finding's dedupe key: the 68-character ``fdk_`` + SHA-256 form the finding contract requires.
+
+    It hashes the same text as ``_l_finding_id``, so the product's ``finding_id_for_dedupe`` maps it back to the
+    seeded finding id, as it does for every finding the engine writes.
+    """
+    return "fdk_" + hashlib.sha256(f"{L_BROWSER_SEED_CONTRACT} finding {label}".encode()).hexdigest()
+
+
 L_BROWSER_UNKNOWN_FINDING = _l_finding_id("unknown")
 
 
@@ -1231,7 +1240,7 @@ def seed_l_browser_dataset(engine: Any, api: Any, *, administrator: str, adminis
                 VALUES (:f, :d, 'fixture-observation', 1, 'oaw.findings.v1', 'vulnerability', 'asset', :s, :a, :t,
                     'Synthetic L browser fixture observation', 'Synthetic fixture; no action', :sev, 0.9, 'active',
                     'fresh', now(), now(), now(), :run)
-            """), {"f": finding_id, "d": f"fdk_l_browser_{key}", "s": spec["site_id"], "a": spec["asset_id"],
+            """), {"f": finding_id, "d": _l_dedupe_key(key), "s": spec["site_id"], "a": spec["asset_id"],
                    "t": spec["title"], "sev": spec["severity"], "run": L_BROWSER_RUN})
             for ref, kind, source, summary in spec["evidence"]:
                 connection.execute(text("""
@@ -1955,12 +1964,37 @@ class SuppressionReviewBrowserSeedTests(unittest.TestCase):
         self.assertEqual(writes(), quiet)
         self.assertEqual(admin.call("GET", at(L_BROWSER_SITE, f"/{review}")).body["status"], "effective")
 
+        # The seeded findings satisfy the finding contract, so the product findings list answers for them.
+        listed = viewer.call("GET", "/findings")
+        self.assertEqual(listed.status, 200, listed.body)
+        self.assertIn(primary, {item["finding_id"] for item in listed.body["items"]})
+        self.assertTrue(all(len(item["dedupe_key"]) == 68 for item in listed.body["items"]))
+
         # A suppression review never changes findings, evidence, decisions, assets, remediation or verification.
         with pg.database_engine.connect() as connection:
             self.assertEqual(l_browser_baseline(connection), manifest["baseline"])
         for client in clients.values():
             self.assertEqual(client.call("POST", "/auth/logout").status, 204)
         self.assertEqual(rows("SELECT count(*) AS n FROM operator_sessions WHERE revoked_at IS NULL"), [{"n": 0}])
+
+
+class LBrowserSeedKeyTests(unittest.TestCase):
+    """Ungated: the browser seed writes finding keys in the shape the finding contract and the product require."""
+
+    def test_seeded_dedupe_keys_meet_the_finding_contract_and_map_to_the_seeded_finding_ids(self) -> None:
+        from app.finding_contracts import FindingResponse
+        from app.finding_store import finding_id_for_dedupe
+
+        field = FindingResponse.model_fields["dedupe_key"]
+        bounds = {type(item).__name__: item for item in field.metadata}
+        keys = {label: _l_dedupe_key(label) for label in L_BROWSER_FINDINGS}
+        self.assertEqual(len(set(keys.values())), len(keys))
+        for label, key in keys.items():
+            with self.subTest(label=label):
+                self.assertRegex(key, r"^fdk_[0-9a-f]{64}$")
+                self.assertEqual(len(key), bounds["MinLen"].min_length)
+                self.assertEqual(len(key), bounds["MaxLen"].max_length)
+                self.assertEqual(finding_id_for_dedupe(key), _l_finding_id(label))
 
 
 if __name__ == "__main__":
