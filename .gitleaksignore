@@ -46,3 +46,17 @@ fc86c64674f91fcb215184912584504ddc1b1e05:backend/tests/test_ai_masking_api.py:ge
 # False positive: the previous wording of the comment above quoted that AWS-shaped placeholder
 # literally; it is the same fabricated test value, not a credential.
 b78f2a87e8ecae58826d33a5004f7aa40e669270:.gitleaksignore:aws-access-token:30
+
+# False positive: the same synthetic masking canaries as above, at the squash-merge commit of #261.
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:aws-access-token:221
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:aws-access-token:227
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:generic-api-key:29
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:generic-api-key:386
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:generic-api-key:387
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:generic-api-key:395
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:generic-api-key:396
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:generic-api-key:543
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:generic-api-key:544
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:jwt:34
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking.py:private-key:31
+184f2b43273f1289517722e659cac7e83e3ed3b7:backend/tests/test_ai_masking_api.py:generic-api-key:50
