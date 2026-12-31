@@ -132,6 +132,66 @@ class ControlTowerTests(unittest.TestCase):
         self.assertEqual(assets[0]["os"], "windows")
         self.assertGreaterEqual(assets[0]["evidence_count"], 3)
 
+    def test_local_inventory_delivery_state_is_one_of_two_closed_values(self) -> None:
+        # The workbench offers delivery_state as a closed vocabulary; every stored asset passes this normalizer.
+        received_at = datetime.now(timezone.utc)
+        for requested, stored in (("live", "live"), ("cached-retry", "cached-retry"), (None, "live"), ("", "live"),
+                                  ("LIVE", "live"), ("queued", "live"), (" cached-retry ", "cached-retry"), (7, "live")):
+            payload = {"agent_id": "agent-1", "assets": [{"asset_id": "host"}]}
+            if requested is not None:
+                payload["delivery_state"] = requested
+            with self.subTest(requested=requested):
+                assets = normalize_local_inventory_assets(payload, site_id="site-local", received_at=received_at)
+                self.assertEqual(assets[0]["delivery_state"], stored)
+
+    def test_inventory_list_filters_are_fixed_columns_with_bound_exact_values(self) -> None:
+        from app import database
+
+        executed: list[tuple[str, dict]] = []
+        connection = Mock()
+
+        def execute(statement, params):
+            executed.append((str(statement), dict(params)))
+            result = Mock()
+            result.mappings.return_value.all.return_value = []
+            return result
+
+        connection.execute.side_effect = execute
+        engine = Mock()
+        engine.begin.return_value.__enter__ = Mock(return_value=connection)
+        engine.begin.return_value.__exit__ = Mock(return_value=False)
+        hostile = "x' OR '1'='1 --%_"
+        with patch.object(database, "ensure_database_schema"), patch.object(database, "get_engine", return_value=engine):
+            database.list_control_tower_assets(authorized_sites=("site-a",), site_id="site-a", inventory_filters={
+                "os": hostile, "platform": "linux", "observation_source": "local-inventory", "delivery_state": "live"})
+            database.list_control_tower_assets(authorized_sites=None)
+        (filtered_sql, filtered_params), (plain_sql, plain_params) = executed
+        for column in ("os", "platform", "observation_source", "delivery_state"):
+            self.assertEqual(filtered_sql.count(f"cta.{column} = :filter_{column}"), 1, column)
+            self.assertNotIn(f"cta.{column} = :filter_{column}", plain_sql)
+        self.assertNotIn(hostile, filtered_sql)
+        self.assertNotIn("LIKE", filtered_sql.upper())
+        self.assertEqual({key: filtered_params[key] for key in filtered_params if key.startswith("filter_")}, {
+            "filter_os": hostile, "filter_platform": "linux", "filter_observation_source": "local-inventory",
+            "filter_delivery_state": "live"})
+        self.assertEqual((filtered_params["site_id"], filtered_params["sites"]), ("site-a", ["site-a"]))
+        # Every filter narrows inside the verified-site scope; none is an alternative to it.
+        self.assertLess(filtered_sql.index("vsrc.site_id = cta.site_id"), filtered_sql.index("cta.os = :filter_os"))
+        for column in ("os", "platform", "observation_source", "delivery_state"):
+            self.assertNotIn(f"OR cta.{column}", filtered_sql)
+            self.assertNotIn(f":filter_{column} IS NULL", filtered_sql)
+        self.assertFalse(any(key.startswith("filter_") for key in plain_params))
+
+    def test_inventory_list_refuses_an_unknown_filter_column_before_any_sql(self) -> None:
+        from app import database
+
+        engine = Mock(side_effect=AssertionError("no statement may run"))
+        with patch.object(database, "ensure_database_schema"), patch.object(database, "get_engine", engine):
+            for name in ("hostname", "site_id", "cta.os", "os; DROP TABLE sites", "metadata_json"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    database.list_control_tower_assets(authorized_sites=None, inventory_filters={name: "x"})
+        engine.assert_not_called()
+
     def test_local_inventory_cannot_supply_hub_owned_risk_metadata(self) -> None:
         received_at = datetime.now(timezone.utc)
         payload = {

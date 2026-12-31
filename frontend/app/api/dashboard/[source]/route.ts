@@ -1,5 +1,5 @@
 import { maxWorkspaceOffset, workspaceLimit } from "../../../../lib/workspaces.ts";
-import { workspaceFilters } from "../../../../lib/workspace-filters.ts";
+import { workspaceFilterAccepts, workspaceFilters } from "../../../../lib/workspace-filters.ts";
 import { apiOrigin } from "../../../../lib/api-origin.ts";
 import { operatorSessionCookie } from "../../../../lib/operator-access.ts";
 
@@ -25,6 +25,7 @@ const workspaceSources: Record<string, WorkspaceSource> = {
   "evaluation-summary": { path: "/api/v1/vulnerabilities/evaluation-obligations", siteQuery: true, requiresSite: true },
   "workspace-assets": {
     path: "/api/v1/control-tower/assets",
+    siteQuery: true,
     projection: { key: "assets", fields: ["asset_key", "asset_id", "site_id", "hostname", "primary_ip", "platform", "last_seen_at"] },
   },
   "workspace-collectors": {
@@ -137,7 +138,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
       const filters = workspaceFilters(source);
       const baseKeys = workspace.paged ? ["site", "offset"] : workspace.projection || workspace.siteQuery ? ["site"] : [];
       if ([...query.keys()].length !== new Set(query.keys()).size
-        || [...query].some(([key, value]) => !baseKeys.includes(key) && !filters.some(filter => filter.key === key && filter.values.includes(value)))
+        || [...query].some(([key, value]) => !baseKeys.includes(key) && !filters.some(filter => filter.key === key && workspaceFilterAccepts(filter, value)))
         || (workspace.requiresSite && !site)
         || hasInvalidSite
         || !/^\d{1,5}$/.test(rawOffset) || offset > maxWorkspaceOffset || offset % workspaceLimit !== 0) {
@@ -148,10 +149,11 @@ export async function GET(request: Request, { params }: { params: Promise<{ sour
         if (site) upstreamUrl.searchParams.set("site_id", site);
         upstreamUrl.searchParams.set("limit", String(workspaceLimit));
         upstreamUrl.searchParams.set("offset", String(offset));
-        for (const { key } of filters) {
-          const value = query.get(key);
-          if (value !== null) upstreamUrl.searchParams.set(key, value);
-        }
+      }
+      // Only the source's own typed filters, validated above; the server applies them as exact equality.
+      for (const { key } of filters) {
+        const value = query.get(key);
+        if (value !== null) upstreamUrl.searchParams.set(key, value);
       }
     } else if (source === "active" || source === "acknowledged") {
       if (site) upstreamUrl.searchParams.set("site_id", site);

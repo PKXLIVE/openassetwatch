@@ -80,6 +80,58 @@ pins the list, so a new or moved read fails until it is reviewed.
       site. Administrators see every row.
   - Vulnerability reads return only the published match fields; internal
     enrichment is not sent.
+- **Entity-scoped read (EXPERIMENTAL):** `GET /api/v1/scoped-query-values`
+  suggests values, with counts, for a typed list filter. Its permission
+  depends on the entity the request names: `findings` needs `findings.read`
+  and `inventory` needs `inventory.read`. `test_protected_reads` pins this
+  mapping.
+  - The request is checked against fixed lists of entities, fields and
+    filters before the gate. A request outside them gets `400` with a refusal
+    code, even without a session. An allowed request without a session gets
+    `401`.
+  - Values are counted only in the sites the gate yields for that
+    permission, by the same rules as the matching list. Findings are counted
+    as `GET /api/v1/findings` lists them, admission rule included. Inventory
+    is counted as `GET /api/v1/control-tower/assets` lists it, so a site
+    reader counts only assets whose site the server proved. The operator's
+    grants are read again in the same database snapshot as the counts.
+  - A site outside the grants, or one that does not exist, is not a `404`
+    here. It answers like a site with no rows: `200`, no values and a
+    `matched_total` of `0`.
+  - Too many concurrent requests for one session or one server get
+    `429 query_values_busy` with `Retry-After`. A database failure gets `500`
+    with a fixed message and no internal detail.
+  - Every answer from this route carries `Cache-Control: no-store`, including
+    the `400` and `429` refusals and the database-failure `500`.
+  - In the workbench, the findings list offers these values for its severity
+    and status filters. Inventory > Assets offers them for platform,
+    operating system, observation source and delivery state.
+- **Inventory list filters (EXPERIMENTAL):** `GET /api/v1/control-tower/assets`
+  accepts optional `site_id`, `platform`, `os`, `observation_source` and
+  `delivery_state` filters. Each one must match a stored value exactly: case
+  matters and no pattern matching is done. A request without filters still
+  returns the whole authorized list.
+  - The route checks the session before it reads any filter, so a caller
+    without a session gets `401`. With a session, a parameter outside these
+    five, a repeated parameter, or a value that is empty, longer than 160
+    characters or contains control characters gets `400`, with
+    `unsupported_parameter` or `invalid_filter`. Those are the bounds the
+    value read applies to its filters. Every answer carries
+    `Cache-Control: no-store`.
+  - Each filter narrows the list further and never widens it. A site reader
+    still sees only granted sites and only assets whose site the server
+    proved. A `site_id` outside the grants returns an empty list.
+  - A count from the value read equals the length of this list with the same
+    filters. Values that are not set are never offered, but they stay in
+    `matched_total`, just as unfiltered assets stay in the list.
+  - Delivery state is chosen from `live` and `cached-retry`, the only values
+    inventory ingestion stores. Platform, operating system and observation
+    source are text from collectors, so the workbench sets them only to a
+    stored value the value read offered; typed text is never applied as a
+    filter by the workbench. A hand-edited or shared URL may still carry any
+    bounded printable value, which is bound as a parameter and matched exactly.
+    The value read can offer a stored value of up to 256 characters, but a
+    value longer than 160 characters cannot be chosen as a filter.
 - **Administrator reads:** endpoint-agent and sensor identity reads need
   `identity.manage`; policy reads need `policies.manage`.
 - **Held reads:** classifications, KEV, temporal signals, advisory feeds

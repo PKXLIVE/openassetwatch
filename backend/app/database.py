@@ -8,7 +8,7 @@ import os
 import re
 from datetime import datetime, timedelta
 from functools import lru_cache
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.engine import Engine
@@ -3009,19 +3009,29 @@ VERIFIED_ASSET_SITE = """EXISTS (
                       AND vsrc.site_id = cta.site_id)"""
 
 
+# Columns the inventory list may filter by exact equality. SQL identifiers come only from this tuple.
+INVENTORY_FILTER_COLUMNS = ("platform", "os", "observation_source", "delivery_state")
+
+
 def list_control_tower_assets(
     limit: int | None = None,
     *,
     site_id: str | None = None,
     authorized_sites: tuple[str, ...] | None = None,
     asset_ids: Sequence[str] | None = None,
+    inventory_filters: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
+    filters = dict(inventory_filters or {})
+    if any(name not in INVENTORY_FILTER_COLUMNS for name in filters):
+        raise ValueError("unsupported inventory filter")
     ensure_database_schema()
     bounded_asset_ids = list(dict.fromkeys(str(value) for value in (asset_ids or ())))[:500]
     if asset_ids is not None and not bounded_asset_ids:
         return []
     limit_clause = "\n        LIMIT :limit" if limit is not None else ""
     asset_filter = "\n            AND cta.asset_id IN :asset_ids" if asset_ids is not None else ""
+    asset_filter += "".join(f"\n            AND cta.{column} = :filter_{column}"
+                            for column in INVENTORY_FILTER_COLUMNS if column in filters)
     statement = text(
         """
         SELECT
@@ -3103,6 +3113,9 @@ def list_control_tower_assets(
         "site_id": site_id,
         "sites": list(authorized_sites) if authorized_sites is not None else None,
     }
+    for column in INVENTORY_FILTER_COLUMNS:
+        if column in filters:
+            params[f"filter_{column}"] = str(filters[column])
     if asset_ids is not None:
         statement = statement.bindparams(bindparam("asset_ids", expanding=True))
         params["asset_ids"] = bounded_asset_ids

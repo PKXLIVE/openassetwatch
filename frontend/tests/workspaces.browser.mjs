@@ -24,6 +24,16 @@ assert.ok(W_FLAGS.every(name => process.env[name] !== "1") || (!useFixtures && W
   && Object.keys(process.env).every(name => W_FLAGS.includes(name.toUpperCase())
     || !/^OAW_[A-Z0-9]+_(REAL_API|FIXTURE)$/i.test(name) || effectiveFlag(name) !== "1")),
   "Run a masking preview check alone: without the shared fixture flow, a real-API check, another lane fixture or the other masking check.");
+// Opt-in real-API acceptance of scoped filter value completion (EXPERIMENTAL), distinct from the default fixture mode.
+// It needs a disposable, laboratory-declared backend on loopback holding an unused l_browser_standalone_seed run of
+// backend/tests/test_suppression_review_postgres.py, refuses any other target before signing in, and intercepts
+// nothing. It runs alone: this guard runs before any seed is loaded and before any other check can start or exit.
+// Names are compared without letter case, because Windows reads a lower-case flag as the upper-case one.
+assert.ok(process.env.OAW_O_REAL_API === undefined || process.env.OAW_O_REAL_API === "1", "OAW_O_REAL_API is either unset or exactly 1.");
+const oRealApi = process.env.OAW_O_REAL_API === "1";
+assert.ok(!oRealApi || (!useFixtures && !Object.keys(process.env).some(name => name.toUpperCase() !== "OAW_O_REAL_API"
+  && /^OAW_[A-Z0-9]+_(REAL_API|FIXTURE)$/i.test(name) && process.env[name] === "1")),
+"Run the real-API scoped value completion check alone: never with fixtures or another real-API or fixture check.");
 // Opt-in real-API acceptance of site-scoped asset ownership (EXPERIMENTAL). It needs a disposable, laboratory-declared
 // backend on loopback seeded by f_browser_standalone_seed in backend/tests/test_asset_owner_postgres.py, intercepts
 // nothing, and refuses any other target before signing in. Only a completed run prints its PASS line.
@@ -91,6 +101,9 @@ let operatorFixtureExpired = false;
 let rejectNextFixtureLogin = false;
 let fixtureSessionRevoked = false;
 const bridgeCatalogRequests = [];
+const valueRequests = [];
+const assetQueries = [];
+let denyFixtureValues = false;
 let temporaryPassword = true;
 const initialFixturePassword = "fixture-password";
 const changedFixturePassword = "fixture-new-password";
@@ -1123,6 +1136,31 @@ async function startFixtureApi() {
       response.end(JSON.stringify(body));
       return;
     }
+    if (path === "/api/v1/scoped-query-values") {
+      // Value completion through the real values bridge: only parameters and header names are recorded.
+      valueRequests.push({
+        params: Object.fromEntries(searchParams),
+        cookieNames: (request.headers.cookie ?? "").split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+        extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-openassetwatch-csrf", "x-forwarded-for", "origin"]
+          .filter(name => Object.hasOwn(request.headers, name)),
+      });
+      const active = !operatorFixtureExpired && !fixtureSessionRevoked
+        && request.headers.cookie === "__Host-oaw_session=operator-fixture";
+      const field = searchParams.get("field");
+      const prefix = searchParams.get("prefix") ?? "";
+      const values = (field === "severity" ? [{ value: "high", count: 7 }, { value: "low", count: 2 }]
+        : field === "platform" ? [{ value: "Linux", count: 1 }]
+        : searchParams.get("entity") === "inventory" ? []
+        : [{ value: "active", count: 5 }, { value: "resolved", count: 1 }]).filter(item => item.value.startsWith(prefix));
+      const filters = Object.fromEntries([...searchParams].filter(([name]) => !["entity", "field", "prefix", "limit"].includes(name)));
+      const [status, body] = !active ? [401, { code: "authentication_required" }]
+        : denyFixtureValues ? [403, { code: "permission_denied" }]
+        : [200, { entity: searchParams.get("entity"), field, prefix, limit: Number(searchParams.get("limit")), filters, counted: true,
+          truncated: false, matched_total: values.reduce((sum, item) => sum + item.count, 0), values }];
+      response.writeHead(status, { "Content-Type": "application/json" });
+      response.end(JSON.stringify(body));
+      return;
+    }
     const sources = {
       "/ready": { status: "ready", service: "openassetwatch-control-tower", schema_state: "ready" },
       "/api/v1/sites": { sites: [{ site_id: site, name: "Fixture site" }, { site_id: secondSite, name: "Second fixture site" },
@@ -1142,6 +1180,11 @@ async function startFixtureApi() {
       }], total: 1 },
     };
     const denied = denyFixtureAssetRead && path === "/api/v1/control-tower/assets";
+    if (path === "/api/v1/control-tower/assets" && !denied) {
+      // The inventory list's typed filters arrive as exact equality, as the backend applies them.
+      assetQueries.push(Object.fromEntries(searchParams));
+      sources[path] = { assets: sources[path].assets.filter(asset => [...searchParams].every(([name, value]) => asset[name] === value)) };
+    }
     const fixture = !denied && request.method === "GET" && Object.hasOwn(sources, path) ? sources[path] : undefined;
     response.writeHead(fixture ? 200 : denied || path === "/api/v1/finding-work-items" ? 403 : 401, { "Content-Type": "application/json" });
     response.end(JSON.stringify(fixture ?? { detail: "Fixture denies protected reads" }));
@@ -1463,6 +1506,405 @@ function metricFixture(query) {
     metric_id: "work.verified", unit: "findings", status: "measured", status_reasons: [], total: { value: 0 },
     filters: { site_id: query.get("site") }, time_semantics: "window", time_range: { start: query.get("start"), end }, computed_at: end,
   };
+}
+
+// ----- opt-in real-API scoped value completion acceptance (OAW_O_REAL_API=1; EXPERIMENTAL) ------------------------
+// Reads an unused suppression review seed's manifest and private credentials: the reviewed synthetic dataset of two
+// sites with one high-severity finding each, a viewer granted site A only and the bootstrap administrator. Anything
+// but those synthetic sites on loopback is refused. Passwords are only typed into the sign-in form or sent to that
+// backend, never printed.
+async function loadOSeed() {
+  const { isAbsolute, relative } = await import("node:path");
+  const { stat } = await import("node:fs/promises");
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API value completion check never runs against fixtures.");
+  const port = Number(process.env.OAW_O_FRONTEND_PORT);
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535, "Set OAW_O_FRONTEND_PORT to the frontend port the seeded backend trusts.");
+  const repository = await realpath(fileURLToPath(new URL("../../", import.meta.url)));
+  const files = {};
+  for (const name of ["OAW_O_SEED_MANIFEST", "OAW_O_CREDENTIALS"]) {
+    const configured = process.env[name];
+    assert.ok(configured && isAbsolute(configured) && !/^(\\\\|\/\/)/.test(configured), `Set ${name} to the absolute local path the seed printed.`);
+    const resolved = await realpath(configured);
+    const inside = relative(repository, resolved);
+    assert.ok(inside.startsWith("..") || isAbsolute(inside), `${name} must stay outside the repository.`);
+    const info = await stat(resolved);
+    assert.ok(info.isFile(), `${name} must name a file.`);
+    if (process.platform !== "win32") assert.equal(info.mode & 0o077, 0, `${name} must be readable only by its owner.`);
+    files[name] = resolved;
+  }
+  assert.equal(dirname(files.OAW_O_SEED_MANIFEST), dirname(files.OAW_O_CREDENTIALS), "The manifest and credentials come from one seed run.");
+  const manifest = JSON.parse(await readFile(files.OAW_O_SEED_MANIFEST, "utf8"));
+  assert.equal(manifest.contract, "oaw.l-suppression-review-browser-seed.v1");
+  assert.equal(manifest.synthetic, true);
+  assert.deepEqual(manifest.sites, { primary: "l-browser-a", foreign: "l-browser-b" }, "Only the synthetic seeded sites are accepted.");
+  assert.equal(manifest.frontend_origin, `http://127.0.0.1:${port}`, "The seeded backend must trust exactly this frontend origin.");
+  const api = new URL(manifest.api_base);
+  assert.ok(api.protocol === "http:" && api.hostname === "127.0.0.1" && api.port !== "" && api.pathname === "/" && !api.search
+    && !api.hash && !api.username && !api.password && api.origin !== manifest.frontend_origin,
+  "The seeded backend must be an explicit loopback http origin; this check never targets a shared deployment.");
+  const finding = key => {
+    const { site_id: siteId, severity, status } = manifest.findings?.[key] ?? {};
+    return { siteId, severity, status };
+  };
+  assert.deepEqual(finding("primary"), { siteId: "l-browser-a", severity: "high", status: "active" }, "The seed holds one site A finding.");
+  assert.deepEqual(finding("foreign"), { siteId: "l-browser-b", severity: "high", status: "active" }, "The seed holds one site B finding.");
+  const viewer = manifest.operators?.viewer;
+  assert.ok(typeof viewer?.operator_id === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(viewer.operator_id), "The seed names the viewer.");
+  assert.deepEqual([viewer.username, viewer.site_id, viewer.role], ["l-viewer", "l-browser-a", "viewer"], "The viewer holds only a site A grant.");
+  assert.equal(manifest.operators.administrator?.administrator, true);
+  const credentials = JSON.parse(await readFile(files.OAW_O_CREDENTIALS, "utf8"));
+  assert.deepEqual(Object.keys(credentials).sort(), ["administrator", "foreign", "responder", "reviewer", "second_reviewer", "unentitled", "viewer"],
+    "The seed names exactly its accounts.");
+  for (const role of ["administrator", "viewer"]) {
+    assert.ok(credentials[role]?.username === manifest.operators[role].username && typeof credentials[role].password === "string"
+      && credentials[role].password.length > 0, `The seed names the ${role} account.`);
+  }
+  const account = role => ({ username: credentials[role].username, password: credentials[role].password });
+  return { api: api.origin, port, origin: manifest.frontend_origin, manifest, administrator: account("administrator"), viewer: account("viewer") };
+}
+
+// Opens the findings workspace of the production frontend as the seeded viewer against the seeded mounted backend;
+// nothing is intercepted. While the viewer's session and page stay open, the administrator changes the viewer's grants
+// and then revokes the viewer's sessions through the real API from this process. A7a: the next identical value request
+// is narrowed to the current grants. A7b: once the session guard detects the revocation, no value request starts and
+// nothing is painted. A7c: the delays are reported raw, with no threshold.
+async function runORealApi() {
+  const { api, port, origin, manifest, administrator, viewer } = await loadOSeed();
+  const primary = manifest.sites.primary;
+  const foreign = manifest.sites.foreign;
+  const viewerId = encodeURIComponent(manifest.operators.viewer.operator_id);
+  const sessionCookie = "__Host-oaw_session";
+  const valuesPath = "/scoped-query-values/values";
+  const valuesUrl = siteId => `${origin}${valuesPath}?${new URLSearchParams({ entity: "findings", field: "severity", limit: "10", site_id: siteId })}`;
+  const anonymous = await fetch(new URL("/api/v1/auth/session", api), { redirect: "error" });
+  await anonymous.body?.cancel();
+  assert.equal(anonymous.status, 401, "The seeded backend must be running and refuse a session read without a session.");
+  const tempRoot = await realpath(tmpdir());
+  const profile = await mkdtemp(join(tempRoot, "oaw-o-browser-"));
+  const started = performance.now();
+  const at = () => Math.round((performance.now() - started) * 10) / 10;
+  const failures = [];
+  const unexpected = [];
+  // Ordered browser network events of the value bridge and the session read, stamped on this runner's clock.
+  const log = [];
+  const viewports = [];
+  let intercepted = 0;
+  let chrome, next, ws;
+  // The administrator's own user agent: its cookies, its CSRF token and the frontend origin the backend trusts.
+  const jar = new Map();
+  let csrf;
+  const admin = async (method, path, body, token = csrf) => {
+    const headers = { Accept: "application/json", Origin: origin };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    if (jar.size) headers.Cookie = [...jar].map(([name, value]) => `${name}=${value}`).join("; ");
+    if (token) headers["X-OpenAssetWatch-CSRF"] = token;
+    const reply = await fetch(new URL(`/api/v1${path}`, api), { method, headers, redirect: "error",
+      body: body === undefined ? undefined : JSON.stringify(body) });
+    for (const line of reply.headers.getSetCookie()) {
+      const [pair] = line.split(";");
+      const name = pair.slice(0, pair.indexOf("=")).trim();
+      if (/;\s*max-age=0\b/i.test(line)) jar.delete(name);
+      else jar.set(name, pair.slice(pair.indexOf("=") + 1).trim().replace(/^"|"$/g, ""));
+    }
+    const text = await reply.text();
+    const parsed = text ? JSON.parse(text) : null;
+    if (typeof parsed?.csrf_token === "string") csrf = parsed.csrf_token;
+    return { status: reply.status, body: parsed };
+  };
+  const adminSignIn = async () => {
+    const challenge = await admin("GET", "/auth/login-challenge");
+    assert.equal(challenge.status, 200, "The seeded backend issues a login challenge.");
+    const signedIn = await admin("POST", "/auth/login", administrator, challenge.body.login_token);
+    assert.deepEqual([signedIn.status, signedIn.body?.administrator], [200, true], "The administrator signs in to the seeded backend.");
+  };
+  const viewerRevision = async () => {
+    const summary = await admin("GET", `/admin/operators/${viewerId}`);
+    assert.equal(summary.status, 200, "The administrator reads the viewer's account.");
+    return summary.body.revision;
+  };
+  const grant = async (siteId, role) => {
+    const reply = await admin("POST", `/admin/operators/${viewerId}/site-grants`, { expected_revision: await viewerRevision(), site_id: siteId, role });
+    assert.equal(reply.status, 200, `The administrator grants ${siteId}.`);
+  };
+  const revokeGrant = async siteId => {
+    const reply = await admin("POST", `/admin/operators/${viewerId}/site-grants/${encodeURIComponent(siteId)}/revoke`,
+      { expected_revision: await viewerRevision() });
+    assert.equal(reply.status, 200, `The administrator revokes ${siteId}.`);
+  };
+  const revokeSessions = async () => {
+    const reply = await admin("POST", `/admin/operators/${viewerId}/sessions/revoke`,
+      { reason: "Synthetic O browser check: sessions revoked while the workspace is open" });
+    assert.equal(reply.status, 204, "The administrator revokes the viewer's sessions.");
+  };
+  try {
+    const env = { ...process.env, OAW_API_ORIGIN: api };
+    delete env.OPENASSETWATCH_ADMIN_TOKEN;
+    next = spawn(process.execPath, [join(frontend, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "--port", String(port)],
+      { cwd: frontend, env, stdio: "ignore", windowsHide: true });
+    await waitFor(async () => {
+      if (next.exitCode !== null) throw new Error("Production frontend exited; is the port in use?");
+      try {
+        const reply = await fetch(origin + "/", { redirect: "manual" });
+        await reply.body?.cancel();
+        return reply.status < 500;
+      } catch { return false; }
+    }, "production frontend");
+    chrome = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking", "--disable-component-update",
+      "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
+    { stdio: "ignore", windowsHide: true });
+    const chromePort = await waitFor(async () => {
+      try { return Number((await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]); } catch { return false; }
+    }, "Chrome");
+    const target = (await (await fetch(`http://127.0.0.1:${chromePort}/json/list`)).json()).find(item => item.type === "page");
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await once(ws, "open");
+    let nextId = 0;
+    const pending = new Map();
+    ws.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(data);
+      if (message.id) {
+        const request = pending.get(message.id);
+        if (!request) return;
+        pending.delete(message.id);
+        if (message.error) request.reject(new Error(message.error.message));
+        else request.resolve(message.result);
+      } else if (message.method === "Fetch.requestPaused") {
+        intercepted += 1;
+      } else if (message.method === "Runtime.exceptionThrown"
+        || (message.method === "Runtime.consoleAPICalled" && message.params.type === "error")) {
+        failures.push(message.method);
+      } else if (message.method === "Network.requestWillBeSent") {
+        const { request } = message.params;
+        if (/^(https?|wss?):/.test(request.url) && !request.url.startsWith(origin + "/")) unexpected.push("request outside the frontend origin");
+        if (!request.url.startsWith(origin + "/")) return;
+        const { pathname } = new URL(request.url);
+        const approvedPost = request.method === "POST" && /^\/api\/operator\/(login|logout)$/.test(pathname);
+        if ((pathname.startsWith("/api/") || pathname.startsWith("/scoped-query-values/")) && ((request.method !== "GET" && !approvedPost)
+          || Object.keys(request.headers).some(name => /^(authorization|x-openassetwatch-.*token)$/i.test(name)))) {
+          unexpected.push(`${request.method} ${pathname}`);
+        }
+        if (pathname === valuesPath) log.push({ kind: "values-request", url: request.url, at: at() });
+      } else if (message.method === "Network.responseReceived") {
+        const { url, status, headers } = message.params.response;
+        if (!url.startsWith(origin + "/")) return;
+        const { pathname } = new URL(url);
+        const cache = Object.entries(headers).find(([name]) => name.toLowerCase() === "cache-control")?.[1] ?? "";
+        if (pathname === valuesPath) log.push({ kind: "values-answer", url, status, cache, at: at() });
+        else if (pathname === "/api/operator/session") log.push({ kind: "session", status, at: at() });
+      }
+    });
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async expression => {
+      const result = await call("Runtime.evaluate", { expression, returnByValue: true });
+      assert.ok(!result.exceptionDetails, "Browser expression failed.");
+      return result.result.value;
+    };
+    const inPage = async expression => {
+      const result = await call("Runtime.evaluate", { awaitPromise: true, returnByValue: true, expression });
+      assert.ok(!result.exceptionDetails, "Browser request failed.");
+      return result.result.value;
+    };
+    const key = async (name, code) => {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: name, code: name, windowsVirtualKeyCode: code, ...(name === "Enter" ? { text: "\r" } : {}) });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: name, code: name, windowsVirtualKeyCode: code });
+    };
+    const fill = async (selector, value) => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+      await evaluate(`(() => { const field = document.querySelector(${JSON.stringify(selector)}); field.focus(); field.select?.(); })()`);
+      await call("Input.insertText", { text: value });
+    };
+    const viewport = async width => {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 844, deviceScaleFactor: 1, mobile: false });
+      if (!viewports.includes(width)) viewports.push(width);
+    };
+    const navigateFresh = async url => {
+      await evaluate("window.__oawPreviousDocument = true");
+      await call("Page.navigate", { url });
+      await waitFor(() => evaluate("!window.__oawPreviousDocument && document.readyState !== 'loading'").catch(() => false), `fresh document for ${url}`);
+    };
+    const atEntry = () => evaluate('Boolean(document.querySelector("main.operator-entry"))');
+    const sessionView = () => inPage(`(async () => {
+      const response = await fetch("/api/operator/session", { cache: "no-store" });
+      const view = response.ok ? await response.json() : null;
+      return { status: response.status, operator: view?.account.operator_id, sites: view?.sites.map(grant => [grant.site_id, grant.role]).sort() };
+    })()`);
+    const cookieValue = async () => (await call("Network.getCookies", { urls: [origin + "/"] })).cookies
+      .find(cookie => cookie.name === sessionCookie)?.value;
+    // The page's own value bridge, called as the completion calls it: same origin, the session cookie only.
+    const bridgeRead = url => inPage(`(async () => {
+      const response = await fetch(${JSON.stringify(url)}, { cache: "no-store", credentials: "same-origin" });
+      return { status: response.status, cache: response.headers.get("Cache-Control") ?? "", body: await response.json().catch(() => null) };
+    })()`);
+    const counted = reply => [reply.status, reply.body?.values, reply.body?.matched_total];
+    const completion = ".workspace-controls .workspace-filter-completion";
+    const options = `document.querySelectorAll(${JSON.stringify(completion)})[0].querySelectorAll("[role=option]")`;
+    const offered = () => evaluate(`[...${options}].map(option => option.getAttribute("aria-label"))`);
+    const note = () => evaluate(`document.querySelectorAll(${JSON.stringify(completion)})[0].querySelector("p").textContent`);
+    const openFindings = async siteId => {
+      await navigateFresh(`${origin}/workspaces/findings?${new URLSearchParams({ site: siteId })}`);
+      await waitFor(() => evaluate(`document.querySelectorAll(${JSON.stringify(completion)}).length === 2`), `value completion for ${siteId}`);
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${completion} label`)})].map(label => label.textContent)`),
+        ["Find severity", "Find status"]);
+    };
+    // Opens "Find severity" as a user would and returns the browser's record of the answer to the request it started.
+    const openSeverity = async () => {
+      await evaluate("document.activeElement?.blur()");
+      const from = log.length;
+      await evaluate(`document.querySelectorAll(${JSON.stringify(`${completion} input`)})[0].focus()`);
+      return waitFor(() => log.slice(from).find(entry => entry.kind === "values-answer"), "severity value answer");
+    };
+    const offers = (labels, label) => waitFor(async () => JSON.stringify(await offered()) === JSON.stringify(labels), label);
+    const signalSessionChange = () => evaluate('new BroadcastChannel("openassetwatch.operator-session").postMessage("session-changed")');
+
+    for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
+    // Fetch interception is never enabled in this mode; a paused request would be counted and fail the check.
+    await call("Page.bringToFront");
+    await viewport(1280);
+
+    // 1. Without a session: only the sign-in entry, and the value bridge refuses.
+    await navigateFresh(`${origin}/workspaces/findings?${new URLSearchParams({ site: primary })}`);
+    await waitFor(atEntry, "sign-in entry for an anonymous workspace request");
+    assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(completion)}).length`), 0);
+    const refused = await bridgeRead(valuesUrl(primary));
+    assert.deepEqual([refused.status, refused.body?.code], [401, "authentication_required"], "An anonymous value read is refused.");
+    assert.match(refused.cache, /\bno-store\b/);
+
+    // 2. The viewer signs in through the entry form; the session holds only the site A viewer grant.
+    await fill('main.operator-entry input[name="username"]', viewer.username);
+    await fill('main.operator-entry input[name="password"]', viewer.password);
+    await evaluate('document.querySelector("main.operator-entry form button[type=submit]").focus()');
+    await key("Enter", 13);
+    await waitFor(async () => !await atEntry() && await evaluate('Boolean(document.querySelector(".account-control"))'), "viewer workspace after sign-in");
+    const signedIn = await sessionView();
+    assert.deepEqual([signedIn.status, signedIn.operator, signedIn.sites], [200, manifest.operators.viewer.operator_id, [[primary, "viewer"]]]);
+    const viewerCookie = await cookieValue();
+    assert.ok(viewerCookie, "The viewer holds a session cookie.");
+
+    // 3. Site A: completion asks only when opened, presents exactly the list's site and offers the seeded value.
+    let from = log.length;
+    await openFindings(primary);
+    await delay(500);
+    assert.deepEqual(log.slice(from).filter(entry => entry.kind === "values-request"), [], "Completion asks only when opened.");
+    let answer = await openSeverity();
+    assert.deepEqual([answer.url, answer.status], [valuesUrl(primary), 200], "The completion presents the list's site and nothing else.");
+    await offers(["high (1)"], "site A severity values");
+    await viewport(390);
+    assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Value completion fits a narrow viewport.");
+    await viewport(1280);
+    assert.deepEqual(counted(await bridgeRead(valuesUrl(foreign))), [200, [], 0], "An ungranted site counts nothing.");
+
+    // 4. The administrator grants site B; the viewer's session is unchanged and the site B list offers its value.
+    await adminSignIn();
+    await grant(foreign, "viewer");
+    assert.equal(await cookieValue(), viewerCookie, "The viewer's session cookie is unchanged by the grant.");
+    assert.deepEqual((await sessionView()).sites, [[primary, "viewer"], [foreign, "viewer"]]);
+    await openFindings(foreign);
+    answer = await openSeverity();
+    assert.deepEqual([answer.url, answer.status], [valuesUrl(foreign), 200]);
+    await offers(["high (1)"], "site B severity values after the grant");
+
+    // 5. A7a: the site B grant is revoked while the viewer's session and page stay open; the next identical request
+    // counts only what the current grants allow.
+    await evaluate("document.activeElement?.blur()");
+    await revokeGrant(foreign);
+    const grantRevokedAt = at();
+    answer = await openSeverity();
+    assert.deepEqual([answer.url, answer.status], [valuesUrl(foreign), 200], "The same request as before the revocation.");
+    const narrowedAt = answer.at;
+    await waitFor(async () => await note() === "No matching values in the sites you can read.", "narrowed site B values");
+    assert.equal(await evaluate(`${options}.length`), 0, "No value of the revoked site is offered.");
+    assert.deepEqual(counted(await bridgeRead(valuesUrl(foreign))), [200, [], 0], "The revoked site counts nothing.");
+    assert.deepEqual(counted(await bridgeRead(valuesUrl(primary))), [200, [{ value: "high", count: 1 }], 1], "Site A still counts.");
+    assert.equal(await cookieValue(), viewerCookie, "The viewer's session stayed the same throughout.");
+    assert.deepEqual(await sessionView(), { status: 200, operator: manifest.operators.viewer.operator_id, sites: [[primary, "viewer"]] });
+    // The page still carries the authority it was admitted with. The guard's next check sees the changed grant and
+    // reloads through the entry gate, which no longer admits site B, and no value request follows that check.
+    from = log.length;
+    await signalSessionChange();
+    await waitFor(() => evaluate('location.pathname === "/" && !new URL(location.href).searchParams.has("site")'
+      + ' && document.readyState !== "loading"').catch(() => false), "authorized Overview after the changed grant");
+    const grantCheck = log.findIndex((entry, index) => index >= from && entry.kind === "session");
+    assert.ok(grantCheck >= 0 && log[grantCheck].status === 200, "The guard read the still-active session.");
+    await delay(1000);
+    assert.deepEqual(log.slice(grantCheck + 1).filter(entry => entry.kind === "values-request"), [],
+      "No value request follows the guard's check of the changed grant.");
+
+    // 6. A7b and A7c: the viewer's sessions are revoked while site A's completion is open.
+    await openFindings(primary);
+    await openSeverity();
+    await offers(["high (1)"], "site A values before the session revocation");
+    assert.equal(await evaluate(`document.querySelector(${JSON.stringify(`${completion} input`)}).getAttribute("aria-expanded")`), "true");
+    from = log.length;
+    await revokeSessions();
+    const sessionRevokedAt = at();
+    const retired = await fetch(new URL("/api/v1/auth/session", api), { headers: { Cookie: `${sessionCookie}=${viewerCookie}` }, redirect: "error" });
+    await retired.body?.cancel();
+    assert.equal(retired.status, 401, "The revoked session no longer authenticates at the backend.");
+    // The product learns of a remote revocation at its next check (foreground, another tab's session change, or its
+    // timer); this run gives it the session-change signal another tab would send.
+    const signalledAt = at();
+    await signalSessionChange();
+    const firstSeen = await waitFor(async () => {
+      const state = await evaluate('document.documentElement.hasAttribute("data-operator-concealed") ? "concealed"'
+        + ' : document.querySelector("main.operator-entry") ? "entry" : ""').catch(() => "");
+      return state ? { state, at: at() } : false;
+    }, "concealment after the session revocation");
+    await waitFor(() => log.slice(from).some(entry => entry.kind === "session" && entry.status === 401), "the guard's session read");
+    const detected = log.findIndex((entry, index) => index >= from && entry.kind === "session" && entry.status === 401);
+    await waitFor(() => atEntry().catch(() => false), "sign-in entry after the session revocation");
+    const entryAt = at();
+    await delay(1500);
+    assert.deepEqual(log.slice(detected + 1).filter(entry => entry.kind === "values-request"), [],
+      "No value request starts once the revocation is detected.");
+    assert.equal(await evaluate('document.querySelectorAll("[role=option]").length'), 0, "No value is painted after the revocation.");
+    assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(completion)}).length`), 0);
+    assert.equal(await evaluate('Boolean(document.querySelector(".sidebar, .account-control, .workspace-site, .workspace-table"))'), false,
+      "Only the sign-in entry remains.");
+    const afterRevocation = log.slice(from).filter(entry => entry.kind === "values-request").map(entry => entry.at);
+
+    // 7. Every exchange was real and unstored, and the administrator signs out.
+    assert.equal((await admin("POST", "/auth/logout")).status, 204, "The administrator signs out.");
+    assert.equal(intercepted, 0, "No browser request was intercepted or fulfilled synthetically.");
+    assert.deepEqual(unexpected, []);
+    assert.deepEqual(failures, []);
+    const answers = log.filter(entry => entry.kind === "values-answer");
+    assert.deepEqual(answers.filter(entry => !/\bno-store\b/.test(entry.cache)), [], "Every value answer is no-store.");
+    assert.deepEqual([...new Set(answers.map(entry => entry.status))].sort(), [200, 401]);
+    const since = (end, start) => end === undefined ? null : Math.round((end - start) * 10) / 10;
+    const receipt = JSON.stringify({ result: "PASS", mode: "real-api", contract: manifest.contract, api, frontend: origin, sites: manifest.sites,
+      roles: ["viewer (browser)", "administrator (real API from the runner)"], viewports, intercepted,
+      valueAnswers: answers.length, sessionReads: log.filter(entry => entry.kind === "session").length,
+      a7a: "after the site B grant was revoked, the identical value request answered 200 with no values while the session stayed active",
+      a7b: "after the guard's session read detected the revoked session, no value request started and no value was painted",
+      // Raw delays on this runner's clock, in milliseconds after the administrator's revocation reply. No threshold.
+      a7cRawMs: { grantRevocationToNarrowedAnswer: since(narrowedAt, grantRevokedAt),
+        sessionRevocationToSignal: since(signalledAt, sessionRevokedAt),
+        sessionRevocationToFirstObservation: { state: firstSeen.state, ms: since(firstSeen.at, sessionRevokedAt) },
+        sessionRevocationToDetectingRead: since(log[detected].at, sessionRevokedAt),
+        sessionRevocationToEntry: since(entryAt, sessionRevokedAt),
+        sessionRevocationToLastValueRequest: since(afterRevocation.at(-1), sessionRevokedAt) },
+      notVerified: "detection without a signal (the guard's 60 s timer or returning to the foreground) and other browsers" });
+    await new Promise(resolve => process.stdout.write(receipt + "\n", resolve));
+  } finally {
+    if (jar.has(sessionCookie)) await admin("POST", "/auth/logout").catch(() => undefined);
+    ws?.close();
+    chrome?.kill();
+    next?.kill();
+    await delay(700);
+    const resolved = await realpath(profile);
+    assert.equal(dirname(resolved), tempRoot);
+    assert.ok(resolved.startsWith(join(tempRoot, "oaw-o-browser-")));
+    await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+  }
+}
+
+if (oRealApi) {
+  await runORealApi();
+  process.exit(0);
 }
 
 // ----- opt-in real-API license policy acceptance (OAW_P_REAL_API=1; EXPERIMENTAL) ----------------------------------
@@ -3334,6 +3776,52 @@ try {
       } finally {
         denyFixtureAssetRead = false;
       }
+
+      // Inventory typed filters: completion for each, and a chosen value filters the list on the server.
+      valueRequests.length = 0;
+      assetQueries.length = 0;
+      await call("Page.navigate", { url: inventory.href });
+      const completion = ".workspace-controls .workspace-filter-completion";
+      await waitFor(() => evaluate(`document.querySelectorAll(${JSON.stringify(completion)}).length === 4`), "inventory value completion");
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${completion} label`)})].map(label => label.textContent)`),
+        ["Find platform", "Find operating system", "Find observation source", "Find delivery state"]);
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll('.workspace-controls select[name="delivery_state"] option')].map(option => option.value)`),
+        ["", "live", "cached-retry"]);
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll('.workspace-controls select[name="platform"] option')].map(option => option.value)`),
+        [""], "A free-text filter offers no invented values.");
+      await waitFor(() => assetQueries.length > 0, "inventory list request");
+      assert.deepEqual(assetQueries.at(-1), { site_id: site }, "The list asks the server for the selected site only.");
+      assert.deepEqual(valueRequests, [], "Completion asks only when opened.");
+      await evaluate(`document.querySelectorAll(${JSON.stringify(`${completion} input`)})[0].focus()`);
+      const platformOptions = `document.querySelectorAll(${JSON.stringify(completion)})[0].querySelectorAll("[role=option]")`;
+      await waitFor(() => evaluate(`${platformOptions}.length === 1`), "platform values");
+      assert.deepEqual(await evaluate(`[...${platformOptions}].map(option => option.getAttribute("aria-label"))`), ["Linux (1)"]);
+      assert.deepEqual(valueRequests, [{ params: { entity: "inventory", field: "platform", limit: "10", site_id: site },
+        cookieNames: ["__Host-oaw_session"], extraHeaders: [] }], "The values bridge presents exactly the session cookie and the list's site.");
+      await key("ArrowDown", 40);
+      await key("Enter", 13);
+      await waitFor(() => assetQueries.at(-1)?.platform === "Linux", "platform selection request");
+      assert.deepEqual(assetQueries.at(-1), { site_id: site, platform: "Linux" });
+      assert.equal(new URL(await evaluate("location.href")).searchParams.get("platform"), "Linux");
+      assert.equal(await evaluate(`document.querySelector('.workspace-controls select[name="platform"]').value`), "Linux");
+      await waitFor(() => evaluate('document.querySelector(".workspace-record-link")?.textContent === "Fixture inventory asset"'),
+        "filtered inventory record");
+      // The other completions now count inside the chosen platform.
+      await evaluate(`document.querySelectorAll(${JSON.stringify(`${completion} input`)})[1].focus()`);
+      await waitFor(() => valueRequests.length === 2, "operating system values");
+      assert.deepEqual(valueRequests.at(-1).params, { entity: "inventory", field: "os", limit: "10", platform: "Linux", site_id: site });
+      // No stored value: nothing is offered and the box says so.
+      await waitFor(() => evaluate(`document.querySelectorAll(${JSON.stringify(completion)})[1].textContent
+        .includes("No matching values in the sites you can read.")`), "empty operating system values");
+      assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(completion)})[1].querySelectorAll("[role=option]").length`), 0);
+      assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Inventory completion should fit its viewport.");
+      await capture("inventory-value-completion", width);
+      // Any clears the free-text filter: the list asks again without it.
+      await evaluate(`(() => { const select = document.querySelector('.workspace-controls select[name="platform"]');
+        select.value = ""; select.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+      await waitFor(async () => assetQueries.at(-1)?.platform === undefined
+        && await evaluate('!new URL(location.href).searchParams.has("platform")'), "platform cleared");
+      assert.deepEqual(assetQueries.at(-1), { site_id: site });
     }
     await call("Page.navigate", { url: `${origin}/workspaces/insights?${new URLSearchParams({ site, tab: "reports" })}` });
     await activate(".workspace-draft summary");
@@ -3390,6 +3878,80 @@ try {
     await waitFor(() => fixtureQueries.at(-1)?.status === undefined && fixtureQueries.at(-1)?.offset === "0", "unfiltered reset request");
     await hasRecord("Browser fixture active 0");
     assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0" });
+    if (useFixtures) {
+      // Typed filter value completion: counts come from the values bridge, and a selection becomes canonical filter state.
+      valueRequests.length = 0;
+      const completion = ".workspace-controls .workspace-filter-completion";
+      const options = index => `document.querySelectorAll(${JSON.stringify(completion)})[${index}].querySelectorAll("[role=option]")`;
+      const openCompletion = index => evaluate(`document.querySelectorAll(${JSON.stringify(`${completion} input`)})[${index}].focus()`);
+      await waitFor(() => evaluate(`document.querySelectorAll(${JSON.stringify(completion)}).length === 2`), "value completion");
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${completion} label`)})].map(label => label.textContent)`),
+        ["Find severity", "Find status"]);
+      assert.equal(await evaluate(`document.querySelectorAll(${JSON.stringify(`${completion} [role=option]`)}).length`), 0);
+      assert.deepEqual(valueRequests, [], "Completion asks only when opened.");
+      await openCompletion(0);
+      await waitFor(() => evaluate(`${options(0)}.length === 2`), "severity values");
+      assert.deepEqual(await evaluate(`[...${options(0)}].map(option => option.getAttribute("aria-label"))`), ["high (7)", "low (2)"]);
+      assert.deepEqual(valueRequests, [{ params: { entity: "findings", field: "severity", limit: "10", site_id: site },
+        cookieNames: ["__Host-oaw_session"], extraHeaders: [] }], "The values bridge presents exactly the session cookie and the list's site.");
+      await key("ArrowDown", 40);
+      await key("Enter", 13);
+      await waitFor(() => fixtureQueries.at(-1)?.severity === "high", "severity selection request");
+      assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0", severity: "high" });
+      assert.equal(new URL(await evaluate("location.href")).searchParams.get("severity"), "high");
+      assert.equal(await evaluate(`document.querySelector('.workspace-controls select[name="severity"]').value`), "high");
+      // The status completion counts inside the selected severity.
+      await openCompletion(1);
+      await waitFor(() => evaluate(`${options(1)}.length === 2`), "status values");
+      assert.deepEqual(valueRequests.at(-1).params, { entity: "findings", field: "status", limit: "10", severity: "high", site_id: site });
+      assert.equal(await evaluate("document.documentElement.scrollWidth <= innerWidth"), true, "Value completion should fit its viewport.");
+      await capture("findings-value-completion", width);
+      // A refused value read offers nothing and says so.
+      denyFixtureValues = true;
+      await openCompletion(0);
+      await waitFor(() => evaluate(`document.querySelectorAll(${JSON.stringify(completion)})[0].textContent.includes("You cannot see values for this filter.")`),
+        "refused values");
+      assert.equal(await evaluate(`${options(0)}.length`), 0);
+      denyFixtureValues = false;
+      await activate(".workspace-controls button:last-child");
+      await waitFor(() => fixtureQueries.at(-1)?.severity === undefined && fixtureQueries.at(-1)?.offset === "0", "reset after completion");
+      assert.deepEqual(fixtureQueries.at(-1), { site, offset: "0" });
+      // A7b: once the session guard detects a revoked session, value completion starts no further request and paints
+      // nothing. The browser's own network log orders the guard's session read against every value request.
+      const seen = [];
+      const watch = ({ data }) => {
+        const message = JSON.parse(data);
+        const url = message.method === "Network.requestWillBeSent" ? message.params.request.url
+          : message.method === "Network.responseReceived" ? message.params.response.url : undefined;
+        if (!url?.startsWith(origin + "/")) return;
+        const { pathname } = new URL(url);
+        if (pathname === "/scoped-query-values/values" && message.method === "Network.requestWillBeSent") seen.push({ kind: "values" });
+        if (pathname === "/api/operator/session" && message.method === "Network.responseReceived") {
+          seen.push({ kind: "session", status: message.params.response.status });
+        }
+      };
+      ws.addEventListener("message", watch);
+      try {
+        await openCompletion(0);
+        // The box still holds the chosen "high" as its prefix; any painted value shows completion is open and answered.
+        await waitFor(() => evaluate(`${options(0)}.length > 0`), "severity values before the revocation");
+        const signalled = seen.length;
+        fixtureSessionRevoked = true;
+        await evaluate('new BroadcastChannel("openassetwatch.operator-session").postMessage("session-changed")');
+        await waitFor(() => seen.slice(signalled).some(entry => entry.kind === "session" && entry.status === 401), "the guard's session read");
+        await waitFor(() => evaluate('document.querySelector("main.operator-entry [role=status]")?.textContent'
+          + '.includes("Sign in to open the OpenAssetWatch workspace.") ?? false').catch(() => false), "revoked session entry after completion");
+        await delay(1000);
+        const detected = seen.findIndex((entry, index) => index >= signalled && entry.kind === "session" && entry.status === 401);
+        assert.deepEqual(seen.slice(detected + 1).filter(entry => entry.kind === "values"), [],
+          "No value request starts once the revocation is detected.");
+        assert.equal(await evaluate('document.querySelectorAll("[role=option]").length'), 0, "No value is painted after the revocation.");
+        await assertNoShell("after a revocation during value completion");
+      } finally {
+        ws.removeEventListener("message", watch);
+      }
+      await enterWorkspace("fixture-operator", fixturePassword);
+    }
 
     await call("Page.navigate", { url: `${origin}/workspaces/work?${new URLSearchParams({ site, tab: "verification" })}` });
     await hasRecord("Verification fixture");
