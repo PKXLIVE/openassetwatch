@@ -401,8 +401,11 @@ if os.getenv("OPENASSETWATCH_OPERATOR_ACCESS_POSTGRES_TEST") == "1":
             from app.schema_migrations import database_schema_status, discover_migrations
 
             status = database_schema_status(self.database_engine)
-            latest = discover_migrations()[-1]
-            self.assertEqual(latest.identifier, "0029_license_policy")
+            migrations = discover_migrations()
+            # The license policy migration keeps its identity; the asset GUID migration 0031 is the current head.
+            self.assertEqual((migrations[28].version, migrations[28].identifier), (29, "0029_license_policy"))
+            latest = migrations[-1]
+            self.assertEqual(latest.identifier, "0031_asset_guid")
             self.assertEqual((status.state, status.current_version, status.checksum_integrity, status.failure_code),
                              ("ready", latest.version, "verified", None))
 
