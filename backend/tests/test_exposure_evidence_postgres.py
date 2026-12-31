@@ -102,7 +102,7 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
     # ----------------------------------------------------------------- helpers
 
     def _migrate(self) -> None:
-        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 29)
+        self.assertEqual(migrate_database_schema(self.database_engine).current_version, 31)
         self._exec("INSERT INTO sites (site_id, name) VALUES ('site-a', 'Site A'), ('site-b', 'Site B')")
         self._asset("site-a", "asset-1")
         self._asset("site-b", "asset-1")
@@ -177,11 +177,19 @@ class ExposureEvidencePostgresTests(unittest.TestCase):
         self._asset("site-a", "asset-1")
         before = self._rows("SELECT * FROM control_tower_assets ORDER BY asset_key")
         upgraded = migrate_database_schema(self.database_engine, migrations=migrations)
-        self.assertEqual(upgraded.current_version, 29)
-        self.assertEqual(self._rows("SELECT * FROM control_tower_assets ORDER BY asset_key"), before)
+        self.assertEqual(upgraded.current_version, 31)
+        after = self._rows("SELECT * FROM control_tower_assets ORDER BY asset_key")
+        # Every predecessor field is unchanged; of 0030 and 0031, only 0031 adds a column here, the asset GUID.
+        self.assertEqual([{key: value for key, value in row.items() if key != "asset_guid"} for row in after], before)
+        guids = [row["asset_guid"] for row in after]
+        self.assertTrue(all(re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", guid)
+                            for guid in guids), guids)
+        self.assertEqual(len(set(guids)), len(before))
         for table in ("exposure_evidence_subjects", "exposure_evidence", "exposure_evidence_events"):
             self.assertEqual(self._rows(f"SELECT COUNT(*) AS n FROM {table}")[0]["n"], 0)
         self.assertEqual(migrate_database_schema(self.database_engine, migrations=migrations), upgraded)
+        # A replay neither reissues nor changes a GUID.
+        self.assertEqual(self._rows("SELECT * FROM control_tower_assets ORDER BY asset_key"), after)
 
     def test_two_sites_with_the_same_service_identifier_stay_separate(self) -> None:
         self._migrate()

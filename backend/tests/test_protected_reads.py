@@ -153,6 +153,9 @@ SITE_SCOPED = {
     "/api/v1/sites/{site_id}/asset-duplicates/merges": "inventory.read",
     "/api/v1/sites/{site_id}/asset-duplicates/merges/{merge_id}": "findings.read,inventory.read",
     "/api/v1/sites/{site_id}/asset-duplicates/{candidate_id}/preview": "findings.read,inventory.read",
+    # Asset GUID resolution: the existing site inventory read, through the same site read helper shape.
+    "/api/v1/sites/{site_id}/asset-identities": "inventory.read",
+    "/api/v1/sites/{site_id}/asset-identities/{asset_guid}": "inventory.read",
     "/api/v1/sites/{site_id}/remediation-notifications/settings": "work.read",
     "/api/v1/sites/{site_id}/remediation-notifications/events": "work.read",
     "/api/v1/sites/{site_id}/remediation-notifications/deliveries": "work.read",
@@ -293,6 +296,7 @@ SAMPLE_PATH = {
     "review_id": "srv_" + "b" * 32,
     "watch_id": "wmw_" + "0123456789abcdef" * 2,
     "connector_id": "rtc_" + "0123456789abcdef" * 2,
+    "asset_guid": "0f8fad5b-d9cb-469f-a165-70867728950e",
 }
 
 SAMPLE_QUERY = {
