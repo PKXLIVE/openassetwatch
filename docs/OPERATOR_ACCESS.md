@@ -100,7 +100,7 @@ pins the list, so a new or moved read fails until it is reviewed.
     `matched_total` of `0`.
   - Too many concurrent requests for one session or one server get
     `429 query_values_busy` with `Retry-After`. A database failure gets `500`
-    with no detail.
+    with a fixed message and no internal detail.
   - Every answer from this route carries `Cache-Control: no-store`, including
     the `400` and `429` refusals and the database-failure `500`.
   - In the workbench, the findings list offers these values for its severity
@@ -127,7 +127,9 @@ pins the list, so a new or moved read fails until it is reviewed.
   - Delivery state is chosen from `live` and `cached-retry`, the only values
     inventory ingestion stores. Platform, operating system and observation
     source are text from collectors, so the workbench sets them only to a
-    stored value the value read offered. Typed text never becomes a filter.
+    stored value the value read offered; typed text is never applied as a
+    filter by the workbench. A hand-edited or shared URL may still carry any
+    bounded printable value, which is bound as a parameter and matched exactly.
     The value read can offer a stored value of up to 256 characters, but a
     value longer than 160 characters cannot be chosen as a filter.
 - **Administrator reads:** endpoint-agent and sensor identity reads need
