@@ -13,6 +13,17 @@ import { fileURLToPath } from "node:url";
 const frontend = fileURLToPath(new URL("../", import.meta.url));
 const repository = fileURLToPath(new URL("../../", import.meta.url));
 const useFixtures = process.env.OAW_TEST_FIXTURE_API === "1";
+// The opt-in masking preview checks, fixture (OAW_W_FIXTURE=1) and real-API (OAW_W_REAL_API=1), each run alone. Their
+// flags are checked here, before any real-API seed is loaded or any other check runs and exits, so combining one with
+// another mode is refused, never skipped. Every check reads its flag by exact name, which ignores case on Windows, so
+// another check's flag is found here by that same read, whatever case it was set in; elsewhere case still matters.
+const W_FLAGS = ["OAW_W_FIXTURE", "OAW_W_REAL_API"];
+const effectiveFlag = name => process.env[name.toUpperCase()];
+for (const name of W_FLAGS) assert.ok(process.env[name] === undefined || process.env[name] === "1", `${name} is either unset or exactly 1.`);
+assert.ok(W_FLAGS.every(name => process.env[name] !== "1") || (!useFixtures && W_FLAGS.filter(name => process.env[name] === "1").length === 1
+  && Object.keys(process.env).every(name => W_FLAGS.includes(name.toUpperCase())
+    || !/^OAW_[A-Z0-9]+_(REAL_API|FIXTURE)$/i.test(name) || effectiveFlag(name) !== "1")),
+  "Run a masking preview check alone: without the shared fixture flow, a real-API check, another lane fixture or the other masking check.");
 // Opt-in real-API acceptance of site-scoped asset ownership (EXPERIMENTAL). It needs a disposable, laboratory-declared
 // backend on loopback seeded by f_browser_standalone_seed in backend/tests/test_asset_owner_postgres.py, intercepts
 // nothing, and refuses any other target before signing in. Only a completed run prints its PASS line.
@@ -1941,6 +1952,945 @@ async function runPRealApi() {
 
 if (pRealApi) {
   await runPRealApi();
+  process.exit(0);
+}
+
+// ----- opt-in AI data masking preview fixture acceptance (OAW_W_FIXTURE=1; EXPERIMENTAL) ------------------------------
+// Signs in through the real standalone entry and drives the masking preview page and its same-origin bridge against a
+// synthetic loopback API that mirrors the preview contract: advisor.query on exactly one site, origin and CSRF, a
+// strict policy, and a reply that is a preview only. Nothing reaches a model or a real backend, and this is not
+// real-API or real sign-in acceptance. It runs alone, with its own frontend, browser and fixture API, so no other
+// check changes. Any value other than unset or "1" is refused.
+assert.ok(process.env.OAW_W_FIXTURE === undefined || process.env.OAW_W_FIXTURE === "1", "OAW_W_FIXTURE is either unset or exactly 1.");
+const wFixture = process.env.OAW_W_FIXTURE === "1";
+const W_SITE = "w-site-a";
+const W_VIEW_SITE = "w-site-c";
+const W_FOREIGN = "w-site-b";
+const W_CSRF = "w-session-csrf-fixture";
+const W_PASSWORD = "w-fixture-password";
+// The backend's role permission sets: a viewer holds no advisor.query; a responder adds it.
+const W_VIEWER = ["decisions.read", "exposure.read", "findings.read", "importance.read", "inventory.read", "metrics.read",
+  "scope.read", "verification.read", "work.read"];
+const W_RESPONDER = [...W_VIEWER, "advisor.query", "findings.acknowledge", "work.update"].sort();
+const W_OPERATORS = {
+  responder: { id: `opr_${"7".repeat(32)}`, sites: { [W_SITE]: ["responder", W_RESPONDER], [W_VIEW_SITE]: ["viewer", W_VIEWER] } },
+  viewer: { id: `opr_${"8".repeat(32)}`, sites: { [W_SITE]: ["viewer", W_VIEWER] } },
+};
+// Synthetic evidence the fixture backend holds for the site. A raw value appears in a preview only when its class
+// is switched to readable; the secret never appears.
+const W_RAW = { host: "db01.w.example", ip: "10.20.30.40", term: "Project Falcon", secret: "sk-fixture-0000", site: "Fixture w-site-a" };
+const W_LIMITATIONS = ["Experimental: masking is previewed only and is not applied to Advisor answers yet.",
+  "Detection in free text is pattern based; an unusual name or a value inside encoded text can be missed."];
+const W_CLASSES = ["secrets", "email_addresses", "ip_addresses", "hardware_addresses", "hostnames", "usernames",
+  "asset_identifiers", "site_names", "operator_terms"];
+
+function wSession(username, state) {
+  const operator = W_OPERATORS[username];
+  const instant = seconds => new Date(Date.now() + seconds * 1000).toISOString();
+  const sites = Object.entries(operator.sites).map(([site_id, [role, permissions]]) => {
+    const withdrawn = state.withdrawn && username === "responder" && site_id === W_SITE;
+    return { site_id, name: `Fixture ${site_id}`, role: withdrawn ? "viewer" : role, permissions: withdrawn ? W_VIEWER : permissions };
+  });
+  return { account: { operator_id: operator.id, username, display_name: `Fixture ${username}`, must_change_password: false },
+    administrator: false, global_permissions: [], sites, csrf_token: W_CSRF, authenticated_at: state.authenticatedAt,
+    idle_expires_at: instant(1800), expires_at: instant(28800) };
+}
+
+// The preview the fixture prepares: each raw value of a masked class becomes a numbered placeholder in the backend's
+// token vocabulary. The placeholder mapping is never part of the reply.
+function wPreview(body, siteId) {
+  const masked = name => name === "secrets" || body.policy?.classes?.[name] !== false;
+  const terms = body.policy?.operator_terms ?? [];
+  const placeholders = [];
+  const counts = {};
+  const replacements = [];
+  const issue = (value, token, maskingClass, kind = null) => {
+    replacements.push([value, token]);
+    placeholders.push({ token, masking_class: maskingClass, kind });
+    counts[maskingClass] = (counts[maskingClass] ?? 0) + 1;
+  };
+  issue(W_RAW.secret, "SECRET_1", "secrets", "authorization");
+  if (masked("hostnames")) issue(W_RAW.host, "HOST_1", "hostnames");
+  if (masked("ip_addresses")) issue(W_RAW.ip, "IP_PRIV_1", "ip_addresses");
+  if (masked("site_names")) issue(W_RAW.site, "SITE_1", "site_names");
+  if (masked("operator_terms")) terms.forEach((term, index) => issue(term, `TERM_${index + 1}`, "operator_terms"));
+  const apply = text => replacements.reduce((value, [raw, token]) => value.split(raw).join(token), text);
+  const context = apply(JSON.stringify({ site: { site_id: siteId, name: W_RAW.site },
+    assets: [{ hostname: W_RAW.host, primary_ip: W_RAW.ip, owner: W_RAW.term, note: `authorization: ${W_RAW.secret}` }] }));
+  return { preview_version: "oaw.ai-masking.preview.v1", status: "experimental", site_id: siteId,
+    policy: { version: "oaw.ai-masking.policy.v1", classes: W_CLASSES.map(name => ({ masking_class: name, masked: masked(name),
+      locked: name === "secrets" })), operator_term_count: terms.length },
+    question: apply(body.question), context, context_chars: context.length, provider_context_limit: 24000,
+    within_provider_limit: true, placeholders, class_counts: counts, tools_used: ["site_summary", "list_assets"],
+    sent_to_model: false, mapping_retained: false, applied_to_advisor_runs: false, limitations: W_LIMITATIONS };
+}
+
+async function startWFixtureApi(state, origin) {
+  const server = createServer((request, response) => {
+    void (async () => {
+      const { pathname: path } = new URL(request.url, "http://127.0.0.1");
+      const reply = (status, body, headers = {}) => {
+        response.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers });
+        response.end(body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body));
+      };
+      const raw = Buffer.concat(await Array.fromAsync(request)).toString();
+      let body;
+      try { body = raw ? JSON.parse(raw) : undefined; } catch { body = null; }
+      const cookie = request.headers.cookie ?? "";
+      const username = /^__Host-oaw_session=w-([a-z]+)$/.exec(cookie)?.[1];
+      const known = Object.hasOwn(W_OPERATORS, username ?? "");
+      const active = known && !state.revoked;
+      // Only names, header presence, body keys and the masking request body are recorded; no session value is kept.
+      state.requests.push({ method: request.method, path,
+        cookieNames: cookie.split(";").map(part => part.trim().split("=")[0]).filter(Boolean),
+        extraHeaders: ["authorization", "x-openassetwatch-admin-token", "x-forwarded-for"].filter(name => Object.hasOwn(request.headers, name)),
+        csrf: request.headers["x-openassetwatch-csrf"] === W_CSRF, origin: request.headers.origin === origin,
+        bodyKeys: body && typeof body === "object" ? Object.keys(body).sort() : [],
+        body: path === "/api/v1/ai/masking/preview" ? body ?? null : null });
+      if (request.headers["x-openassetwatch-admin-token"] || request.headers.authorization) return reply(400, { code: "ambiguous_principal" });
+      if (path === "/api/v1/auth/session") {
+        return active ? reply(200, wSession(username, state))
+          : reply(401, { code: known && state.revoked ? "session_expired" : "authentication_required" });
+      }
+      if (path === "/api/v1/auth/login-challenge") {
+        return reply(200, { login_token: "w-challenge-csrf", expires_at: new Date(Date.now() + 60_000).toISOString() },
+          { "Set-Cookie": "__Host-oaw_login=w-challenge; Secure; HttpOnly; SameSite=Strict; Path=/" });
+      }
+      if (path === "/api/v1/auth/login") {
+        if (request.method !== "POST" || request.headers.origin !== origin || !cookie.includes("__Host-oaw_login=w-challenge")
+          || request.headers["x-openassetwatch-csrf"] !== "w-challenge-csrf") return reply(403, { code: "csrf_failed" });
+        if (!Object.hasOwn(W_OPERATORS, body?.username ?? "") || body.password !== W_PASSWORD) return reply(401, { code: "invalid_credentials" });
+        // A new sign-in is a new session: an earlier revocation no longer applies.
+        state.revoked = false;
+        state.authenticatedAt = new Date().toISOString();
+        return reply(200, wSession(body.username, state), { "Set-Cookie": [
+          `__Host-oaw_session=w-${body.username}; Secure; HttpOnly; SameSite=Strict; Path=/`,
+          "__Host-oaw_login=; Secure; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"] });
+      }
+      if (path !== "/api/v1/ai/masking/preview") return reply(404, { detail: "Not Found" });
+      if (request.method !== "POST") return reply(405, { detail: "Method Not Allowed" });
+      if (request.headers.origin !== origin) return reply(403, { detail: "request origin is not trusted", code: "csrf_failed" });
+      if (!cookie) return reply(401, { detail: "sign in to continue", code: "authentication_required" });
+      if (!active) return reply(401, { detail: "the session has ended; sign in again", code: "session_expired" });
+      if (request.headers["x-openassetwatch-csrf"] !== W_CSRF) return reply(403, { detail: "missing or stale CSRF token", code: "csrf_failed" });
+      const allowed = ["question", "previous_question", "site_id", "asset_id", "finding_id", "policy"];
+      if (!body || typeof body !== "object" || !Object.keys(body).every(key => allowed.includes(key))
+        || typeof body.question !== "string" || typeof body.site_id !== "string") {
+        return reply(422, { detail: "the masking preview request is invalid", code: "invalid_request" });
+      }
+      const grant = wSession(username, state).sites.find(entry => entry.site_id === body.site_id);
+      if (!grant) return reply(404, { detail: "site not found" });
+      if (!grant.permissions.includes("advisor.query")) return reply(403, { detail: "this action is not allowed", code: "permission_denied" });
+      if (body.policy?.version !== "oaw.ai-masking.policy.v1") return reply(422, { detail: "unknown policy", code: "masking_policy_unknown" });
+      if (body.policy.classes?.secrets === false) return reply(422, { detail: "secrets are always masked", code: "masking_policy_locked" });
+      const mode = state.replyMode;
+      state.replyMode = "normal";
+      const preview = wPreview(body, body.site_id);
+      // Injected faults: each is one reply the bridge must withhold, showing nothing of it.
+      if (mode === "fault") return reply(500, { detail: `Internal server error near ${W_RAW.host}` });
+      if (mode === "malformed") return reply(200, `{"preview_version": "oaw.ai-masking.preview.v1", "context": "${W_RAW.host}`);
+      if (mode === "mapping") return reply(200, { ...preview, mapping: { HOST_1: W_RAW.host } });
+      if (mode === "foreign-reply") return reply(200, { ...preview, site_id: W_VIEW_SITE });
+      if (mode === "sent") return reply(200, { ...preview, sent_to_model: true });
+      return reply(200, preview);
+    })().catch(() => { response.writeHead(502); response.end(); });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  return server;
+}
+
+async function runWFixture() {
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The masking preview check runs alone, without the shared fixture flow.");
+  assert.ok(Object.keys(process.env).every(name => !/^OAW_[A-Z0-9]+_REAL_API$/i.test(name) || effectiveFlag(name) !== "1"),
+    "The masking preview fixture check never runs with a real-API check.");
+  assert.ok(Object.keys(process.env).every(name => name.toUpperCase() === "OAW_W_FIXTURE" || !/^OAW_[A-Z0-9]+_FIXTURE$/i.test(name)
+    || effectiveFlag(name) !== "1"), "The masking preview fixture check runs without another lane fixture check.");
+  const state = { requests: [], revoked: false, withdrawn: false, replyMode: "normal", authenticatedAt: new Date().toISOString() };
+  const reservation = createServer();
+  reservation.listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const port = reservation.address().port;
+  await new Promise(resolve => reservation.close(resolve));
+  const origin = `http://127.0.0.1:${port}`;
+  const tempRoot = await realpath(tmpdir());
+  const profile = await mkdtemp(join(tempRoot, "oaw-w-browser-"));
+  const failures = [];
+  const browserRequests = [];
+  let api, frontendProcess, browser, socket;
+  try {
+    api = await startWFixtureApi(state, origin);
+    const env = { ...process.env, OAW_API_ORIGIN: `http://127.0.0.1:${api.address().port}` };
+    delete env.OPENASSETWATCH_ADMIN_TOKEN;
+    frontendProcess = spawn(process.execPath, [join(frontend, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1",
+      "--port", String(port)], { cwd: frontend, env, stdio: "ignore", windowsHide: true });
+    await waitFor(async () => {
+      if (frontendProcess.exitCode !== null) throw new Error("Production frontend exited.");
+      try { return (await fetch(`${origin}/ai-masking`, { redirect: "manual" })).status === 200; } catch { return false; }
+    }, "production frontend");
+    browser = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking", "--no-first-run",
+      "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"], { stdio: "ignore", windowsHide: true });
+    const chromePort = await waitFor(async () => {
+      try { return Number((await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]); } catch { return false; }
+    }, "Chrome");
+    const page = (await (await fetch(`http://127.0.0.1:${chromePort}/json/list`)).json()).find(item => item.type === "page");
+    socket = new WebSocket(page.webSocketDebuggerUrl);
+    await once(socket, "open");
+    let nextId = 0;
+    const pending = new Map();
+    socket.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(data);
+      if (message.id) {
+        const request = pending.get(message.id);
+        if (!request) return;
+        pending.delete(message.id);
+        if (message.error) request.reject(new Error(message.error.message));
+        else request.resolve(message.result);
+      } else if (message.method === "Runtime.exceptionThrown") {
+        failures.push(message.params.exceptionDetails?.text ?? "exception");
+      } else if (message.method === "Network.requestWillBeSent") {
+        const { url, method, headers } = message.params.request;
+        browserRequests.push({ url, path: url.startsWith(origin) ? new URL(url).pathname : null, method, headerNames: Object.keys(headers) });
+      }
+    });
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { resolve, reject });
+      socket.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async expression => {
+      const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      assert.ok(!result.exceptionDetails, `Browser expression failed: ${expression.slice(0, 80)}`);
+      return result.result.value;
+    };
+    const press = async () => {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    };
+    const activate = async selector => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)})?.getClientRects().length)`), selector);
+      await evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
+      await press();
+    };
+    // Replaces a field's whole value as typed input.
+    const fill = async (selector, value) => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+      await evaluate(`(field => { field.focus(); field.select?.(); })(document.querySelector(${JSON.stringify(selector)}))`);
+      await call("Input.insertText", { text: value });
+    };
+    const location = () => evaluate("location.pathname + location.search");
+    const capture = async name => {
+      if (!screenshots) return;
+      await mkdir(screenshots, { recursive: true });
+      const { data } = await call("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
+      await writeFile(join(screenshots, `ai-masking-${name}.png`), Buffer.from(data, "base64"));
+    };
+    const form = 'section[aria-label="AI data masking preview"]';
+    const question = `${form} textarea[maxlength="500"]`;
+    const terms = `${form} textarea:not([maxlength])`;
+    const submit = `${form} button[type="submit"]`;
+    const result = 'article[aria-label="What the model would get"]';
+    const resultText = () => evaluate(`document.querySelector(${JSON.stringify(result)})?.innerText ?? ""`);
+    const alertText = () => evaluate(`document.querySelector(${JSON.stringify(`${form} [role=alert]`)})?.innerText ?? ""`);
+    const pageUrl = target => `${origin}/ai-masking?${new URLSearchParams({ site: target })}`;
+    const previews = () => state.requests.filter(entry => entry.path === "/api/v1/ai/masking/preview");
+    const signIn = async (username, reason) => {
+      await waitFor(() => evaluate('document.querySelector("main.operator-entry h1")?.textContent === "Operator sign-in"'), `sign-in (${reason})`);
+      assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(form)}))`), false, "No preview form before sign-in.");
+      await fill('main.operator-entry input[name="username"]', username);
+      await fill('main.operator-entry input[name="password"]', W_PASSWORD);
+      await activate('main.operator-entry form button[type="submit"]');
+      await waitFor(async () => await location() === `/ai-masking?site=${W_SITE}`
+        && await evaluate(`document.querySelector(${JSON.stringify(`${form} h1`)})?.textContent === "AI data masking preview"`),
+      `preview page after sign-in (${reason})`);
+    };
+    // Each run first clears the previous outcome, so a stale result or message never satisfies the wait.
+    const runPreview = async () => {
+      await activate(submit);
+      await waitFor(async () => !(await evaluate(`document.querySelector(${JSON.stringify(submit)}).disabled`))
+        && ((await resultText()).includes("Nothing was sent to a model.") || (await alertText()) !== ""), "preview outcome");
+    };
+    // The bridge as the page calls it: same origin, the session's CSRF token, no-store.
+    const bridge = (body, { csrf = W_CSRF, query = "", contentType = "application/json" } = {}) => evaluate(`(async () => {
+      const response = await fetch("/ai-masking/bridge" + ${JSON.stringify(query)}, { method: "POST", cache: "no-store", redirect: "error",
+        headers: { "Content-Type": ${JSON.stringify(contentType)}, ...(${JSON.stringify(csrf)} ? { "X-OpenAssetWatch-CSRF": ${JSON.stringify(csrf)} } : {}) },
+        body: ${JSON.stringify(typeof body === "string" ? body : JSON.stringify(body))} });
+      const text = await response.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch {}
+      return { status: response.status, body: parsed, text, cache: response.headers.get("Cache-Control"),
+        nosniff: response.headers.get("X-Content-Type-Options") };
+    })()`);
+    const policy = (overrides = {}) => ({ version: "oaw.ai-masking.policy.v1",
+      classes: Object.fromEntries(W_CLASSES.map(name => [name, true])), operator_terms: [W_RAW.term], ...overrides });
+    // The entry gate as the server applies it, for a given operator session.
+    const entryFor = async (username, target) => {
+      const response = await fetch(`${origin}${target}`, { redirect: "manual",
+        headers: username ? { Cookie: `__Host-oaw_session=w-${username}` } : {} });
+      void response.body?.cancel().catch(() => undefined);
+      return { status: response.status, location: response.headers.get("Location") };
+    };
+    const rawShown = text => Object.values(W_RAW).filter(value => text.includes(value));
+
+    for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
+    const askedQuestion = `Which assets talk to ${W_RAW.ip} from ${W_RAW.host} for ${W_RAW.term}?`;
+    const overflow = {};
+    for (const width of [1280, 390]) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 });
+      await call("Network.clearBrowserCookies");
+      state.requests.length = 0;
+      await call("Page.navigate", { url: pageUrl(W_SITE) });
+      await signIn("responder", `${width}px`);
+      // The page link names one site: only that site is offered, the secrets switch is locked on, and nothing is
+      // requested until the operator asks.
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${form} select option`)})].map(option => option.value)`), [W_SITE]);
+      assert.deepEqual(await evaluate(`(box => [box.checked, box.disabled])([...document.querySelectorAll(${JSON.stringify(`${form} fieldset label`)})]
+        .find(label => label.innerText.startsWith("Secrets")).querySelector("input"))`), [true, true]);
+      await delay(300);
+      assert.equal(previews().length, 0, "Opening the page requests no preview.");
+      await fill(question, askedQuestion);
+      await fill(terms, W_RAW.term);
+      await runPreview();
+      const shown = await resultText();
+      assert.equal(await alertText(), "", "The preview succeeded.");
+      for (const fragment of ["HOST_1", "IP_PRIV_1", "TERM_1", "SECRET_1", "SITE_1", "Nothing was sent to a model.",
+        "The placeholder mapping was discarded.", "1 masked terms.", "secrets: masked (always)", "hostnames: masked",
+        "Experimental: masking is previewed only and is not applied to Advisor answers yet."]) {
+        assert.ok(shown.includes(fragment), `The preview shows: ${fragment}`);
+      }
+      assert.deepEqual(rawShown(shown), [], "No masked value appears in the preview.");
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${result} tbody tr`)})].map(row =>
+        [...row.querySelectorAll("td")].map(cell => cell.innerText.trim()))`),
+      [["SECRET_1", "secrets", "authorization"], ["HOST_1", "hostnames", ""], ["IP_PRIV_1", "ip_addresses", ""],
+        ["SITE_1", "site_names", ""], ["TERM_1", "operator_terms", ""]]);
+      // One request through the bridge: the session cookie, origin and CSRF token only, and the allowlisted body.
+      assert.equal(previews().length, 1);
+      const [sent] = previews();
+      assert.deepEqual([sent.method, sent.cookieNames, sent.extraHeaders, sent.csrf, sent.origin, sent.bodyKeys, sent.body.site_id,
+        sent.body.question, sent.body.policy.classes.secrets, sent.body.policy.operator_terms],
+      ["POST", ["__Host-oaw_session"], [], true, true, ["policy", "question", "site_id"], W_SITE, askedQuestion, true, [W_RAW.term]]);
+      overflow[width] = await evaluate("document.documentElement.scrollWidth - innerWidth");
+      assert.ok(overflow[width] <= 0, `No horizontal overflow at ${width}px (${overflow[width]}px).`);
+      // The document may clip rather than scroll, so also find content that runs past the viewport or out of a box
+      // that does not scroll: it would be cut off for the operator. Content inside a scrolling box is reachable.
+      const clipped = await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${form} *`)})].filter(element => {
+        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+          if (/auto|scroll/.test(getComputedStyle(parent).overflowX)) return false;
+        }
+        const spills = element.scrollWidth > element.clientWidth + 1 && !/auto|scroll/.test(getComputedStyle(element).overflowX);
+        return spills || element.getBoundingClientRect().right > innerWidth + 1;
+      }).map(element => element.tagName.toLowerCase() + ":" + (element.scrollWidth - element.clientWidth))`);
+      assert.deepEqual(clipped, [], `No preview content is cut off at ${width}px.`);
+      await capture(`preview-${width}`);
+    }
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // A class switched to readable is sent as such and shown readable; secrets stay masked regardless.
+    await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${form} fieldset label`)})]
+      .find(label => label.innerText.startsWith("Host names")).querySelector("input").click()`);
+    await waitFor(async () => (await resultText()) === "", "an edited form discards the shown preview");
+    await runPreview();
+    const readable = await resultText();
+    assert.ok(readable.includes(W_RAW.host) && readable.includes("hostnames: readable") && !readable.includes("HOST_1"));
+    assert.deepEqual(rawShown(readable), [W_RAW.host], "Only the switched-off class is readable.");
+    assert.equal(previews().at(-1).body.policy.classes.hostnames, false);
+    await capture("readable-1280");
+
+    // Malformed input never reaches the backend: the bridge refuses it itself, without echoing anything.
+    let before = previews().length;
+    const refusedLocally = [
+      [await bridge("{not json"), 400],
+      [await bridge(`{"question": "${W_RAW.host}"`), 400],
+      [await bridge({ question: "Which hosts?", site_id: W_SITE, mapping: true }), 400],
+      [await bridge({ question: "Which hosts?", site_id: W_SITE, policy: policy({ classes: { secrets: false } }) }), 400],
+      [await bridge({ question: "Which hosts?", site_id: W_SITE, policy: policy({ version: "oaw.ai-masking.policy.v2" }) }), 400],
+      [await bridge({ question: "Which hosts?", site_id: W_SITE }, { query: "?site_id=w-site-a" }), 400],
+      [await bridge({ question: "Which hosts?", site_id: W_SITE }, { contentType: "text/plain" }), 415],
+      [await bridge({ question: "Which hosts?", site_id: W_SITE }, { csrf: "" }), 403],
+    ];
+    for (const [reply, status] of refusedLocally) {
+      assert.deepEqual([reply.status, reply.cache, reply.nosniff, Object.keys(reply.body ?? {}).every(key => key === "detail" || key === "code")],
+        [status, "no-store", "nosniff", true]);
+      assert.deepEqual(rawShown(reply.text), [], "A refusal echoes nothing from the request.");
+    }
+    assert.equal(previews().length, before, "No malformed request reached the backend.");
+    // The page reports a term the bridge refuses in its own words, and nothing is requested.
+    await fill(terms, "ab");
+    await runPreview();
+    assert.equal(await alertText(), "The preview could not be requested. Check the question and terms and try again.");
+    assert.deepEqual([await resultText(), previews().length], ["", before]);
+    await fill(terms, W_RAW.term);
+
+    // Replies the bridge must withhold: a fault, malformed JSON, a mapping, another site's preview, or one claiming it
+    // was sent. Each becomes the bridge's own unavailable answer, showing nothing of the reply.
+    for (const mode of ["fault", "malformed", "mapping", "foreign-reply", "sent"]) {
+      state.replyMode = mode;
+      const reply = await bridge({ question: askedQuestion, site_id: W_SITE, policy: policy() });
+      assert.deepEqual([reply.status, reply.body, reply.cache, reply.nosniff],
+        [502, { detail: "The masking preview is unavailable", code: "preview_unavailable" }, "no-store", "nosniff"], mode);
+      assert.equal(state.replyMode, "normal", `${mode} reached the backend`);
+    }
+    state.replyMode = "mapping";
+    await runPreview();
+    assert.deepEqual([await alertText(), state.replyMode], ["The masking preview is unavailable. Try again.", "normal"]);
+    assert.equal(await resultText(), "", "A withheld reply shows no preview.");
+    state.replyMode = "fault";
+    await runPreview();
+    assert.deepEqual([await alertText(), state.replyMode], ["The masking preview is unavailable. Try again.", "normal"]);
+    assert.ok(!(await evaluate("document.body.innerText")).includes("Internal server error"), "The fault detail never reaches the page.");
+    await capture("withheld-1280");
+
+    // A foreign site and a site granted without advisor.query: the entry gate never renders the page for them, and
+    // the bridge passes on the backend's refusal without detail. Nothing is prepared for either.
+    for (const target of [W_FOREIGN, W_VIEW_SITE]) {
+      assert.deepEqual(await entryFor("responder", `/ai-masking?site=${target}`), { status: 307, location: "/" }, target);
+    }
+    before = previews().length;
+    const foreign = await bridge({ question: askedQuestion, site_id: W_FOREIGN, policy: policy() });
+    assert.deepEqual([foreign.status, foreign.body, foreign.cache], [404, { detail: "The selected site, asset or finding was not found" }, "no-store"]);
+    const viewOnly = await bridge({ question: askedQuestion, site_id: W_VIEW_SITE, policy: policy() });
+    assert.deepEqual([viewOnly.status, viewOnly.body, viewOnly.cache],
+      [403, { detail: "Access denied for this masking preview", code: "permission_denied" }, "no-store"]);
+    assert.equal(previews().length, before + 2);
+
+    // An operator without advisor.query anywhere is never shown the page, and a forged request is refused.
+    for (const target of ["/ai-masking", `/ai-masking?site=${W_SITE}`]) {
+      assert.deepEqual(await entryFor("viewer", target), { status: 307, location: "/" }, target);
+    }
+    const forged = await fetch(`${origin}/ai-masking/bridge`, { method: "POST", redirect: "manual",
+      headers: { Cookie: "__Host-oaw_session=w-viewer", Origin: origin, "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": W_CSRF },
+      body: JSON.stringify({ question: askedQuestion, site_id: W_SITE, policy: policy() }) });
+    assert.deepEqual([forged.status, await forged.json(), forged.headers.get("Cache-Control")],
+      [403, { detail: "Access denied for this masking preview", code: "permission_denied" }, "no-store"]);
+    const anonymous = await fetch(`${origin}/ai-masking/bridge`, { method: "POST", redirect: "manual",
+      headers: { Origin: origin, "Content-Type": "application/json", "X-OpenAssetWatch-CSRF": W_CSRF },
+      body: JSON.stringify({ question: askedQuestion, site_id: W_SITE }) });
+    assert.deepEqual([anonymous.status, await anonymous.json(), anonymous.headers.get("Cache-Control")],
+      [401, { detail: "Sign in to preview masking", code: "authentication_required" }, "no-store"]);
+    assert.equal((await entryFor(undefined, `/ai-masking?site=${W_SITE}`)).status, 200, "Signed out, the page renders sign-in only.");
+
+    // A withdrawn grant: the page re-reads the session before every preview and refuses without asking the backend.
+    state.withdrawn = true;
+    before = previews().length;
+    await runPreview();
+    assert.equal(await alertText(), "Your access does not include the Advisor for this site.");
+    assert.deepEqual([await resultText(), previews().length], ["", before]);
+    assert.deepEqual(await entryFor("responder", `/ai-masking?site=${W_SITE}`), { status: 307, location: "/" });
+    state.withdrawn = false;
+
+    // A revoked session: the page refuses without asking the backend, the bridge passes on the expiry, and reloading
+    // returns to sign-in, which brings the operator back to the same page.
+    state.revoked = true;
+    await runPreview();
+    assert.equal(await alertText(), "Your operator session has ended. Sign in again to preview masking.");
+    assert.deepEqual([await resultText(), previews().length], ["", before]);
+    const expired = await bridge({ question: askedQuestion, site_id: W_SITE, policy: policy() });
+    assert.deepEqual([expired.status, expired.body, expired.cache], [401, { detail: "Sign in to preview masking", code: "session_expired" }, "no-store"]);
+    await call("Page.navigate", { url: pageUrl(W_SITE) });
+    await waitFor(async () => (await evaluate('document.querySelector("main.operator-entry")?.innerText ?? ""'))
+      .includes("Your operator session expired. Sign in again."), "expired-session notice");
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(result)}))`), false, "No preview survives the expiry.");
+    await capture("expired-1280");
+    await signIn("responder", "after revocation");
+
+    assert.deepEqual(failures, [], "The page threw no exception.");
+    assert.equal(state.requests.filter(entry => entry.extraHeaders.length).length, 0, "No request carried an admin token or authorization.");
+    assert.equal(browserRequests.filter(entry => entry.headerNames.some(name => /^(authorization|x-openassetwatch-.*token)$/i.test(name))).length, 0);
+    assert.deepEqual(browserRequests.filter(entry => !entry.path && !/^(data|about|blob|chrome[a-z-]*):/.test(entry.url)).map(entry => entry.url), [],
+      "The browser made no request outside the frontend origin.");
+    assert.equal(browserRequests.filter(entry => entry.path === "/api/operator/advisor-query").length, 0, "Nothing was asked of the Advisor.");
+    assert.ok(state.requests.every(entry => !entry.path.startsWith("/api/v1/") || entry.path.startsWith("/api/v1/auth/")
+      || entry.path === "/api/v1/ai/masking/preview"), "Only the session and masking preview contracts were used.");
+    console.log(`PASS AI data masking preview fixture acceptance (EXPERIMENTAL; synthetic preview contract; not real-API or real sign-in `
+      + `acceptance); horizontal overflow px at 1280/390: ${overflow[1280]}/${overflow[390]}`);
+  } finally {
+    socket?.close();
+    browser?.kill();
+    frontendProcess?.kill();
+    await new Promise(resolve => (api ? api.close(resolve) : resolve()));
+    if (browser && browser.exitCode === null) await once(browser, "exit").catch(() => undefined);
+    const resolved = await realpath(profile).catch(() => profile);
+    assert.equal(dirname(resolved), tempRoot);
+    await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+  }
+}
+
+if (wFixture) {
+  await runWFixture();
+  process.exit(0);
+}
+
+// ----- opt-in real-API AI data masking preview acceptance (OAW_W_REAL_API=1; EXPERIMENTAL) ------------------------
+// Signs in through the real standalone entry and drives the masking preview page and its bridge against the production
+// frontend and a disposable, laboratory-declared backend on loopback seeded by w_browser_standalone_seed in
+// backend/tests/test_ai_masking_postgres.py. Nothing is intercepted or fulfilled synthetically, and no model is
+// configured or contacted. Test-side setup is limited to adopting the seed's expired session as a cookie, and the
+// seeded administrator withdrawing and restoring one grant and ending one session through the backend's own routes.
+// It refuses any other target before signing in. Only a completed run prints its PASS line.
+const wRealApi = process.env.OAW_W_REAL_API === "1";
+const WR_CONTRACT = "oaw.w-ai-masking-browser-seed.v1";
+const WR_SITES = { primary: "w-browser-a", foreign: "w-browser-b" };
+const WR_SITE_NAMES = { "w-browser-a": "W browser site A", "w-browser-b": "W browser site B" };
+// Synthetic evidence the seed writes for each site. No value is a substring of another, so each is found alone.
+const WR_ASSETS = {
+  primary: { site_id: "w-browser-a", asset_key: "wa-key-01", asset_id: "wa-asset-01", hostname: "wa-host-01.example.test",
+    primary_ip: "10.88.0.21", mac: "02:00:5e:88:00:21" },
+  foreign: { site_id: "w-browser-b", asset_key: "wb-key-02", asset_id: "wb-asset-02", hostname: "wb-host-02.example.test",
+    primary_ip: "10.88.1.22", mac: "02:00:5e:88:01:22" },
+};
+// Synthetic operator input the browser types: a credential-shaped value and an operator term. Neither is real.
+const WR_SECRET = "w-synthetic-bearer-0000000000000000";
+const WR_TERM = "Project Kestrel";
+
+// Reads the seed's manifest and private credentials, refusing anything but the synthetic seeded sites on loopback.
+async function loadWSeed() {
+  const { isAbsolute, relative } = await import("node:path");
+  const { lstat, stat } = await import("node:fs/promises");
+  assert.notEqual(process.env.OAW_TEST_FIXTURE_API, "1", "The real-API masking preview check never runs against fixtures.");
+  const port = Number(process.env.OAW_W_FRONTEND_PORT);
+  assert.ok(Number.isSafeInteger(port) && port >= 1024 && port <= 65535, "Set OAW_W_FRONTEND_PORT to the frontend port the seeded backend trusts.");
+  const repository = await realpath(fileURLToPath(new URL("../../", import.meta.url)));
+  const uncPrefix = String.fromCharCode(92).repeat(2);
+  const files = {};
+  for (const name of ["OAW_W_SEED_MANIFEST", "OAW_W_CREDENTIALS"]) {
+    const configured = process.env[name];
+    assert.ok(configured && isAbsolute(configured) && !configured.startsWith("//") && !configured.startsWith(uncPrefix),
+      `Set ${name} to the absolute local path the seed printed.`);
+    assert.ok(!(await lstat(configured)).isSymbolicLink(), `${name} must not be a link.`);
+    const resolved = await realpath(configured);
+    const inside = relative(repository, resolved);
+    assert.ok(inside.startsWith("..") || isAbsolute(inside), `${name} must stay outside the repository.`);
+    const info = await stat(resolved);
+    assert.ok(info.isFile(), `${name} must name a file.`);
+    if (process.platform !== "win32") assert.equal(info.mode & 0o077, 0, `${name} must be readable only by its owner.`);
+    files[name] = resolved;
+  }
+  assert.equal(dirname(files.OAW_W_SEED_MANIFEST), dirname(files.OAW_W_CREDENTIALS), "The manifest and credentials come from one seed run.");
+  const manifest = JSON.parse(await readFile(files.OAW_W_SEED_MANIFEST, "utf8"));
+  assert.equal(manifest.contract, WR_CONTRACT);
+  assert.equal(manifest.synthetic, true);
+  assert.deepEqual(manifest.sites, WR_SITES, "Only the synthetic seeded sites are accepted.");
+  assert.deepEqual(manifest.site_names, WR_SITE_NAMES);
+  assert.deepEqual(manifest.assets, WR_ASSETS, "The browser starts from the seeded synthetic evidence.");
+  assert.equal(manifest.frontend_origin, `http://127.0.0.1:${port}`, "The seeded backend must trust exactly this frontend origin.");
+  const api = new URL(manifest.api_base);
+  assert.ok(api.protocol === "http:" && ["127.0.0.1", "localhost"].includes(api.hostname) && api.port !== ""
+    && api.pathname === "/" && !api.search && !api.hash && !api.username && !api.password && api.origin !== manifest.frontend_origin,
+  "The seeded backend must be an explicit loopback http origin; this check never targets a shared deployment.");
+  const credentials = JSON.parse(await readFile(files.OAW_W_CREDENTIALS, "utf8"));
+  assert.deepEqual(Object.keys(credentials).sort(), ["administrator", "expired", "responder", "viewer"], "The seed names exactly its accounts.");
+  for (const role of ["administrator", "responder", "viewer"]) {
+    assert.ok(credentials[role]?.username === manifest.operators?.[role]?.username && typeof credentials[role].password === "string"
+      && credentials[role].password.length > 0 && typeof manifest.operators[role].operator_id === "string"
+      && manifest.operators[role].operator_id.length > 0, `The seed names the ${role} account.`);
+  }
+  assert.equal(manifest.operators.administrator.administrator, true);
+  for (const role of ["responder", "viewer"]) {
+    assert.deepEqual([manifest.operators[role].role, manifest.operators[role].site_id], [role, WR_SITES.primary], `The ${role} holds only a site A grant.`);
+  }
+  assert.ok(Object.keys(credentials.expired).sort().join() === "role,session_token" && credentials.expired.role === "responder"
+    && typeof credentials.expired.session_token === "string" && /^[!-~]{16,}$/.test(credentials.expired.session_token)
+    && manifest.expired?.role === "responder", "The seed names its expired responder session.");
+  return { api: api.origin, port, origin: manifest.frontend_origin, manifest, credentials };
+}
+
+// Runs the masking preview page and its bridge against the production frontend and the seeded mounted backend.
+async function runWRealApi() {
+  const { api, port, origin, manifest, credentials } = await loadWSeed();
+  const primary = WR_SITES.primary;
+  const foreign = WR_SITES.foreign;
+  const own = WR_ASSETS.primary;
+  const other = WR_ASSETS.foreign;
+  const sessionCookie = "__Host-oaw_session";
+  const anonymousRead = await fetch(new URL("/api/v1/auth/session", api), { redirect: "error" });
+  await anonymousRead.body?.cancel();
+  assert.equal(anonymousRead.status, 401, "The seeded backend must be running and refuse a session read without a session.");
+  // The backend's own routes, called from the trusted frontend origin for the seeded administrator and viewer only.
+  const backend = async (method, path, { cookie, csrf, body } = {}) => {
+    const response = await fetch(new URL(`/api/v1${path}`, api), { method, redirect: "error", headers: {
+      Origin: origin, Accept: "application/json", ...(cookie ? { Cookie: cookie } : {}), ...(csrf ? { "X-OpenAssetWatch-CSRF": csrf } : {}),
+      ...(body === undefined ? {} : { "Content-Type": "application/json" }) }, body: body === undefined ? undefined : JSON.stringify(body) });
+    const text = await response.text();
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch {}
+    const cookies = Object.fromEntries(response.headers.getSetCookie().map(line => {
+      const pair = line.split(";", 1)[0];
+      return [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)];
+    }));
+    return { status: response.status, body: parsed, cookies };
+  };
+  const backendSignIn = async role => {
+    const challenge = await backend("GET", "/auth/login-challenge");
+    assert.equal(challenge.status, 200, `${role} login challenge`);
+    const login = await backend("POST", "/auth/login", { cookie: `__Host-oaw_login=${challenge.cookies["__Host-oaw_login"]}`,
+      csrf: challenge.body.login_token, body: { username: credentials[role].username, password: credentials[role].password } });
+    assert.equal(login.status, 200, `${role} sign-in through the backend`);
+    assert.equal(login.body.account.operator_id, manifest.operators[role].operator_id, `The ${role} session belongs to the seeded account.`);
+    return { cookie: `${sessionCookie}=${login.cookies[sessionCookie]}`, csrf: login.body.csrf_token };
+  };
+  const backendSignOut = async principal => assert.equal((await backend("POST", "/auth/logout", principal)).status, 204, "A backend session ended.");
+  const responderId = manifest.operators.responder.operator_id;
+  const responderGrant = async (admin, action) => {
+    const current = await backend("GET", `/admin/operators/${responderId}`, admin);
+    assert.equal(current.status, 200, "The administrator reads the responder.");
+    const reply = action === "withdraw"
+      ? await backend("POST", `/admin/operators/${responderId}/site-grants/${primary}/revoke`, { ...admin,
+        body: { expected_revision: current.body.revision } })
+      : await backend("POST", `/admin/operators/${responderId}/site-grants`, { ...admin,
+        body: { expected_revision: current.body.revision, site_id: primary, role: "responder" } });
+    assert.equal(reply.status, 200, `The administrator could ${action} the responder's grant.`);
+  };
+  const tempRoot = await realpath(tmpdir());
+  const profile = await mkdtemp(join(tempRoot, "oaw-w-real-browser-"));
+  const failures = [];
+  const unexpected = [];
+  const exchanges = [];
+  const bridgePosts = [];
+  const advisorRequests = [];
+  const requestMethods = new Map();
+  const viewports = [];
+  let intercepted = 0;
+  let chrome, next, ws;
+  try {
+    const env = { ...process.env, OAW_API_ORIGIN: api };
+    delete env.OPENASSETWATCH_ADMIN_TOKEN;
+    next = spawn(process.execPath, [join(frontend, "node_modules/next/dist/bin/next"), "start", "--hostname", "127.0.0.1", "--port", String(port)],
+      { cwd: frontend, env, stdio: "ignore", windowsHide: true });
+    await waitFor(async () => {
+      if (next.exitCode !== null) throw new Error("Production frontend exited; is the port in use?");
+      try {
+        const reply = await fetch(origin + "/", { redirect: "manual" });
+        await reply.body?.cancel();
+        return reply.status < 500;
+      } catch { return false; }
+    }, "production frontend");
+    chrome = spawn(chromePath, ["--headless=new", "--disable-gpu", "--disable-background-networking", "--disable-component-update",
+      "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
+    { stdio: "ignore", windowsHide: true });
+    const chromePort = await waitFor(async () => {
+      try { return Number((await readFile(join(profile, "DevToolsActivePort"), "utf8")).split("\n")[0]); } catch { return false; }
+    }, "Chrome");
+    const target = (await (await fetch(`http://127.0.0.1:${chromePort}/json/list`)).json()).find(item => item.type === "page");
+    ws = new WebSocket(target.webSocketDebuggerUrl);
+    await once(ws, "open");
+    let nextId = 0;
+    const pending = new Map();
+    ws.addEventListener("message", ({ data }) => {
+      const message = JSON.parse(data);
+      if (message.id) {
+        const request = pending.get(message.id);
+        if (!request) return;
+        pending.delete(message.id);
+        if (message.error) request.reject(new Error(message.error.message));
+        else request.resolve(message.result);
+      } else if (message.method === "Fetch.requestPaused") {
+        intercepted += 1;
+      } else if (message.method === "Runtime.exceptionThrown") {
+        failures.push(message.params.exceptionDetails?.text ?? "exception");
+      } else if (message.method === "Network.requestWillBeSent") {
+        const { request, requestId } = message.params;
+        requestMethods.set(requestId, request.method);
+        if (/^(https?|wss?):/.test(request.url) && !request.url.startsWith(origin + "/")) unexpected.push("request outside the frontend origin");
+        if (!request.url.startsWith(origin + "/")) return;
+        const { pathname } = new URL(request.url);
+        if (pathname === "/ai-masking/bridge" && request.method === "POST") bridgePosts.push(pathname);
+        if (pathname === "/api/operator/advisor-query") advisorRequests.push(pathname);
+        const approvedPost = request.method === "POST" && (/^\/api\/operator\/(login|logout)$/.test(pathname) || pathname === "/ai-masking/bridge");
+        if ((pathname.startsWith("/api/") || pathname === "/ai-masking/bridge") && ((request.method !== "GET" && !approvedPost)
+          || Object.keys(request.headers).some(name => /^(authorization|x-openassetwatch-.*token)$/i.test(name)))) {
+          unexpected.push(`${request.method} ${pathname}`);
+        }
+      } else if (message.method === "Network.responseReceived") {
+        const { url, status, headers } = message.params.response;
+        if (!url.startsWith(origin + "/")) return;
+        const { pathname } = new URL(url);
+        if (pathname === "/ai-masking" || pathname === "/ai-masking/bridge" || pathname.startsWith("/api/operator/")) {
+          const cache = Object.entries(headers).find(([name]) => name.toLowerCase() === "cache-control")?.[1] ?? "";
+          exchanges.push({ method: requestMethods.get(message.params.requestId) ?? "?", pathname, status, cache, type: message.params.type });
+        }
+      }
+    });
+    const call = (method, params = {}) => new Promise((resolve, reject) => {
+      const id = ++nextId;
+      pending.set(id, { resolve, reject });
+      ws.send(JSON.stringify({ id, method, params }));
+    });
+    const evaluate = async expression => {
+      const result = await call("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      assert.ok(!result.exceptionDetails, `Browser expression failed: ${expression.slice(0, 80)}`);
+      return result.result.value;
+    };
+    const press = async () => {
+      await call("Input.dispatchKeyEvent", { type: "keyDown", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" });
+      await call("Input.dispatchKeyEvent", { type: "keyUp", key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 });
+    };
+    const activate = async selector => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)})?.getClientRects().length)`), selector);
+      await evaluate(`document.querySelector(${JSON.stringify(selector)}).focus()`);
+      await press();
+    };
+    // Replaces a field's whole value as typed input.
+    const fill = async (selector, value) => {
+      await waitFor(() => evaluate(`Boolean(document.querySelector(${JSON.stringify(selector)}))`), selector);
+      await evaluate(`(field => { field.focus(); field.select?.(); })(document.querySelector(${JSON.stringify(selector)}))`);
+      await call("Input.insertText", { text: value });
+    };
+    const location = () => evaluate("location.pathname + location.search");
+    const capture = async name => {
+      if (!screenshots) return;
+      await mkdir(screenshots, { recursive: true });
+      const { data } = await call("Page.captureScreenshot", { format: "png", captureBeyondViewport: true });
+      await writeFile(join(screenshots, `ai-masking-real-${name}.png`), Buffer.from(data, "base64"));
+    };
+    const form = 'section[aria-label="AI data masking preview"]';
+    const questionField = `${form} textarea[maxlength="500"]`;
+    const termsField = `${form} textarea:not([maxlength])`;
+    const submit = `${form} button[type="submit"]`;
+    const result = 'article[aria-label="What the model would get"]';
+    const resultText = () => evaluate(`document.querySelector(${JSON.stringify(result)})?.innerText ?? ""`);
+    const alertText = () => evaluate(`document.querySelector(${JSON.stringify(`${form} [role=alert]`)})?.innerText ?? ""`);
+    const pageUrl = siteId => `${origin}/ai-masking?${new URLSearchParams({ site: siteId })}`;
+    const cookieValue = async () => (await call("Network.getCookies", { urls: [origin + "/"] })).cookies
+      .find(cookie => cookie.name === sessionCookie)?.value;
+    const signIn = async (role, reason) => {
+      await waitFor(() => evaluate('document.querySelector("main.operator-entry h1")?.textContent === "Operator sign-in"'), `sign-in (${reason})`);
+      assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(form)}))`), false, "No preview form before sign-in.");
+      await fill('main.operator-entry input[name="username"]', credentials[role].username);
+      await fill('main.operator-entry input[name="password"]', credentials[role].password);
+      await activate('main.operator-entry form button[type="submit"]');
+      await waitFor(async () => await location() === `/ai-masking?site=${primary}`
+        && await evaluate(`document.querySelector(${JSON.stringify(`${form} h1`)})?.textContent === "AI data masking preview"`),
+      `preview page after sign-in (${reason})`);
+    };
+    // Each run first clears the previous outcome, so a stale result or message never satisfies the wait.
+    const runPreview = async () => {
+      await activate(submit);
+      await waitFor(async () => !(await evaluate(`document.querySelector(${JSON.stringify(submit)}).disabled`))
+        && ((await resultText()).includes("Nothing was sent to a model.") || (await alertText()) !== ""), "preview outcome");
+    };
+    const sessionCsrf = () => evaluate(`fetch("/api/operator/session", { cache: "no-store" }).then(reply => reply.ok ? reply.json() : null)
+      .then(view => view?.csrf_token ?? null)`);
+    // The bridge as the page calls it: same origin, the session's CSRF token, no-store.
+    const bridge = async (body, { csrf } = {}) => {
+      const token = csrf === undefined ? await sessionCsrf() : csrf;
+      return evaluate(`(async () => {
+        const response = await fetch("/ai-masking/bridge", { method: "POST", cache: "no-store", redirect: "error",
+          headers: { "Content-Type": "application/json", ...(${JSON.stringify(token)} ? { "X-OpenAssetWatch-CSRF": ${JSON.stringify(token)} } : {}) },
+          body: ${JSON.stringify(JSON.stringify(body))} });
+        const text = await response.text();
+        let parsed = null;
+        try { parsed = JSON.parse(text); } catch {}
+        return { status: response.status, body: parsed, text, cache: response.headers.get("Cache-Control"),
+          nosniff: response.headers.get("X-Content-Type-Options") };
+      })()`);
+    };
+    // The bridge for another principal, outside the browser: the given session cookie, origin and CSRF token only.
+    const outsideBridge = async (cookie, csrf, body) => {
+      const response = await fetch(`${origin}/ai-masking/bridge`, { method: "POST", redirect: "manual", headers: {
+        ...(cookie ? { Cookie: cookie } : {}), Origin: origin, "Content-Type": "application/json", ...(csrf ? { "X-OpenAssetWatch-CSRF": csrf } : {}) },
+      body: JSON.stringify(body) });
+      const text = await response.text();
+      return { status: response.status, body: JSON.parse(text), text, cache: response.headers.get("Cache-Control") };
+    };
+    // The entry gate as the server applies it, for a given session cookie.
+    const entryFor = async (cookie, path) => {
+      const response = await fetch(`${origin}${path}`, { redirect: "manual", headers: cookie ? { Cookie: cookie } : {} });
+      void response.body?.cancel().catch(() => undefined);
+      return { status: response.status, location: response.headers.get("Location") };
+    };
+    const policy = (overrides = {}) => ({ version: "oaw.ai-masking.policy.v1",
+      classes: Object.fromEntries(W_CLASSES.map(name => [name, true])), operator_terms: [WR_TERM], ...overrides });
+    // Raw values that must never reach the page or a reply, and those that must also never reach the model input.
+    const raw = [WR_SECRET, WR_TERM, own.hostname, own.primary_ip, own.mac, other.hostname, other.primary_ip, other.mac,
+      other.asset_id, WR_SITE_NAMES[foreign], foreign];
+    const modelRaw = [...raw, own.asset_id, WR_SITE_NAMES[primary], primary];
+    const rawIn = (text, values = raw) => values.filter(value => text.includes(value));
+    const asked = `Which assets talk to ${own.primary_ip} from ${own.hostname} for ${WR_TERM}? authorization: Bearer ${WR_SECRET}`;
+    const placeholderRows = () => evaluate(`[...document.querySelectorAll(${JSON.stringify(`${result} tbody tr`)})].map(row =>
+      [...row.querySelectorAll("td")].map(cell => cell.innerText.trim()))`);
+    const refusal = (reply, status, body, label) => {
+      assert.deepEqual([reply.status, reply.body, reply.cache], [status, body, "no-store"], label);
+      assert.deepEqual(rawIn(reply.text), [], `${label}: the refusal names nothing from the request or the site.`);
+    };
+
+    for (const command of ["Page.enable", "Runtime.enable", "Network.enable"]) await call(command);
+    // Fetch interception is never enabled in this mode; a paused request would be counted and fail the check.
+    const overflow = {};
+    for (const width of [1280, 390]) {
+      await call("Emulation.setDeviceMetricsOverride", { width, height: 900, deviceScaleFactor: 1, mobile: width < 600 });
+      viewports.push(width);
+      await call("Network.clearBrowserCookies");
+      await call("Page.navigate", { url: pageUrl(primary) });
+      await signIn("responder", `${width}px`);
+      // Only the linked site is offered, the secrets switch is locked on, and nothing is requested until asked.
+      assert.deepEqual(await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${form} select option`)})].map(option => option.value)`), [primary]);
+      assert.deepEqual(await evaluate(`(box => [box.checked, box.disabled])([...document.querySelectorAll(${JSON.stringify(`${form} fieldset label`)})]
+        .find(label => label.innerText.startsWith("Secrets")).querySelector("input"))`), [true, true]);
+      const posted = bridgePosts.length;
+      await delay(300);
+      assert.equal(bridgePosts.length, posted, "Opening the page requests no preview.");
+      await fill(questionField, asked);
+      await fill(termsField, WR_TERM);
+      await runPreview();
+      assert.equal(await alertText(), "", "The real preview succeeded.");
+      const shown = await resultText();
+      for (const fragment of ["Nothing was sent to a model.", "The placeholder mapping was discarded.", "1 masked terms.",
+        "secrets: masked (always)", "hostnames: masked", "Experimental: masking is previewed only and is not applied to Advisor answers yet."]) {
+        assert.ok(shown.includes(fragment), `The preview shows: ${fragment}`);
+      }
+      for (const token of [/SECRET_[0-9]+/, /HOST_[0-9]+/, /IP_PRIV_[0-9]+/, /TERM_[0-9]+/]) assert.match(shown, token);
+      assert.deepEqual(rawIn(shown, modelRaw), [], "No raw value appears in the masked model input.");
+      assert.deepEqual(rawIn(await evaluate("document.body.innerText")), [], "No raw value appears anywhere on the page.");
+      const rows = await placeholderRows();
+      assert.ok(rows.length > 0 && rows.every(([token]) => /^[A-Z]+(?:_[A-Z]+)*_[0-9]+(?:[/][0-9]{1,3})?$/.test(token)), "Placeholders only.");
+      for (const maskingClass of ["secrets", "hostnames", "ip_addresses", "operator_terms"]) {
+        assert.ok(rows.some(row => row[1] === maskingClass), `A ${maskingClass} placeholder is listed.`);
+      }
+      assert.equal(bridgePosts.length, posted + 1, "One preview request went through the bridge.");
+      overflow[width] = await evaluate("document.documentElement.scrollWidth - innerWidth");
+      assert.ok(overflow[width] <= 0, `No horizontal overflow at ${width}px (${overflow[width]}px).`);
+      // The document may clip rather than scroll, so also find content that runs past the viewport or out of a box
+      // that does not scroll: it would be cut off for the operator. Content inside a scrolling box is reachable.
+      const clipped = await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${form} *`)})].filter(element => {
+        for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+          if (/auto|scroll/.test(getComputedStyle(parent).overflowX)) return false;
+        }
+        const spills = element.scrollWidth > element.clientWidth + 1 && !/auto|scroll/.test(getComputedStyle(element).overflowX);
+        return spills || element.getBoundingClientRect().right > innerWidth + 1;
+      }).map(element => element.tagName.toLowerCase() + ":" + (element.scrollWidth - element.clientWidth))`);
+      assert.deepEqual(clipped, [], `No preview content is cut off at ${width}px.`);
+      await capture(`preview-${width}`);
+    }
+    await call("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+
+    // The bridge reply itself: a preview for the requested site only, placeholders without a mapping, never stored.
+    const direct = await bridge({ question: asked, site_id: primary, policy: policy() });
+    assert.deepEqual([direct.status, direct.cache, direct.nosniff], [200, "no-store", "nosniff"]);
+    assert.deepEqual([direct.body.site_id, direct.body.sent_to_model, direct.body.mapping_retained, direct.body.applied_to_advisor_runs,
+      Object.hasOwn(direct.body, "mapping")], [primary, false, false, false, false]);
+    assert.deepEqual(rawIn(direct.body.question + direct.body.context, modelRaw), [], "The model input holds no raw value.");
+    assert.deepEqual(rawIn(direct.text), [], "The reply holds no raw value.");
+
+    // A class switched to readable is sent as such and shown readable; secrets stay masked regardless.
+    await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${form} fieldset label`)})]
+      .find(label => label.innerText.startsWith("Host names")).querySelector("input").click()`);
+    await waitFor(async () => (await resultText()) === "", "an edited form discards the shown preview");
+    await runPreview();
+    const readable = await resultText();
+    assert.ok(readable.includes("hostnames: readable"));
+    assert.deepEqual(rawIn(readable, modelRaw), [own.hostname], "Only the switched-off class is readable.");
+    await capture("readable-1280");
+    await evaluate(`[...document.querySelectorAll(${JSON.stringify(`${form} fieldset label`)})]
+      .find(label => label.innerText.startsWith("Host names")).querySelector("input").click()`);
+    await waitFor(async () => (await resultText()) === "", "the restored switch discards the readable preview");
+
+    // A foreign site: the entry gate never renders the page for it, and the backend's refusal passes without detail.
+    const responderCookie = `${sessionCookie}=${await cookieValue()}`;
+    assert.deepEqual(await entryFor(responderCookie, `/ai-masking?site=${foreign}`), { status: 307, location: "/" });
+    let before = bridgePosts.length;
+    refusal(await bridge({ question: asked, site_id: foreign, policy: policy() }), 404,
+      { detail: "The selected site, asset or finding was not found" }, "foreign site");
+
+    // A viewer of the same site holds no advisor.query: never shown the page, and a forged request is refused.
+    const viewer = await backendSignIn("viewer");
+    for (const path of ["/ai-masking", `/ai-masking?site=${primary}`]) {
+      assert.deepEqual(await entryFor(viewer.cookie, path), { status: 307, location: "/" }, `viewer ${path}`);
+    }
+    refusal(await outsideBridge(viewer.cookie, viewer.csrf, { question: asked, site_id: primary, policy: policy() }), 403,
+      { detail: "Access denied for this masking preview", code: "permission_denied" }, "viewer");
+    await backendSignOut(viewer);
+    refusal(await outsideBridge(undefined, "no-session", { question: asked, site_id: primary }), 401,
+      { detail: "Sign in to preview masking", code: "authentication_required" }, "anonymous");
+    assert.equal((await entryFor(undefined, `/ai-masking?site=${primary}`)).status, 200, "Signed out, the page renders sign-in only.");
+
+    // A withdrawn grant: the page re-reads the session before every preview and refuses without asking the backend;
+    // the backend refuses a forged request. Restored, the same page previews again.
+    let admin = await backendSignIn("administrator");
+    await responderGrant(admin, "withdraw");
+    before = bridgePosts.length;
+    await runPreview();
+    assert.equal(await alertText(), "Your access does not include the Advisor for this site.");
+    assert.deepEqual([await resultText(), bridgePosts.length], ["", before]);
+    refusal(await bridge({ question: asked, site_id: primary, policy: policy() }), 404,
+      { detail: "The selected site, asset or finding was not found" }, "withdrawn grant");
+    assert.deepEqual(await entryFor(responderCookie, `/ai-masking?site=${primary}`), { status: 307, location: "/" });
+    await responderGrant(admin, "restore");
+    await backendSignOut(admin);
+    await runPreview();
+    assert.equal(await alertText(), "", "The restored grant previews again.");
+
+    // A revoked session: ended through the backend's own sign-out route. The page refuses without asking the backend,
+    // the bridge passes on the expiry, and reloading returns to sign-in.
+    const csrf = await sessionCsrf();
+    await backendSignOut({ cookie: responderCookie, csrf });
+    before = bridgePosts.length;
+    await runPreview();
+    assert.equal(await alertText(), "Your operator session has ended. Sign in again to preview masking.");
+    assert.deepEqual([await resultText(), bridgePosts.length], ["", before]);
+    refusal(await bridge({ question: asked, site_id: primary, policy: policy() }, { csrf }), 401,
+      { detail: "Sign in to preview masking", code: "session_expired" }, "revoked session");
+    await call("Page.navigate", { url: pageUrl(primary) });
+    await waitFor(async () => (await evaluate('document.querySelector("main.operator-entry")?.innerText ?? ""'))
+      .includes("Your operator session expired. Sign in again."), "revoked-session notice");
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(result)}))`), false, "No preview survives the revocation.");
+
+    // The seed's expired responder session, adopted as the browser cookie: refused alike, and nothing is prepared.
+    await call("Network.clearBrowserCookies");
+    const adopted = await call("Network.setCookie", { name: sessionCookie, value: credentials.expired.session_token, url: origin + "/",
+      path: "/", secure: true, httpOnly: true, sameSite: "Strict" });
+    assert.equal(adopted.success, true, "The expired session cookie was adopted.");
+    await call("Page.navigate", { url: pageUrl(primary) });
+    await waitFor(async () => (await evaluate('document.querySelector("main.operator-entry")?.innerText ?? ""'))
+      .includes("Your operator session expired. Sign in again."), "expired-session notice");
+    assert.equal(await evaluate(`Boolean(document.querySelector(${JSON.stringify(form)}))`), false, "No preview form for an expired session.");
+    refusal(await outsideBridge(`${sessionCookie}=${credentials.expired.session_token}`, "expired-session",
+      { question: asked, site_id: primary, policy: policy() }), 401, { detail: "Sign in to preview masking", code: "session_expired" }, "expired session");
+    await capture("expired-1280");
+    await call("Network.clearBrowserCookies");
+
+    // Every exchange was real, private and unstored, and nothing asked the Advisor.
+    assert.equal(intercepted, 0, "No browser request was intercepted or fulfilled synthetically.");
+    assert.deepEqual(unexpected, []);
+    assert.deepEqual(failures, [], "The page threw no exception.");
+    assert.deepEqual(advisorRequests, [], "Nothing was asked of the Advisor.");
+    const bridgeAnswers = exchanges.filter(entry => entry.pathname === "/ai-masking/bridge");
+    assert.deepEqual(bridgeAnswers.filter(entry => entry.cache !== "no-store"), [], "Every bridge answer is no-store.");
+    assert.deepEqual([...new Set(bridgeAnswers.map(entry => entry.status))].sort(), [200, 401, 404]);
+    const documents = exchanges.filter(entry => entry.pathname === "/ai-masking" && entry.type === "Document");
+    assert.ok(documents.length > 0);
+    assert.deepEqual(documents.filter(entry => !/\bno-store\b/.test(entry.cache)), [], "The masking preview document is not stored.");
+    const operatorAnswers = exchanges.filter(entry => entry.pathname.startsWith("/api/operator/"));
+    assert.ok(operatorAnswers.length > 0);
+    assert.deepEqual(operatorAnswers.filter(entry => !/\bno-store\b/.test(entry.cache)).map(entry => entry.pathname), [],
+      "Every operator session answer is no-store.");
+    const tally = {};
+    for (const entry of exchanges) {
+      const name = `${entry.method} ${entry.pathname} ${entry.status}`;
+      tally[name] = (tally[name] ?? 0) + 1;
+    }
+    const receipt = JSON.stringify({ result: "PASS", mode: "real-api", contract: manifest.contract, api, frontend: origin, sites: manifest.sites,
+      roles: ["responder", "viewer (backend session)", "administrator (backend session)", "responder (seeded expired session)"], viewports,
+      overflow, intercepted, exchanges: tally,
+      setup: "the seed's expired responder session adopted as the browser cookie; the administrator withdrew and restored one grant and "
+        + "a responder session was ended through the backend's own routes; no request was intercepted",
+      notVerified: "a model answer (none is configured or contacted); masking of Advisor answers (not applied yet)" });
+    await new Promise(resolve => process.stdout.write(receipt + "\n", resolve));
+    console.log(`PASS AI data masking preview real-API acceptance (EXPERIMENTAL; seeded laboratory backend; real sign-in); `
+      + `horizontal overflow px at 1280/390: ${overflow[1280]}/${overflow[390]}`);
+  } finally {
+    ws?.close();
+    chrome?.kill();
+    next?.kill();
+    await delay(700);
+    const resolved = await realpath(profile).catch(() => profile);
+    assert.equal(dirname(resolved), tempRoot);
+    assert.ok(resolved.startsWith(join(tempRoot, "oaw-w-real-browser-")));
+    await rm(resolved, { recursive: true, force: true, maxRetries: 3, retryDelay: 500 });
+  }
+}
+
+if (wRealApi) {
+  await runWRealApi();
   process.exit(0);
 }
 
