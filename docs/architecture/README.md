@@ -39,6 +39,19 @@ source code and the subsystem documents linked from `docs/architecture/overview.
   bounded reconsideration, consistent evidence snapshots, and explicit
   separation between operational activity and evidentiary lineage.
 
+## Sensor Communication Planes
+
+- `sensor-communication-planes.md` — foundational requirement separating the
+  Upstream Data Plane (authenticated outbound evidence, metadata, telemetry and
+  health delivery on existing sensor contracts) from the Downstream Management
+  Plane (Control Tower-directed, sensor-pulled by default with an optional
+  authorized direct channel; signed, versioned configuration, credential rotation,
+  software releases and allowlisted operations with acknowledgement, approval,
+  audit and rollback), with independent authorization, site isolation,
+  dedicated hostname-certified listeners and transition gates for retiring
+  delivery tunnels.
+- `decisions/0009-sensor-communication-planes.md` — accepted decision.
+
 ## Native Design Review Boundary
 
 - `NO_EXTERNAL_REFERENCE_POLICY.md` — requires canonical architecture to use

@@ -128,6 +128,9 @@ They extend the implemented architecture but are not implementation claims:
   dynamic dashboard composition from governed templates, semantic metrics,
   typed variables, refresh policy, deterministic validation, and explicit save
   controls.
+- `docs/architecture/decisions/0009-sensor-communication-planes.md` - accepted
+  foundational separation of the sensor Upstream Data Plane and Downstream
+  Management Plane; design in `docs/architecture/sensor-communication-planes.md`.
 
 These designs preserve deterministic product authority, passive-first behavior,
 local-first operation, and human review.
@@ -202,6 +205,7 @@ are recorded under:
 - `docs/architecture/decisions/0006-adversarial-input-evaluation.md`
 - `docs/architecture/decisions/0007-threat-intelligence-exchange-boundary.md`
 - `docs/architecture/decisions/0008-dynamic-dashboard-composition.md`
+- `docs/architecture/decisions/0009-sensor-communication-planes.md`
 
 Third-party advisory, fingerprint, and external-intelligence source decisions
 are governed by:
